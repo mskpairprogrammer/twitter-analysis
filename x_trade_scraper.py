@@ -183,6 +183,47 @@ class FeedProcessor:
         return False
 
 
+def is_home_url(url: str) -> bool:
+    return urlsplit(url).path.rstrip("/") == "/home"
+
+
+def select_feed_tab(page: Page, name: str, timeout_ms: int = 20000) -> None:
+    """Make sure the named home-timeline tab (e.g. 'Following') is the active one.
+
+    X remembers the last tab you used, so a plain visit to /home may show 'For you'.
+    The tab is only clicked when it isn't already selected: clicking the selected
+    'Following' tab opens its dropdown menu instead.
+    """
+    tab = page.get_by_role("tab", name=re.compile(rf"^\s*{re.escape(name)}\b", re.IGNORECASE)).first
+    try:
+        tab.wait_for(state="visible", timeout=timeout_ms)
+    except PlaywrightTimeoutError as exc:
+        raise RuntimeError(
+            f"Could not find the '{name}' tab on {page.url}. Check the login session, or set "
+            "scraper.feed_tab to \"\" in config.toml to scrape whatever tab is showing."
+        ) from exc
+    if tab.get_attribute("aria-selected") != "true":
+        previous = first_post_url(page)
+        tab.click()
+        deadline = time.monotonic() + timeout_ms / 1000
+        while tab.get_attribute("aria-selected") != "true":
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"Clicked the '{name}' tab but it did not become active.")
+            page.wait_for_timeout(200)
+        # Wait for the new timeline to replace the old one so stale posts are never read.
+        while previous and first_post_url(page) == previous and time.monotonic() < deadline:
+            page.wait_for_timeout(200)
+        page.wait_for_timeout(1000)
+
+
+def first_post_url(page: Page) -> str | None:
+    link = page.locator(f'{TWEET_SELECTOR} a[href*="/status/"]').first
+    try:
+        return link.get_attribute("href", timeout=1000)
+    except PlaywrightTimeoutError:
+        return None
+
+
 def scrape(page: Page, processor: FeedProcessor, max_scrolls: int) -> None:
     try:
         page.locator(TWEET_SELECTOR).first.wait_for(state="attached", timeout=30000)
@@ -196,6 +237,8 @@ def scrape(page: Page, processor: FeedProcessor, max_scrolls: int) -> None:
             "network, or whether the feed is empty."
         ) from exc
 
+    limit = "no post limit" if processor.max_posts is None else f"up to {processor.max_posts} new posts"
+    print(f"Limits: {limit}, {max_scrolls} scrolls.", flush=True)
     if processor.process(read_tweets(page)):
         return
     for _ in range(max_scrolls):
@@ -208,6 +251,11 @@ def scrape(page: Page, processor: FeedProcessor, max_scrolls: int) -> None:
             time.sleep(random.uniform(0.5, 1.5))
             if processor.process(read_tweets(page)):
                 return
+    print(
+        f"\nStopping after {max_scrolls} scrolls (the max-scrolls limit) with {processor.captured} new posts; "
+        "raise Max scrolls to read further down the feed.",
+        flush=True,
+    )
 
 
 def wait_for_manual_login(context: BrowserContext, timeout_s: int = 900) -> bool:
@@ -259,6 +307,12 @@ def main() -> int:
         "--channel",
         default=settings.get("scraper.channel"),
         help="Installed browser channel (default from config.toml); pass '' for bundled Chromium",
+    )
+    parser.add_argument(
+        "--feed-tab",
+        default=settings.get("scraper.feed_tab"),
+        help="Home-timeline tab to select when scraping x.com/home, e.g. Following or 'For you' "
+        "(default from config.toml; pass '' to leave the tab as X shows it)",
     )
     parser.add_argument(
         "--log-file",
@@ -324,6 +378,8 @@ def main() -> int:
                         run_id = medallion.start_run(database, args.target_url, extractor.label)
                         try:
                             page.goto(args.target_url, wait_until="domcontentloaded")
+                            if args.feed_tab and is_home_url(args.target_url):
+                                select_feed_tab(page, args.feed_tab)
                             scrape(page, processor, args.max_scrolls)
                         except BaseException as exc:
                             medallion.finish_run(

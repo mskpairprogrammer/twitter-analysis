@@ -13,9 +13,12 @@ from x_trade_scraper import (
     TradeTip,
     Tweet,
     deny_media_permissions,
+    first_post_url,
+    is_home_url,
     mask_headless_user_agent,
     read_tweets,
     scrape,
+    select_feed_tab,
     wait_for_manual_login,
 )
 
@@ -73,6 +76,44 @@ class ScraperTests(unittest.TestCase):
                 ])
             finally:
                 browser.close()
+
+    def test_following_tab_is_selected_only_for_home_and_only_when_needed(self):
+        page_html = """
+            <div role="tablist">
+              <div role="tab" id="fy" aria-selected="true">For you</div>
+              <div role="tab" id="fo" aria-selected="false">Following <svg></svg></div>
+            </div>
+            <div id="feed"><article data-testid="tweet"><a href="/a/status/1"><time>x</time></a></article></div>
+            <script>
+              window.clicks = 0;
+              document.getElementById('fo').onclick = () => {
+                window.clicks++;
+                document.getElementById('fy').setAttribute('aria-selected', 'false');
+                document.getElementById('fo').setAttribute('aria-selected', 'true');
+                setTimeout(() => document.getElementById('feed').innerHTML =
+                  '<article data-testid="tweet"><a href="/b/status/2"><time>x</time></a></article>', 400);
+              };
+            </script>
+        """
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page()
+                page.set_content(page_html)
+                select_feed_tab(page, "Following", timeout_ms=5000)
+                self.assertEqual(first_post_url(page), "/b/status/2")
+                select_feed_tab(page, "Following", timeout_ms=5000)
+                self.assertEqual(page.evaluate("window.clicks"), 1)  # already selected: no click
+                page.set_content("<div role='tablist'><div role='tab'>For you</div></div>")
+                with self.assertRaisesRegex(RuntimeError, "Could not find the 'Following' tab"):
+                    select_feed_tab(page, "Following", timeout_ms=500)
+            finally:
+                browser.close()
+
+    def test_is_home_url(self):
+        self.assertTrue(is_home_url("https://x.com/home"))
+        self.assertTrue(is_home_url("https://x.com/home/?x=1"))
+        self.assertFalse(is_home_url("https://x.com/i/lists/123"))
 
     def test_login_detected_from_auth_cookie_and_closed_browser(self):
         with tempfile.TemporaryDirectory() as profile, sync_playwright() as playwright:
@@ -179,6 +220,17 @@ class ScraperTests(unittest.TestCase):
              patch("x_trade_scraper.random.random", return_value=0):
             scrape(page, processor, 1)
         self.assertEqual(events, [("read",), ("scroll", 600), ("read",), ("scroll", -50), ("read",)])
+
+    def test_run_reports_its_limits_and_why_it_stopped(self):
+        page = Mock()
+        processor = Mock(max_posts=200, captured=70)
+        processor.process.return_value = False
+        output = io.StringIO()
+        with patch("x_trade_scraper.read_tweets", return_value=[]), patch("x_trade_scraper.time.sleep"), \
+             contextlib.redirect_stdout(output):
+            scrape(page, processor, 2)
+        self.assertIn("Limits: up to 200 new posts, 2 scrolls.", output.getvalue())
+        self.assertIn("Stopping after 2 scrolls (the max-scrolls limit) with 70 new posts", output.getvalue())
 
 
 if __name__ == "__main__":

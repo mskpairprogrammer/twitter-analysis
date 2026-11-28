@@ -84,6 +84,11 @@ python x_trade_scraper.py --max-posts 100 --no-headless
   A List or the "Following" tab is chronological, which makes early stopping
   reliable; the algorithmic "For You" feed re-surfaces old posts.
 - `--max-scrolls N`: scroll steps per run (default `scraper.max_scrolls`).
+- `--feed-tab NAME`: for `https://x.com/home`, click this tab before scraping
+  (default `scraper.feed_tab = "Following"`). X remembers your last tab, so
+  without this a visit to `/home` may show "For you". The run fails with a clear
+  error if the tab can't be found rather than scraping the wrong feed. Pass
+  `''` to scrape whatever tab is showing; Lists and other URLs are never changed.
 - `--max-posts N`: stop after capturing N new posts (default: no limit).
 - `--headless` / `--no-headless`: hide or show the browser window (default
   `scraper.headless`). Headless runs mask the "HeadlessChrome" user agent.
@@ -197,18 +202,25 @@ location is `scraper.database` in `config.toml` (or `DB_PATH`).
 
 The dashboard has an **Admin** page in its sidebar (http://localhost:8501/Admin):
 
-- **Run now:** a live counter strip (trips made, posts retrieved, trading tips
-  found, tip rate) sits above the form. A "trip" is one run of the scraper to X,
-  scheduled or manual; totals come from the run log and count up while a run is
-  in progress. Below it, start a scrape immediately with a chosen number of posts and
-  scrolls and an optional feed URL. It runs in the background (headless, no
-  window) by default; untick that to watch the browser. It shows live status and
-  the log, lets you stop a run, and lists recent runs. Only one run at a time is
+- **Run now:** start a scrape immediately with a chosen number of posts and
+  scrolls and an optional feed URL. Right under the Start button you get an
+  instant confirmation (and a toast), then a live banner with the run's PID,
+  elapsed time and posts/tips so far, plus a Stop button. Below that, a counter
+  strip (trips made, posts retrieved, trading tips found, tip rate) shows
+  totals from the run log. A "trip" is one run of the scraper to X, scheduled or
+  manual, and the totals count up while a run is in progress. It runs in the
+  background (headless, no window) by default; untick that to watch the browser.
+  The log and recent runs are listed underneath. Only one run at a time is
   allowed because the browser profile can't be shared.
 - **Schedule:** create, edit, enable or disable, and delete the Windows Task
   Scheduler job (weekday and weekend times, posts and scrolls per run, and
   background mode). It shows the next run, last run and last result. This is the
   same task that `schedule_task.ps1` manages.
+- **Reset data:** purge bronze, silver and the seen-post list (gold is views over
+  them) and optionally start a fresh load straight away. You must type `PURGE`
+  to confirm. A backup copy of the database (`seen_tweets.db.bak-<timestamp>`) is
+  saved first, and you can keep or clear the run history and counters. It refuses
+  to run while a scrape is in progress.
 
 The Admin page can launch scrapes using your X session and LLM API keys, so the
 server is bound to `127.0.0.1` (see `.streamlit/config.toml`). Set

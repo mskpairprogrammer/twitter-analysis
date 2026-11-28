@@ -21,6 +21,8 @@ LOG_DIR = PROJECT_DIR / "logs"
 LOCK_FILE = LOG_DIR / "adhoc.lock"
 SCHEDULE_SCRIPT = PROJECT_DIR / "schedule_task.ps1"
 STALE_AFTER = timedelta(minutes=settings.get("adhoc.stale_run_minutes"))
+MAX_POSTS = 5000  # upper bounds accepted by the Admin forms
+MAX_SCROLLS = 2000
 WEEKDAYS_MASK = 62  # Monday..Friday in the Task Scheduler bitmask
 WEEKEND_MASK = 65  # Sunday + Saturday
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -41,10 +43,10 @@ def task_name() -> str:
 
 
 def validate_scrape_options(max_posts: int, max_scrolls: int, target_url: str = "") -> None:
-    if not 1 <= max_posts <= 500:
-        raise ValueError("Max new posts must be between 1 and 500.")
-    if not 0 <= max_scrolls <= 200:
-        raise ValueError("Max scrolls must be between 0 and 200.")
+    if not 1 <= max_posts <= MAX_POSTS:
+        raise ValueError(f"Max new posts must be between 1 and {MAX_POSTS:,}.")
+    if not 0 <= max_scrolls <= MAX_SCROLLS:
+        raise ValueError(f"Max scrolls must be between 0 and {MAX_SCROLLS:,}.")
     if target_url:
         parts = urlsplit(target_url)
         if parts.scheme != "https" or parts.hostname not in ("x.com", "www.x.com"):
@@ -128,10 +130,27 @@ def launch_scrape(
             creationflags=flags,
         )
     LOCK_FILE.write_text(
-        json.dumps({"pid": process.pid, "started_at": medallion.utc_now(), "log": log_path.name}),
+        json.dumps({
+            "pid": process.pid,
+            "started_at": medallion.utc_now(),
+            "log": log_path.name,
+            "max_posts": max_posts,
+            "max_scrolls": max_scrolls,
+        }),
         encoding="utf-8",
     )
     return process.pid, log_path
+
+
+def active_limits() -> str | None:
+    """'N posts / M scrolls' for the ad hoc run in progress, if known."""
+    if active_pid() is None:
+        return None
+    try:
+        lock = json.loads(LOCK_FILE.read_text(encoding="utf-8"))
+        return f"max {lock['max_posts']} posts / {lock['max_scrolls']} scrolls"
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 def stop_run() -> bool:
@@ -152,6 +171,42 @@ def stop_run() -> bool:
         )
         database.commit()
     return True
+
+
+def _run_in_progress(database: sqlite3.Connection) -> bool:
+    """True if an ad hoc run is alive or any run row (e.g. a scheduled one) is still fresh."""
+    if active_pid() is not None:
+        return True
+    cutoff = (datetime.now(timezone.utc) - STALE_AFTER).isoformat(timespec="seconds")
+    return database.execute(
+        "SELECT 1 FROM runs WHERE status = 'running' AND started_at >= ? LIMIT 1", (cutoff,)
+    ).fetchone() is not None
+
+
+def purge_data(clear_runs: bool = True, path: Path | None = None) -> dict:
+    """Empty bronze, silver and the seen-post list so the next run is a fresh load.
+
+    The gold layer is made of views over those tables, so it empties too. A copy of
+    the database is saved next to it first. With `clear_runs`, the run log (and so
+    the Admin counters) restarts from zero as well. Refuses while a run is active.
+    """
+    target = path or db_path()
+    with closing(sqlite3.connect(target)) as database:
+        medallion.init_schema(database)
+        if _run_in_progress(database):
+            raise RuntimeError("A run is in progress. Stop it or wait for it to finish before purging.")
+        tables = ["bronze_tweets", "silver_tips", "seen_tweets"] + (["runs"] if clear_runs else [])
+        removed = {t: database.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}
+        backup = target.with_name(f"{target.name}.bak-{datetime.now():%Y%m%d-%H%M%S}")
+        with closing(sqlite3.connect(backup)) as copy:
+            database.backup(copy)
+        with database:
+            for table in tables:
+                database.execute(f"DELETE FROM {table}")
+            if clear_runs:
+                database.execute("DELETE FROM sqlite_sequence WHERE name = 'runs'")
+        database.execute("VACUUM")
+    return {"removed": removed, "backup": backup}
 
 
 def latest_log() -> Path | None:

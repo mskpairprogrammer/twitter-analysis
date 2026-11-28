@@ -17,6 +17,9 @@ gemini = "gemini-4-hydrogen"
 
 [scraper]
 target_url = "https://x.com/home"  # override: TARGET_URL or --target-url
+# Tab to select on x.com/home: "Following" (accounts you follow, newest first), "For you",
+# or "" to leave whatever X is showing. Ignored for List and other URLs.
+feed_tab = "Following"             # override: --feed-tab
 max_scrolls = 10
 channel = "chrome"                 # installed browser; "" uses bundled Chromium
 headless = false                   # override: --headless / --no-headless

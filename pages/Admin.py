@@ -6,6 +6,7 @@ import hmac
 import os
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timezone
 
 import pandas as pd
 import streamlit as st
@@ -42,30 +43,51 @@ def recent_runs(limit: int = 10) -> pd.DataFrame:
         return pd.read_sql_query("SELECT * FROM runs ORDER BY run_id DESC LIMIT ?", database, params=(limit,))
 
 
+def _elapsed(started_at: str) -> str:
+    try:
+        seconds = int((datetime.now(timezone.utc) - datetime.fromisoformat(started_at)).total_seconds())
+    except ValueError:
+        return "—"
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+@st.fragment(run_every=2)
+def run_banner() -> None:
+    """Always-visible run state at the top of the tab: running (live), or the last result."""
+    pid = admin_ops.active_pid()
+    runs = recent_runs(1)
+    last = runs.iloc[0] if not runs.empty else None
+    if pid is not None or (last is not None and last.status == "running"):
+        live = last is not None and last.status == "running"
+        counts = (admin_ops.run_counters()["last"] if live else None) or {"posts": 0, "tips": 0}
+        origin = f"PID {pid}" if pid is not None else "started outside this page"
+        limits = admin_ops.active_limits()
+        origin += f" · {limits}" if limits else ""
+        title = f"Run #{last.run_id} in progress" if live else "Run starting (opening the browser)"
+        elapsed = f" · running for {_elapsed(last.started_at)}" if live else ""
+        st.info(
+            f"⏳ **{title}** · {origin}{elapsed} · {counts['posts']} posts, {counts['tips']} tips so far"
+        )
+        if pid is not None and st.button("⏹ Stop run"):
+            admin_ops.stop_run()
+            st.rerun(scope="fragment")
+    elif last is None:
+        st.caption("No runs yet. Use Start run below.")
+    elif last.status == "ok":
+        st.success(f"✅ Last run #{last.run_id} finished: {last.posts_captured} posts, {last.tips_found} tips.")
+    else:
+        st.warning(f"Last run #{last.run_id} {last.status}: {last.error}")
+
+
 @st.fragment(run_every=3)
 def run_status() -> None:
     pid = admin_ops.active_pid()
-    runs = recent_runs()
-    if pid is not None:
-        st.info(f"⏳ A run is in progress (PID {pid}).")
-        if st.button("⏹ Stop run"):
-            admin_ops.stop_run()
-            st.rerun(scope="fragment")
-    elif not runs.empty:
-        last = runs.iloc[0]
-        if last.status == "ok":
-            st.success(f"Last run #{last.run_id}: {last.posts_captured} posts, {last.tips_found} tips.")
-        elif last.status == "running":
-            st.info(f"Run #{last.run_id} is in progress (started outside this page).")
-        else:
-            st.warning(f"Last run #{last.run_id} {last.status}: {last.error}")
-
     log = admin_ops.latest_log()
     if log is not None:
         with st.expander(f"Latest ad hoc log · {log.name}", expanded=pid is not None):
             st.code(admin_ops.tail(log) or "(empty)", language=None)
     st.caption("Recent runs")
-    st.dataframe(runs, hide_index=True, width="stretch")
+    st.dataframe(recent_runs(), hide_index=True, width="stretch")
 
 
 @st.fragment(run_every=3)
@@ -93,8 +115,18 @@ def run_counters_panel() -> None:
     )
 
 
+def show_flash() -> None:
+    """Show the outcome of the last Start click, which is kept across the refresh it triggers."""
+    flash = st.session_state.pop("run_flash", None)
+    if flash:
+        kind, message = flash
+        st.toast(message, icon="▶️" if kind == "success" else "⚠️")
+        (st.success if kind == "success" else st.error)(message)
+
+
 def run_now_tab() -> None:
-    run_counters_panel()
+    # The form comes first and its feedback sits right under the Start button, so the
+    # result is on screen wherever the page is scrolled to.
     st.caption(
         "Starts the scraper on this computer and loads new posts into bronze, silver and gold. "
         "Already-seen posts are skipped. Uncheck background mode to watch the browser."
@@ -102,8 +134,12 @@ def run_now_tab() -> None:
     adhoc = settings.section("adhoc")
     with st.form("run_now"):
         left, middle, right = st.columns(3)
-        max_posts = left.number_input("Max new posts", min_value=1, max_value=500, value=adhoc["max_posts"])
-        max_scrolls = middle.number_input("Max scrolls", min_value=0, max_value=200, value=adhoc["max_scrolls"])
+        max_posts = left.number_input(
+            "Max new posts", min_value=1, max_value=admin_ops.MAX_POSTS, value=adhoc["max_posts"]
+        )
+        max_scrolls = middle.number_input(
+            "Max scrolls", min_value=0, max_value=admin_ops.MAX_SCROLLS, value=adhoc["max_scrolls"]
+        )
         headless = right.checkbox(
             "Run in background (no window)",
             value=adhoc["headless"],
@@ -118,10 +154,24 @@ def run_now_tab() -> None:
     if started:
         try:
             pid, log = admin_ops.launch_scrape(int(max_posts), int(max_scrolls), target_url.strip(), headless)
-            st.success(f"Started run (PID {pid}). Log: {log.name}")
+            st.session_state.run_flash = (
+                "success",
+                f"Run started (PID {pid}) with max {int(max_posts)} posts / {int(max_scrolls)} scrolls. "
+                f"Log: {log.name}",
+            )
         except (ValueError, RuntimeError) as error:
-            st.error(str(error))
+            st.session_state.run_flash = ("error", str(error))
+        st.rerun()  # redraw so the message and live banner appear immediately
+    show_flash()
+    run_banner()
+    run_counters_panel()
     run_status()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_schedule() -> dict:
+    # Reading the task shells out to PowerShell (seconds), so don't repeat it on every rerun.
+    return admin_ops.get_schedule()
 
 
 def schedule_tab() -> None:
@@ -129,7 +179,7 @@ def schedule_tab() -> None:
         st.info("Schedule management uses Windows Task Scheduler and is only available on Windows.")
         return
     try:
-        schedule = admin_ops.get_schedule()
+        schedule = cached_schedule()
     except (RuntimeError, ValueError, OSError) as error:
         st.error(f"Could not read the schedule: {error}")
         return
@@ -157,10 +207,10 @@ def schedule_tab() -> None:
         )
         left, right = st.columns(2)
         max_posts = left.number_input(
-            "Max new posts per run", 1, 500, schedule.get("max_posts") or defaults["max_posts"]
+            "Max new posts per run", 1, admin_ops.MAX_POSTS, schedule.get("max_posts") or defaults["max_posts"]
         )
         max_scrolls = right.number_input(
-            "Max scrolls per run", 0, 200, schedule.get("max_scrolls") or defaults["max_scrolls"]
+            "Max scrolls per run", 0, admin_ops.MAX_SCROLLS, schedule.get("max_scrolls") or defaults["max_scrolls"]
         )
         background = st.checkbox(
             "Run in background (no window)",
@@ -178,6 +228,7 @@ def schedule_tab() -> None:
                 background,
             )
             st.success("Schedule saved.")
+            cached_schedule.clear()
             st.rerun()
         except (ValueError, RuntimeError) as error:
             st.error(str(error))
@@ -188,6 +239,7 @@ def schedule_tab() -> None:
         if left.button(label):
             try:
                 admin_ops.set_schedule_enabled(not schedule["enabled"])
+                cached_schedule.clear()
                 st.rerun()
             except RuntimeError as error:
                 st.error(str(error))
@@ -196,20 +248,71 @@ def schedule_tab() -> None:
             if st.button("Confirm delete", type="primary"):
                 try:
                     admin_ops.delete_schedule()
+                    cached_schedule.clear()
                     st.rerun()
                 except RuntimeError as error:
                     st.error(str(error))
+
+
+def reset_tab() -> None:
+    st.caption(
+        "Empties the bronze, silver and seen-post tables (gold is built from them, so it empties too) "
+        "so the next run reloads the feed from scratch. A backup copy of the database is saved first."
+    )
+    adhoc = settings.section("adhoc")
+    with st.form("reset"):
+        clear_runs = st.checkbox(
+            "Also clear run history and reset the counters",
+            value=True,
+            help="Untick to keep the run log and the Trips made / Posts retrieved / Tips counters.",
+        )
+        reload_after = st.checkbox("Start a fresh load right after purging", value=True)
+        left, middle, right = st.columns(3)
+        max_posts = left.number_input(
+            "Max posts for the fresh load", min_value=1, max_value=admin_ops.MAX_POSTS, value=adhoc["max_posts"]
+        )
+        max_scrolls = middle.number_input(
+            "Max scrolls for the fresh load", min_value=0, max_value=admin_ops.MAX_SCROLLS, value=adhoc["max_scrolls"]
+        )
+        headless = right.checkbox("Run in background (no window)", value=adhoc["headless"])
+        confirmation = st.text_input("Type PURGE to confirm")
+        submitted = st.form_submit_button("🗑 Purge tables", type="primary")
+    if not submitted:
+        return
+    if confirmation.strip() != "PURGE":
+        st.toast("Type PURGE exactly to confirm.", icon="⚠️")
+        st.error("Type PURGE exactly to confirm.")
+        return
+    try:
+        result = admin_ops.purge_data(clear_runs)
+    except (RuntimeError, sqlite3.Error, OSError) as error:
+        st.toast(str(error), icon="⚠️")
+        st.error(str(error))
+        return
+    removed = ", ".join(f"{name}: {count:,}" for name, count in result["removed"].items())
+    st.toast("Tables purged.", icon="🗑")
+    st.success(f"Purged ({removed}). Backup: {result['backup'].name}")
+    if reload_after:
+        try:
+            pid, log = admin_ops.launch_scrape(int(max_posts), int(max_scrolls), headless=headless)
+            st.toast(f"Fresh load started (PID {pid}). Watch it on the Run now tab.", icon="▶️")
+            st.success(f"Started fresh load (PID {pid}). Watch it on the Run now tab. Log: {log.name}")
+        except (ValueError, RuntimeError) as error:
+            st.toast(str(error), icon="⚠️")
+            st.error(str(error))
 
 
 def main() -> None:
     st.set_page_config(page_title="Admin · X Trading Tips", page_icon="⚙️", layout="wide")
     st.title("⚙️ Admin")
     require_login()
-    run_tab, schedule = st.tabs(["▶️ Run now", "🗓️ Schedule"])
+    run_tab, schedule, reset = st.tabs(["▶️ Run now", "🗓️ Schedule", "🧹 Reset data"])
     with run_tab:
         run_now_tab()
     with schedule:
         schedule_tab()
+    with reset:
+        reset_tab()
 
 
 main()

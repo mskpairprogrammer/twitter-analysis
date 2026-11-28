@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 import admin_ops
@@ -39,8 +40,8 @@ class OpsTests(unittest.TestCase):
 
     def test_scrape_options_are_validated(self):
         admin_ops.validate_scrape_options(100, 40, "https://x.com/i/lists/1")
-        for args in ((0, 10, ""), (501, 10, ""), (10, -1, ""), (10, 201, ""), (10, 10, "http://x.com/home"),
-                     (10, 10, "https://evil.example/x.com")):
+        for args in ((0, 10, ""), (admin_ops.MAX_POSTS + 1, 10, ""), (10, -1, ""), (10, admin_ops.MAX_SCROLLS + 1, ""),
+                     (10, 10, "http://x.com/home"), (10, 10, "https://evil.example/x.com")):
             with self.assertRaises(ValueError):
                 admin_ops.validate_scrape_options(*args)
 
@@ -61,6 +62,7 @@ class OpsTests(unittest.TestCase):
 
         with patch.object(admin_ops, "pid_alive", return_value=True):
             self.assertEqual(admin_ops.active_pid(), 4321)
+            self.assertEqual(admin_ops.active_limits(), "max 50 posts / 12 scrolls")
             with self.assertRaisesRegex(RuntimeError, "already in progress"):
                 admin_ops.launch_scrape(10, 10)
 
@@ -204,6 +206,50 @@ class OpsTests(unittest.TestCase):
         self.assertEqual((counters["runs"], counters["posts"]), (2, 1))
 
 
+    def test_purge_empties_data_layers_backs_up_and_can_keep_run_history(self):
+        path = admin_ops.db_path()
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            medallion.init_schema(db)
+            run_id = medallion.start_run(db, "feed", "m")
+            medallion.finish_run(db, run_id, posts_captured=1, tips_found=1, status="ok")
+            medallion.write_bronze(db, tweet_id="a", author="@a", url="u", text="t", feed_url="f", scraped_at="2026-11-27")
+            medallion.write_silver(
+                db, tweet_id="a", author="@a", url="u", text="t", is_trading_tip=True, ticker="ABC",
+                sentiment="bullish", entry_or_level=None, thesis=None, model="m", processed_at="2026-11-27",
+            )
+            db.execute("INSERT INTO seen_tweets (id) VALUES ('a')")
+            db.commit()
+
+        result = admin_ops.purge_data(clear_runs=False)
+        self.assertEqual(result["removed"], {"bronze_tweets": 1, "silver_tips": 1, "seen_tweets": 1})
+        with contextlib.closing(sqlite3.connect(result["backup"])) as backup:
+            self.assertEqual(backup.execute("SELECT COUNT(*) FROM bronze_tweets").fetchone()[0], 1)
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            for table in ("bronze_tweets", "silver_tips", "seen_tweets"):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0, table)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 1)
+
+        result = admin_ops.purge_data()
+        self.assertEqual(result["removed"]["runs"], 1)
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 0)
+            self.assertEqual(medallion.start_run(db, "feed", "m"), 1)  # run numbering restarts
+
+    def test_purge_refuses_while_a_run_is_in_progress(self):
+        with contextlib.closing(sqlite3.connect(admin_ops.db_path())) as db:
+            medallion.init_schema(db)
+            medallion.start_run(db, "feed", "m")  # scheduled runs show up only as a 'running' row
+        with self.assertRaisesRegex(RuntimeError, "in progress"):
+            admin_ops.purge_data()
+        with contextlib.closing(sqlite3.connect(admin_ops.db_path())) as db:
+            db.execute("UPDATE runs SET started_at = '2000-01-01T00:00:00+00:00'")  # crashed long ago
+            db.commit()
+        admin_ops.purge_data()
+
+        with patch.object(admin_ops, "active_pid", return_value=99), self.assertRaisesRegex(RuntimeError, "in progress"):
+            admin_ops.purge_data()
+
+
 class AdminPageTests(unittest.TestCase):
     SCHEDULE = {
         "exists": True, "enabled": True, "state": "Ready", "next_run": "2026-11-28T07:00:00",
@@ -211,7 +257,11 @@ class AdminPageTests(unittest.TestCase):
         "max_posts": 100, "max_scrolls": 40, "headless": True,
     }
 
+    def setUp(self):
+        st.cache_data.clear()  # the page caches the schedule lookup between runs
+
     def run_page(self, env=None, schedule=None, interact=None):
+        st.cache_data.clear()
         with tempfile.TemporaryDirectory() as directory:
             environment = {"DB_PATH": str(Path(directory) / "t.db"), "TARGET_URL": "", "ADMIN_PASSWORD": ""}
             environment.update(env or {})
@@ -236,7 +286,7 @@ class AdminPageTests(unittest.TestCase):
     def test_page_renders_with_and_without_a_schedule(self):
         app = self.run_page()
         self.assertFalse(app.exception, app.exception)
-        self.assertEqual(len(app.tabs), 2)
+        self.assertEqual(len(app.tabs), 3)
         self.assertEqual(self.metrics(app)["Status"].value, "Enabled")
         app = self.run_page(schedule={"exists": False})
         self.assertFalse(app.exception, app.exception)
@@ -274,6 +324,30 @@ class AdminPageTests(unittest.TestCase):
         launch.assert_called_once_with(100, 40, "", True)
         self.assertFalse(app.exception, app.exception)
         self.assertTrue(any("PID 77" in item.value for item in app.success))
+        self.assertTrue(any("PID 77" in item.value for item in app.toast))
+
+    def test_banner_shows_run_state_at_the_top(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "t.db"
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                medallion.init_schema(db)
+                medallion.start_run(db, "feed", "m")
+            env = {"DB_PATH": str(path), "TARGET_URL": "", "ADMIN_PASSWORD": ""}
+            with patch.dict(os.environ, env), patch.object(admin_ops, "get_schedule", return_value=self.SCHEDULE), \
+                    patch.object(admin_ops, "LOG_DIR", Path(directory) / "logs"):
+                with patch.object(admin_ops, "active_pid", return_value=4321):
+                    st.cache_data.clear()
+                    running = AppTest.from_file(str(ADMIN_PAGE), default_timeout=30).run()
+                with patch.object(admin_ops, "active_pid", return_value=4321), contextlib.closing(
+                    sqlite3.connect(path)
+                ) as db:
+                    db.execute("DELETE FROM runs")
+                    db.commit()
+                    st.cache_data.clear()
+                    starting = AppTest.from_file(str(ADMIN_PAGE), default_timeout=30).run()
+        self.assertTrue(any("Run #1 in progress" in item.value and "PID 4321" in item.value for item in running.info))
+        self.assertTrue(any("Stop run" in b.label for b in running.button))
+        self.assertTrue(any("Run starting" in item.value for item in starting.info))
 
     def test_start_run_failure_is_shown(self):
         def click(app):
@@ -282,6 +356,39 @@ class AdminPageTests(unittest.TestCase):
         with patch.object(admin_ops, "launch_scrape", side_effect=RuntimeError("A run is already in progress.")):
             app = self.run_page(interact=click)
         self.assertTrue(any("already in progress" in item.value for item in app.error))
+        self.assertTrue(any("already in progress" in item.value for item in app.toast))
+
+    def test_purge_requires_typed_confirmation_then_purges_and_reloads(self):
+        def purge(app, confirmation):
+            app.text_input[-1].set_value(confirmation)
+            self.button(app, "Purge tables").click().run()
+
+        with patch.object(admin_ops, "purge_data") as purge_data, patch.object(
+            admin_ops, "launch_scrape", return_value=(5, Path("logs/adhoc_x.log"))
+        ) as launch:
+            app = self.run_page(interact=lambda app: purge(app, "purge"))
+            purge_data.assert_not_called()
+            launch.assert_not_called()
+            self.assertTrue(any("PURGE" in item.value for item in app.error))
+
+            purge_data.return_value = {"removed": {"bronze_tweets": 3}, "backup": Path("t.db.bak-1")}
+            app = self.run_page(interact=lambda app: purge(app, "PURGE"))
+        purge_data.assert_called_once_with(True)
+        launch.assert_called_once_with(100, 40, headless=True)
+        self.assertFalse(app.exception, app.exception)
+        self.assertTrue(any("bronze_tweets: 3" in item.value for item in app.success))
+
+    def test_purge_failure_skips_the_reload(self):
+        def purge(app):
+            app.text_input[-1].set_value("PURGE")
+            self.button(app, "Purge tables").click().run()
+
+        with patch.object(admin_ops, "purge_data", side_effect=RuntimeError("A run is in progress.")), patch.object(
+            admin_ops, "launch_scrape"
+        ) as launch:
+            app = self.run_page(interact=purge)
+        launch.assert_not_called()
+        self.assertTrue(any("in progress" in item.value for item in app.error))
 
     def test_password_gate_hides_controls_until_unlocked(self):
         locked = self.run_page(env={"ADMIN_PASSWORD": "secret"})
@@ -299,7 +406,7 @@ class AdminPageTests(unittest.TestCase):
         self.assertTrue(wrong.error)
         right = self.run_page(env={"ADMIN_PASSWORD": "secret"}, interact=attempt("secret"))
         self.assertFalse(right.exception, right.exception)
-        self.assertEqual(len(right.tabs), 2)
+        self.assertEqual(len(right.tabs), 3)
 
 
 if __name__ == "__main__":
