@@ -1,0 +1,44 @@
+# Non-secret settings for the X trading-tip scraper.
+#
+# Precedence (highest first): command-line flag > environment variable / .env > this file.
+# API keys and ADMIN_PASSWORD are secrets: keep them in .env, never here.
+# Relative paths are resolved from the project folder.
+
+[llm]
+# Provider used when --provider / LLM_PROVIDER isn't given: openai | anthropic | gemini
+provider = "openai"
+
+# Default model per provider. Override one with OPENAI_MODEL / ANTHROPIC_MODEL / GEMINI_MODEL,
+# or with --model. Model names change often; update them here when one is retired.
+[llm.models]
+openai = "gpt-4o-mini"
+anthropic = "claude-sonnet-5-5"
+gemini = "gemini-4-hydrogen"
+
+[scraper]
+target_url = "https://x.com/home"  # override: TARGET_URL or --target-url
+max_scrolls = 10
+channel = "chrome"                 # installed browser; "" uses bundled Chromium
+headless = false                   # override: --headless / --no-headless
+profile_dir = "x_browser_profile"  # saved X login (treat as sensitive)
+database = "seen_tweets.db"        # override: DB_PATH
+
+[market]
+# Posts are bucketed into calendar days in this timezone.
+timezone = "America/New_York"
+
+# Defaults for the Admin page's "Run now" form.
+[adhoc]
+max_posts = 100
+max_scrolls = 40
+headless = true
+stale_run_minutes = 90  # a run older than this is treated as dead
+
+# Defaults for the Windows scheduled task (local time, 24-hour).
+[schedule]
+task_name = "XTradeScraper"  # override: SCHEDULE_TASK_NAME
+weekday_times = ["07:00", "11:30", "14:30", "19:00"]
+weekend_times = ["11:00"]
+max_posts = 100
+max_scrolls = 40
+headless = true

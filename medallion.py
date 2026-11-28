@@ -1,0 +1,285 @@
+"""Local medallion (bronze / silver / gold) storage for scraped X posts.
+
+bronze: raw scraped posts, exactly as captured.
+silver: LLM-parsed, cleaned and typed trade tips (one row per analyzed post).
+gold:   daily business-level aggregates (SQL views) consumed by the dashboard.
+
+Every post is bucketed into a US/Eastern "market date" derived from the post's
+own timestamp (falling back to the time we captured it).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+import settings
+
+MARKET_TZ = ZoneInfo(settings.market_timezone())
+SCHEMA_VERSION = 2
+_EMPTY = {"", "null", "none", "n/a", "na", "not specified", "unknown"}
+
+_TABLES = """
+CREATE TABLE IF NOT EXISTS seen_tweets (id TEXT PRIMARY KEY);
+
+CREATE TABLE IF NOT EXISTS bronze_tweets (
+    tweet_id    TEXT PRIMARY KEY,
+    author      TEXT NOT NULL,
+    url         TEXT NOT NULL,
+    text        TEXT NOT NULL,
+    feed_url    TEXT NOT NULL,
+    scraped_at  TEXT NOT NULL,
+    posted_at   TEXT,
+    market_date TEXT
+);
+
+CREATE TABLE IF NOT EXISTS silver_tips (
+    tweet_id        TEXT PRIMARY KEY,
+    author          TEXT NOT NULL,
+    url             TEXT NOT NULL,
+    text            TEXT NOT NULL,
+    is_trading_tip  INTEGER NOT NULL,
+    ticker          TEXT,
+    sentiment       TEXT,
+    entry_or_level  TEXT,
+    thesis          TEXT,
+    model           TEXT NOT NULL,
+    processed_at    TEXT NOT NULL,
+    posted_at       TEXT,
+    market_date     TEXT
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at     TEXT NOT NULL,
+    finished_at    TEXT,
+    feed_url       TEXT,
+    model          TEXT,
+    posts_captured INTEGER,
+    tips_found     INTEGER,
+    status         TEXT NOT NULL,
+    error          TEXT
+);
+"""
+
+_VIEWS = """
+DROP VIEW IF EXISTS gold_overview;
+DROP VIEW IF EXISTS gold_ticker_sentiment;
+DROP VIEW IF EXISTS gold_author_activity;
+
+DROP VIEW IF EXISTS gold_ticker_daily;
+CREATE VIEW gold_ticker_daily AS
+SELECT
+    market_date,
+    ticker,
+    COUNT(*) AS tips,
+    SUM(sentiment = 'bullish') AS bullish,
+    SUM(sentiment = 'bearish') AS bearish,
+    SUM(sentiment = 'neutral') AS neutral,
+    ROUND(1.0 * (SUM(sentiment = 'bullish') - SUM(sentiment = 'bearish')) / COUNT(*), 2)
+        AS net_sentiment
+FROM silver_tips
+WHERE is_trading_tip = 1 AND ticker IS NOT NULL
+GROUP BY market_date, ticker;
+
+DROP VIEW IF EXISTS gold_author_daily;
+CREATE VIEW gold_author_daily AS
+SELECT
+    market_date,
+    author,
+    COUNT(*) AS posts_analyzed,
+    SUM(is_trading_tip) AS tips,
+    SUM(sentiment = 'bullish') AS bullish,
+    SUM(sentiment = 'bearish') AS bearish
+FROM silver_tips
+GROUP BY market_date, author;
+
+DROP VIEW IF EXISTS gold_daily_overview;
+CREATE VIEW gold_daily_overview AS
+SELECT
+    b.market_date,
+    COUNT(*) AS posts,
+    SUM(s.tweet_id IS NOT NULL) AS analyzed,
+    COALESCE(SUM(s.is_trading_tip), 0) AS tips,
+    COALESCE(SUM(s.is_trading_tip = 1 AND s.sentiment = 'bullish'), 0) AS bullish,
+    COALESCE(SUM(s.is_trading_tip = 1 AND s.sentiment = 'bearish'), 0) AS bearish,
+    COALESCE(SUM(s.is_trading_tip = 1 AND s.sentiment = 'neutral'), 0) AS neutral
+FROM bronze_tweets b
+LEFT JOIN silver_tips s ON s.tweet_id = b.tweet_id
+GROUP BY b.market_date;
+"""
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def market_date(posted_at: str | None, fallback: str) -> str:
+    """US/Eastern calendar date of a post; falls back to a capture timestamp."""
+    for stamp in (posted_at, fallback):
+        if not stamp:
+            continue
+        try:
+            moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(MARKET_TZ).date().isoformat()
+    raise ValueError("no valid timestamp to derive a market date from")
+
+
+def clean_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = " ".join(value.split())
+    return None if text.lower() in _EMPTY else text
+
+
+def clean_ticker(value: str | None) -> str | None:
+    text = clean_text(value)
+    if text is None:
+        return None
+    return text.lstrip("$").strip().upper() or None
+
+
+def _migrate(database: sqlite3.Connection) -> None:
+    """Add post-time columns to databases created before they existed."""
+    for table, fallback in (("bronze_tweets", "scraped_at"), ("silver_tips", "processed_at")):
+        existing = {row[1] for row in database.execute(f"PRAGMA table_info({table})")}
+        for column in ("posted_at", "market_date"):
+            if column not in existing:
+                database.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+        if table == "silver_tips":
+            database.execute(
+                "UPDATE silver_tips SET market_date = ("
+                "SELECT b.market_date FROM bronze_tweets b WHERE b.tweet_id = silver_tips.tweet_id) "
+                "WHERE market_date IS NULL"
+            )
+        rows = database.execute(
+            f"SELECT tweet_id, posted_at, {fallback} FROM {table} WHERE market_date IS NULL"
+        ).fetchall()
+        database.executemany(
+            f"UPDATE {table} SET market_date = ? WHERE tweet_id = ?",
+            [(market_date(posted, scraped), tweet_id) for tweet_id, posted, scraped in rows],
+        )
+
+
+def init_schema(database: sqlite3.Connection) -> None:
+    """Create/upgrade the schema once; later calls are read-only and cheap.
+
+    Bump SCHEMA_VERSION whenever _TABLES, _migrate or _VIEWS change. Callers such as
+    the auto-refreshing dashboard call this often, and DDL on every call could
+    collide with a scraper that is writing.
+    """
+    if database.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+        return
+    database.execute("PRAGMA journal_mode = WAL")  # readers never block the scraper's writes
+    database.executescript(_TABLES)
+    _migrate(database)
+    database.executescript(_VIEWS)
+    database.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    database.commit()
+
+
+def write_bronze(
+    database: sqlite3.Connection,
+    *,
+    tweet_id: str,
+    author: str,
+    url: str,
+    text: str,
+    feed_url: str,
+    posted_at: str | None = None,
+    scraped_at: str | None = None,
+) -> None:
+    scraped_at = scraped_at or utc_now()
+    # Keep the first capture of a post; bronze is an immutable raw log.
+    database.execute(
+        "INSERT OR IGNORE INTO bronze_tweets "
+        "(tweet_id, author, url, text, feed_url, scraped_at, posted_at, market_date) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            tweet_id,
+            author,
+            url,
+            text,
+            feed_url,
+            scraped_at,
+            posted_at,
+            market_date(posted_at, scraped_at),
+        ),
+    )
+    database.commit()
+
+
+def write_silver(
+    database: sqlite3.Connection,
+    *,
+    tweet_id: str,
+    author: str,
+    url: str,
+    text: str,
+    is_trading_tip: bool,
+    ticker: str | None,
+    sentiment: str | None,
+    entry_or_level: str | None,
+    thesis: str | None,
+    model: str,
+    posted_at: str | None = None,
+    processed_at: str | None = None,
+) -> None:
+    processed_at = processed_at or utc_now()
+    bronze = database.execute(
+        "SELECT market_date FROM bronze_tweets WHERE tweet_id = ?", (tweet_id,)
+    ).fetchone()
+    day = bronze[0] if bronze and bronze[0] else market_date(posted_at, processed_at)
+    database.execute(
+        "INSERT OR REPLACE INTO silver_tips "
+        "(tweet_id, author, url, text, is_trading_tip, ticker, sentiment, entry_or_level, "
+        "thesis, model, processed_at, posted_at, market_date) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            tweet_id,
+            author,
+            url,
+            " ".join(text.split()),
+            int(is_trading_tip),
+            clean_ticker(ticker),
+            sentiment,
+            clean_text(entry_or_level),
+            clean_text(thesis),
+            model,
+            processed_at,
+            posted_at,
+            day,
+        ),
+    )
+    database.commit()
+
+
+def start_run(database: sqlite3.Connection, feed_url: str, model: str) -> int:
+    cursor = database.execute(
+        "INSERT INTO runs (started_at, feed_url, model, status) VALUES (?, ?, ?, 'running')",
+        (utc_now(), feed_url, model),
+    )
+    database.commit()
+    return int(cursor.lastrowid)
+
+
+def finish_run(
+    database: sqlite3.Connection,
+    run_id: int,
+    *,
+    posts_captured: int,
+    tips_found: int,
+    status: str,
+    error: str | None = None,
+) -> None:
+    database.execute(
+        "UPDATE runs SET finished_at = ?, posts_captured = ?, tips_found = ?, status = ?, error = ? "
+        "WHERE run_id = ?",
+        (utc_now(), posts_captured, tips_found, status, error, run_id),
+    )
+    database.commit()

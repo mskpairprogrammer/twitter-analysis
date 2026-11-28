@@ -1,0 +1,227 @@
+import contextlib
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from streamlit.testing.v1 import AppTest
+
+import admin_ops
+import medallion
+
+ADMIN_PAGE = Path(__file__).resolve().parent.parent / "pages" / "Admin.py"
+
+
+class OpsTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        root = Path(self.directory.name)
+        patches = [
+            patch.object(admin_ops, "LOG_DIR", root / "logs"),
+            patch.object(admin_ops, "LOCK_FILE", root / "logs" / "adhoc.lock"),
+            patch.dict(os.environ, {"DB_PATH": str(root / "test.db")}),
+        ]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+        self.addCleanup(self.directory.cleanup)
+
+    def test_parse_times_normalizes_and_rejects_bad_input(self):
+        self.assertEqual(admin_ops.parse_times("19:00, 7:05 11:30,7:05"), ["07:05", "11:30", "19:00"])
+        self.assertEqual(admin_ops.parse_times("  "), [])
+        for bad in ("25:00", "12:60", "noon", "7"):
+            with self.assertRaises(ValueError):
+                admin_ops.parse_times(bad)
+
+    def test_scrape_options_are_validated(self):
+        admin_ops.validate_scrape_options(100, 40, "https://x.com/i/lists/1")
+        for args in ((0, 10, ""), (501, 10, ""), (10, -1, ""), (10, 201, ""), (10, 10, "http://x.com/home"),
+                     (10, 10, "https://evil.example/x.com")):
+            with self.assertRaises(ValueError):
+                admin_ops.validate_scrape_options(*args)
+
+    def test_launch_builds_command_writes_lock_and_blocks_second_run(self):
+        process = Mock(pid=4321)
+        with patch.object(admin_ops.subprocess, "Popen", return_value=process) as popen:
+            pid, log = admin_ops.launch_scrape(50, 12, "https://x.com/home", headless=True)
+        command = popen.call_args.args[0]
+        self.assertEqual(pid, 4321)
+        self.assertEqual(
+            command[2:],
+            ["x_trade_scraper.py", "--max-posts", "50", "--max-scrolls", "12",
+             "--target-url", "https://x.com/home", "--headless"],
+        )
+        self.assertEqual(popen.call_args.kwargs["cwd"], admin_ops.PROJECT_DIR)
+        self.assertEqual(json.loads(admin_ops.LOCK_FILE.read_text())["pid"], 4321)
+        self.assertTrue(log.parent.exists())
+
+        with patch.object(admin_ops, "pid_alive", return_value=True):
+            self.assertEqual(admin_ops.active_pid(), 4321)
+            with self.assertRaisesRegex(RuntimeError, "already in progress"):
+                admin_ops.launch_scrape(10, 10)
+
+    def test_headless_mode_is_always_passed_explicitly(self):
+        with patch.object(admin_ops.subprocess, "Popen", return_value=Mock(pid=1)) as popen:
+            admin_ops.launch_scrape(5, 5, headless=False)
+            self.assertIn("--no-headless", popen.call_args.args[0])
+            admin_ops.LOCK_FILE.unlink()
+            admin_ops.launch_scrape(5, 5)  # falls back to config.toml [adhoc].headless
+            expected = "--headless" if admin_ops.settings.get("adhoc.headless") else "--no-headless"
+            self.assertIn(expected, popen.call_args.args[0])
+
+    def test_lock_is_cleared_when_process_ended_or_stale(self):
+        admin_ops.LOG_DIR.mkdir()
+        now = datetime.now(timezone.utc)
+        for started, alive in ((now, False), (now - timedelta(hours=3), True)):
+            admin_ops.LOCK_FILE.write_text(json.dumps({"pid": 1, "started_at": started.isoformat()}))
+            with patch.object(admin_ops, "pid_alive", return_value=alive):
+                self.assertIsNone(admin_ops.active_pid())
+            self.assertFalse(admin_ops.LOCK_FILE.exists())
+
+    def test_stop_run_cancels_running_rows(self):
+        admin_ops.LOG_DIR.mkdir()
+        admin_ops.LOCK_FILE.write_text(json.dumps({"pid": 99, "started_at": medallion.utc_now()}))
+        with contextlib.closing(sqlite3.connect(admin_ops.db_path())) as db:
+            medallion.init_schema(db)
+            medallion.start_run(db, "feed", "m")
+        with patch.object(admin_ops, "pid_alive", return_value=True), patch.object(
+            admin_ops.subprocess, "run"
+        ) as run:
+            self.assertTrue(admin_ops.stop_run())
+        if os.name == "nt":
+            self.assertEqual(run.call_args.args[0][0], "taskkill")
+        with contextlib.closing(sqlite3.connect(admin_ops.db_path())) as db:
+            self.assertEqual(db.execute("SELECT status FROM runs").fetchone(), ("cancelled",))
+        self.assertFalse(admin_ops.LOCK_FILE.exists())
+        self.assertFalse(admin_ops.stop_run())
+
+    def test_get_schedule_classifies_triggers_and_reads_arguments(self):
+        payload = {
+            "exists": True, "enabled": True, "state": "Ready", "next_run": "2026-11-28T11:00:00",
+            "last_run": None, "last_result": 0,
+            "triggers": [
+                {"time": "07:00", "days": 62}, {"time": "19:00", "days": 62}, {"time": "11:00", "days": 65},
+            ],
+            "arguments": "x_trade_scraper.py --max-posts 80 --max-scrolls 25 --log-file logs\\scrape.log",
+        }
+        with patch.object(admin_ops, "_powershell", return_value=json.dumps(payload)):
+            schedule = admin_ops.get_schedule()
+        self.assertEqual(schedule["weekday_times"], ["07:00", "19:00"])
+        self.assertEqual(schedule["weekend_times"], ["11:00"])
+        self.assertEqual((schedule["max_posts"], schedule["max_scrolls"]), (80, 25))
+        self.assertFalse(schedule["headless"])
+        payload["arguments"] += " --headless"
+        with patch.object(admin_ops, "_powershell", return_value=json.dumps(payload)):
+            self.assertTrue(admin_ops.get_schedule()["headless"])
+        payload["arguments"] = payload["arguments"].replace("--headless", "--no-headless")
+        with patch.object(admin_ops, "_powershell", return_value=json.dumps(payload)):
+            self.assertFalse(admin_ops.get_schedule()["headless"])
+        with patch.object(admin_ops, "_powershell", return_value='{"exists":false}'):
+            self.assertEqual(admin_ops.get_schedule(), {"exists": False})
+
+    def test_save_schedule_passes_arguments_and_keeps_disabled_state(self):
+        with patch.object(admin_ops, "get_schedule", return_value={"exists": True, "enabled": False}), patch.object(
+            admin_ops, "_powershell"
+        ) as shell:
+            admin_ops.save_schedule(["07:00", "11:30"], [], 90, 30, headless=False)
+        first = shell.call_args_list[0].args
+        self.assertEqual(first[first.index("-WeekdayTimes") + 1], "07:00,11:30")
+        self.assertEqual(first[first.index("-WeekendTimes") + 1], "")
+        self.assertEqual(first[first.index("-MaxPosts") + 1], "90")
+        self.assertIn("-Visible", first)
+        self.assertIn("Disable-ScheduledTask", shell.call_args_list[1].args[1])
+
+        with patch.object(admin_ops, "get_schedule", return_value={"exists": False}), patch.object(
+            admin_ops, "_powershell"
+        ) as shell:
+            admin_ops.save_schedule(["07:00"], [], 90, 30)
+        self.assertNotIn("-Visible", shell.call_args.args)
+        self.assertIn("-Headless", shell.call_args.args)
+
+        with patch.object(admin_ops, "_powershell") as shell, self.assertRaises(ValueError):
+            admin_ops.save_schedule([], [], 90, 30)
+        shell.assert_not_called()
+
+    def test_task_name_is_restricted(self):
+        with patch.dict(os.environ, {"SCHEDULE_TASK_NAME": "x'; calc; '"}):
+            with self.assertRaises(ValueError):
+                admin_ops.task_name()
+
+
+class AdminPageTests(unittest.TestCase):
+    SCHEDULE = {
+        "exists": True, "enabled": True, "state": "Ready", "next_run": "2026-11-28T07:00:00",
+        "last_run": None, "last_result": 0, "weekday_times": ["07:00"], "weekend_times": [],
+        "max_posts": 100, "max_scrolls": 40, "headless": True,
+    }
+
+    def run_page(self, env=None, schedule=None, interact=None):
+        with tempfile.TemporaryDirectory() as directory:
+            environment = {"DB_PATH": str(Path(directory) / "t.db"), "TARGET_URL": "", "ADMIN_PASSWORD": ""}
+            environment.update(env or {})
+            with patch.dict(os.environ, environment), patch.object(
+                admin_ops, "get_schedule", return_value=schedule or self.SCHEDULE
+            ), patch.object(admin_ops, "active_pid", return_value=None), patch.object(
+                admin_ops, "LOG_DIR", Path(directory) / "logs"
+            ):
+                app = AppTest.from_file(str(ADMIN_PAGE), default_timeout=30).run()
+                if interact:
+                    interact(app)
+                return app
+
+    @staticmethod
+    def button(app, text):
+        return next(b for b in app.button if text in b.label)
+
+    def test_page_renders_with_and_without_a_schedule(self):
+        app = self.run_page()
+        self.assertFalse(app.exception, app.exception)
+        self.assertEqual(len(app.tabs), 2)
+        self.assertEqual(app.metric[0].value, "Enabled")
+        app = self.run_page(schedule={"exists": False})
+        self.assertFalse(app.exception, app.exception)
+        self.assertEqual(len(app.metric), 0)
+
+    def test_start_run_button_launches_with_form_values(self):
+        def click(app):
+            self.button(app, "Start run").click().run()
+
+        with patch.object(admin_ops, "launch_scrape", return_value=(77, Path("logs/adhoc_x.log"))) as launch:
+            app = self.run_page(interact=click)
+        launch.assert_called_once_with(100, 40, "", True)
+        self.assertFalse(app.exception, app.exception)
+        self.assertTrue(any("PID 77" in item.value for item in app.success))
+
+    def test_start_run_failure_is_shown(self):
+        def click(app):
+            self.button(app, "Start run").click().run()
+
+        with patch.object(admin_ops, "launch_scrape", side_effect=RuntimeError("A run is already in progress.")):
+            app = self.run_page(interact=click)
+        self.assertTrue(any("already in progress" in item.value for item in app.error))
+
+    def test_password_gate_hides_controls_until_unlocked(self):
+        locked = self.run_page(env={"ADMIN_PASSWORD": "secret"})
+        self.assertEqual(len(locked.tabs), 0)
+
+        def attempt(password):
+            def interact(app):
+                app.text_input[0].input(password)
+                self.button(app, "Unlock").click().run()
+
+            return interact
+
+        wrong = self.run_page(env={"ADMIN_PASSWORD": "secret"}, interact=attempt("nope"))
+        self.assertEqual(len(wrong.tabs), 0)
+        self.assertTrue(wrong.error)
+        right = self.run_page(env={"ADMIN_PASSWORD": "secret"}, interact=attempt("secret"))
+        self.assertFalse(right.exception, right.exception)
+        self.assertEqual(len(right.tabs), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,185 @@
+import contextlib
+import io
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from playwright.sync_api import sync_playwright
+
+from x_trade_scraper import (
+    FeedProcessor,
+    TradeTip,
+    Tweet,
+    deny_media_permissions,
+    mask_headless_user_agent,
+    read_tweets,
+    scrape,
+    wait_for_manual_login,
+)
+
+
+def tweet(tweet_id, text="Trade $ABC above 10", posted_at=None):
+    return Tweet(tweet_id, "@alice", f"https://x.com/alice/status/{tweet_id}", text, posted_at)
+
+
+class ScraperTests(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.extractor = Mock()
+        self.extractor.extract.return_value = TradeTip(
+            is_trading_tip=True,
+            ticker="ABC",
+            sentiment="bullish",
+            entry_or_level="10",
+            thesis=None,
+        )
+        self.processor = FeedProcessor(self.db, self.extractor)
+
+    def tearDown(self):
+        self.db.close()
+
+    def test_browser_snapshot_filters_ads_and_quoted_text(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page()
+                page.set_content("""
+                    <article data-testid="tweet">
+                      <div data-testid="User-Name"><span>@someoneelse</span><span>@alice</span></div>
+                      <a href="/alice/status/1"><time datetime="2026-11-27T15:00:00.000Z">now</time></a>
+                      <div data-testid="tweetText">Buy $ABC at 10</div>
+                      <div role="link"><div data-testid="tweetText">quoted text</div></div>
+                    </article>
+                    <article data-testid="tweet">
+                      <div data-testid="User-Name">@sponsor</div>
+                      <a href="/sponsor/status/2"><time>now</time></a>
+                      <span>Ad</span><div data-testid="tweetText">Advertisement</div>
+                    </article>
+                    <article data-testid="tweet">
+                      <div data-testid="User-Name">@alice</div>
+                      <a href="/alice/status/3"><time>now</time></a>
+                      <div role="link"><div data-testid="tweetText">quoted only</div></div>
+                    </article>
+                    <article data-testid="tweet">
+                      <a href="https://example.com/alice/status/4"><time>now</time></a>
+                    </article>
+                """)
+                posts = read_tweets(page)
+                self.assertEqual(posts, [
+                    tweet("1", "Buy $ABC at 10", "2026-11-27T15:00:00.000Z"),
+                    tweet("3", ""),
+                ])
+            finally:
+                browser.close()
+
+    def test_login_detected_from_auth_cookie_and_closed_browser(self):
+        with tempfile.TemporaryDirectory() as profile, sync_playwright() as playwright:
+            context = playwright.chromium.launch_persistent_context(profile, headless=True)
+            try:
+                with patch("x_trade_scraper.time.sleep"):
+                    context.add_cookies([{"name": "auth_token", "value": "x", "url": "https://x.com"}])
+                    self.assertTrue(wait_for_manual_login(context))
+                    context.pages[0].close()
+                    self.assertFalse(wait_for_manual_login(context))
+            finally:
+                context.close()
+
+    def test_headless_user_agent_is_masked(self):
+        with tempfile.TemporaryDirectory() as profile, sync_playwright() as playwright:
+            context = playwright.chromium.launch_persistent_context(profile, headless=True)
+            try:
+                page = context.pages[0]
+                self.assertIn("HeadlessChrome", page.evaluate("navigator.userAgent"))
+                mask_headless_user_agent(context, page)
+                agent = page.evaluate("navigator.userAgent")
+                self.assertNotIn("Headless", agent)
+                self.assertIn("Chrome/", agent)
+            finally:
+                context.close()
+
+    def test_browser_denies_camera_and_microphone(self):
+        with tempfile.TemporaryDirectory() as profile, sync_playwright() as playwright:
+            context = playwright.chromium.launch_persistent_context(profile, headless=True)
+            try:
+                page = context.pages[0]
+                deny_media_permissions(context, page)
+                page.route(
+                    "https://example.test/",
+                    lambda route: route.fulfill(status=200, body="test", content_type="text/html"),
+                )
+                page.goto("https://example.test/")
+                for permission in ("camera", "microphone"):
+                    state = page.evaluate(
+                        "(name) => navigator.permissions.query({name}).then(p => p.state)",
+                        permission,
+                    )
+                    self.assertEqual(state, "denied")
+            finally:
+                context.close()
+
+    def test_seen_streak_ignores_dom_overlap_and_stops_before_new_post(self):
+        self.db.executemany("INSERT INTO seen_tweets VALUES (?)", [("1",), ("2",), ("3",)])
+        self.db.commit()
+        self.assertFalse(self.processor.process([tweet("1"), tweet("2")]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(self.processor.process([tweet("1"), tweet("2"), tweet("3"), tweet("4")]))
+        self.extractor.extract.assert_not_called()
+        self.assertIsNone(self.db.execute("SELECT id FROM seen_tweets WHERE id='4'").fetchone())
+
+    def test_new_post_resets_streak_and_textless_post_is_recorded(self):
+        self.db.executemany("INSERT INTO seen_tweets VALUES (?)", [("1",), ("2",), ("4",)])
+        self.db.commit()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertFalse(self.processor.process([tweet("1"), tweet("2"), tweet("3"), tweet("4"), tweet("5", "")]))
+        self.assertIn("@alice: https://x.com/alice/status/3", output.getvalue())
+        self.assertIn('"ticker": "ABC"', output.getvalue())
+        self.extractor.extract.assert_called_once_with(tweet("3"))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM seen_tweets").fetchone()[0], 5)
+
+    def test_stops_after_max_posts_new_captures(self):
+        processor = FeedProcessor(self.db, self.extractor, max_posts=2)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(processor.process([tweet("1"), tweet("2"), tweet("3")]))
+        self.assertEqual(self.extractor.extract.call_count, 2)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM seen_tweets").fetchone()[0], 2)
+
+    def test_null_strings_become_none(self):
+        tip = TradeTip(
+            is_trading_tip=True, ticker="null", sentiment="bullish", entry_or_level="None", thesis="x"
+        )
+        self.assertIsNone(tip.ticker)
+        self.assertIsNone(tip.entry_or_level)
+
+    def test_failed_extraction_is_not_recorded(self):
+        self.extractor.extract.side_effect = RuntimeError("API unavailable")
+        with self.assertRaisesRegex(RuntimeError, "API unavailable"):
+            self.processor.process([tweet("1")])
+        self.assertIsNone(self.db.execute("SELECT id FROM seen_tweets").fetchone())
+
+    def test_processed_ids_persist_across_connections(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "seen.db"
+            with contextlib.closing(sqlite3.connect(path)) as database, contextlib.redirect_stdout(io.StringIO()):
+                FeedProcessor(database, self.extractor).process([tweet("1")])
+            with contextlib.closing(sqlite3.connect(path)) as database:
+                self.assertEqual(database.execute("SELECT id FROM seen_tweets").fetchone(), ("1",))
+
+    def test_reads_after_each_down_and_up_scroll(self):
+        page = Mock()
+        processor = Mock()
+        processor.process.return_value = False
+        events = []
+        page.mouse.wheel.side_effect = lambda x, y: events.append(("scroll", y))
+        with patch("x_trade_scraper.read_tweets", side_effect=lambda _: events.append(("read",)) or []), \
+             patch("x_trade_scraper.time.sleep"), \
+             patch("x_trade_scraper.random.randint", side_effect=[600, 50]), \
+             patch("x_trade_scraper.random.random", return_value=0):
+            scrape(page, processor, 1)
+        self.assertEqual(events, [("read",), ("scroll", 600), ("read",), ("scroll", -50), ("read",)])
+
+
+if __name__ == "__main__":
+    unittest.main()

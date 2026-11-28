@@ -1,0 +1,90 @@
+"""Pure pandas helpers for period selection and gold-layer aggregation."""
+
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+import pandas as pd
+
+PERIODS = ["Today", "Last 7 days", "Last 30 days", "All time", "Custom"]
+_MOVER_ORDER = {"flipped": 0, "new": 1, "shifted": 2}
+
+
+def resolve_range(
+    period: str, today: date, custom: tuple[date, date] | None = None
+) -> tuple[str, str]:
+    """Inclusive (start, end) ISO dates for a dashboard period."""
+    if period == "Today":
+        start = end = today
+    elif period == "Last 7 days":
+        start, end = today - timedelta(days=6), today
+    elif period == "Last 30 days":
+        start, end = today - timedelta(days=29), today
+    elif period == "Custom" and custom:
+        start, end = sorted(custom)
+    elif period == "All time":
+        return "0001-01-01", "9999-12-31"
+    else:
+        start, end = today - timedelta(days=6), today
+    return start.isoformat(), end.isoformat()
+
+
+def ticker_summary(daily: pd.DataFrame) -> pd.DataFrame:
+    """Collapse gold_ticker_daily rows into one row per ticker."""
+    columns = ["ticker", "tips", "bullish", "bearish", "neutral", "net_sentiment"]
+    if daily.empty:
+        return pd.DataFrame(columns=columns)
+    summary = daily.groupby("ticker", as_index=False)[["tips", "bullish", "bearish", "neutral"]].sum()
+    summary["net_sentiment"] = ((summary.bullish - summary.bearish) / summary.tips).round(2)
+    return summary.sort_values(["tips", "ticker"], ascending=[False, True]).reset_index(drop=True)
+
+
+def author_summary(daily: pd.DataFrame) -> pd.DataFrame:
+    """Collapse gold_author_daily rows into one row per author."""
+    columns = ["author", "posts_analyzed", "tips", "tip_rate", "bullish", "bearish"]
+    if daily.empty:
+        return pd.DataFrame(columns=columns)
+    summary = daily.groupby("author", as_index=False)[
+        ["posts_analyzed", "tips", "bullish", "bearish"]
+    ].sum()
+    summary["tip_rate"] = (summary.tips / summary.posts_analyzed).round(2)
+    summary = summary.sort_values(["tips", "posts_analyzed"], ascending=False).reset_index(drop=True)
+    return summary[columns]
+
+
+def movers(daily: pd.DataFrame, latest: str) -> tuple[pd.DataFrame, str | None]:
+    """Tickers whose sentiment changed on `latest` versus the previous active day.
+
+    Returns (frame, previous_date). Status is "flipped" (sign change), "new"
+    (not mentioned on the previous active day) or "shifted" (net sentiment
+    moved by 0.5 or more).
+    """
+    columns = ["ticker", "status", "tips", "net_sentiment", "prev_net_sentiment", "change"]
+    current = daily[daily.market_date == latest].set_index("ticker")
+    earlier = daily[daily.market_date < latest]
+    if current.empty or earlier.empty:
+        return pd.DataFrame(columns=columns), None
+
+    previous_date = earlier.market_date.max()
+    previous = daily[daily.market_date == previous_date].set_index("ticker")
+    frame = current[["tips", "net_sentiment"]].join(
+        previous[["net_sentiment"]].rename(columns={"net_sentiment": "prev_net_sentiment"})
+    )
+    frame["change"] = (frame.net_sentiment - frame.prev_net_sentiment).round(2)
+
+    def classify(row: pd.Series) -> str | None:
+        if pd.isna(row.prev_net_sentiment):
+            return "new"
+        if row.prev_net_sentiment * row.net_sentiment < 0:
+            return "flipped"
+        if abs(row.change) >= 0.5:
+            return "shifted"
+        return None
+
+    frame["status"] = frame.apply(classify, axis=1)
+    frame = frame[frame.status.notna()].reset_index()
+    if frame.empty:
+        return pd.DataFrame(columns=columns), previous_date
+    frame["order"] = frame.status.map(_MOVER_ORDER)
+    frame = frame.sort_values(["order", "tips"], ascending=[True, False])
+    return frame[columns].reset_index(drop=True), previous_date

@@ -1,0 +1,258 @@
+import contextlib
+import io
+import os
+import sqlite3
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+from unittest.mock import Mock
+
+import pandas as pd
+from streamlit.testing.v1 import AppTest
+
+import analytics
+import medallion
+from x_trade_scraper import FeedProcessor, TradeTip, Tweet
+
+DASHBOARD = Path(__file__).resolve().parent.parent / "dashboard.py"
+
+
+def tweet(tweet_id, text="Buy $ABC above 10", posted_at=None):
+    return Tweet(tweet_id, "@alice", f"https://x.com/alice/status/{tweet_id}", text, posted_at)
+
+
+def tip(**overrides):
+    values = dict(
+        is_trading_tip=True, ticker="$abc", sentiment="bullish", entry_or_level="not specified", thesis="  x  y "
+    )
+    return TradeTip(**{**values, **overrides})
+
+
+def add_tip(db, tweet_id, author, ticker, sentiment, posted_at, is_tip=True):
+    medallion.write_bronze(
+        db, tweet_id=tweet_id, author=author, url="u", text="t", feed_url="f", posted_at=posted_at
+    )
+    medallion.write_silver(
+        db, tweet_id=tweet_id, author=author, url="u", text="t", is_trading_tip=is_tip, ticker=ticker,
+        sentiment=sentiment, entry_or_level=None, thesis=None, model="m", posted_at=posted_at,
+    )
+
+
+class MedallionTests(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.extractor = Mock()
+        self.extractor.extract.return_value = tip()
+        self.processor = FeedProcessor(self.db, self.extractor, feed_url="https://x.com/home", model_name="m")
+
+    def tearDown(self):
+        self.db.close()
+
+    def test_new_post_flows_through_bronze_and_silver_with_cleaning(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.processor.process([tweet("1", posted_at="2026-11-28T02:30:00.000Z")])
+        bronze = self.db.execute("SELECT tweet_id, text, feed_url, market_date FROM bronze_tweets").fetchall()
+        silver = self.db.execute(
+            "SELECT ticker, sentiment, entry_or_level, thesis, model, market_date FROM silver_tips"
+        ).fetchall()
+        self.assertEqual(bronze, [("1", "Buy $ABC above 10", "https://x.com/home", "2026-11-27")])
+        self.assertEqual(silver, [("ABC", "bullish", None, "x y", "m", "2026-11-27")])
+        self.assertEqual(self.processor.tips_found, 1)
+
+    def test_failed_llm_call_keeps_bronze_and_allows_retry(self):
+        self.extractor.extract.side_effect = RuntimeError("down")
+        with self.assertRaises(RuntimeError):
+            self.processor.process([tweet("1")])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM bronze_tweets").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM silver_tips").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM seen_tweets").fetchone()[0], 0)
+
+        self.extractor.extract.side_effect = None
+        self.extractor.extract.return_value = tip()
+        retry = FeedProcessor(self.db, self.extractor)
+        with contextlib.redirect_stdout(io.StringIO()):
+            retry.process([tweet("1")])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM bronze_tweets").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM silver_tips").fetchone()[0], 1)
+
+    def test_textless_post_is_bronze_only(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.processor.process([tweet("1", "")])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM bronze_tweets").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM silver_tips").fetchone()[0], 0)
+
+    def test_market_date_uses_eastern_time_and_falls_back(self):
+        self.assertEqual(medallion.market_date("2026-11-28T02:30:00.000Z", "x"), "2026-11-27")
+        self.assertEqual(medallion.market_date("2026-11-28T06:00:00+00:00", "x"), "2026-11-28")
+        self.assertEqual(medallion.market_date(None, "2026-11-28T15:00:00+00:00"), "2026-11-28")
+        self.assertEqual(medallion.market_date("garbage", "2026-11-28T15:00:00+00:00"), "2026-11-28")
+
+    def test_old_database_is_migrated_and_dated(self):
+        old = sqlite3.connect(":memory:")
+        old.executescript(
+            """
+            CREATE TABLE bronze_tweets (tweet_id TEXT PRIMARY KEY, author TEXT NOT NULL, url TEXT NOT NULL,
+                text TEXT NOT NULL, feed_url TEXT NOT NULL, scraped_at TEXT NOT NULL);
+            CREATE TABLE silver_tips (tweet_id TEXT PRIMARY KEY, author TEXT NOT NULL, url TEXT NOT NULL,
+                text TEXT NOT NULL, is_trading_tip INTEGER NOT NULL, ticker TEXT, sentiment TEXT,
+                entry_or_level TEXT, thesis TEXT, model TEXT NOT NULL, processed_at TEXT NOT NULL);
+            INSERT INTO bronze_tweets VALUES ('1','@a','u','','f','2026-11-28T02:40:00+00:00');
+            INSERT INTO silver_tips VALUES ('1','@a','u','',1,'ABC','bullish',NULL,NULL,'m','2026-11-28T02:40:00+00:00');
+            """
+        )
+        medallion.init_schema(old)
+        medallion.init_schema(old)  # idempotent
+        self.assertEqual(old.execute("SELECT market_date FROM bronze_tweets").fetchone(), ("2026-11-27",))
+        self.assertEqual(old.execute("SELECT market_date FROM silver_tips").fetchone(), ("2026-11-27",))
+        old.close()
+
+    def test_gold_views_are_daily_and_count_tips_only(self):
+        add_tip(self.db, "1", "@a", "abc", "bullish", "2026-11-27T15:00:00Z")
+        add_tip(self.db, "2", "@b", "$ABC", "bearish", "2026-11-27T16:00:00Z")
+        add_tip(self.db, "3", "@a", "ABC", "bullish", "2026-11-28T15:00:00Z")
+        add_tip(self.db, "4", "@a", None, None, "2026-11-28T16:00:00Z", is_tip=False)
+        medallion.write_bronze(
+            self.db, tweet_id="5", author="@a", url="u", text="", feed_url="f", posted_at="2026-11-28T17:00:00Z"
+        )
+
+        self.assertEqual(
+            self.db.execute(
+                "SELECT market_date, ticker, tips, bullish, bearish, net_sentiment FROM gold_ticker_daily "
+                "ORDER BY market_date"
+            ).fetchall(),
+            [("2026-11-27", "ABC", 2, 1, 1, 0.0), ("2026-11-28", "ABC", 1, 1, 0, 1.0)],
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT market_date, author, posts_analyzed, tips FROM gold_author_daily "
+                "WHERE author = '@a' ORDER BY market_date"
+            ).fetchall(),
+            [("2026-11-27", "@a", 1, 1), ("2026-11-28", "@a", 2, 1)],
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT market_date, posts, analyzed, tips, bullish, bearish FROM gold_daily_overview "
+                "ORDER BY market_date"
+            ).fetchall(),
+            [("2026-11-27", 2, 2, 2, 1, 1), ("2026-11-28", 3, 2, 1, 1, 0)],
+        )
+
+    def test_schema_setup_is_one_time_and_read_only_afterwards(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with contextlib.closing(sqlite3.connect(Path(directory) / "t.db")) as db:
+                medallion.init_schema(db)
+                self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], medallion.SCHEMA_VERSION)
+                statements = []
+                db.set_trace_callback(statements.append)
+                medallion.init_schema(db)
+                self.assertEqual(statements, ["PRAGMA user_version"])
+
+    def test_run_log_records_success_and_failure(self):
+        first = medallion.start_run(self.db, "feed", "m")
+        self.assertEqual(self.db.execute("SELECT status FROM runs WHERE run_id = ?", (first,)).fetchone(), ("running",))
+        medallion.finish_run(self.db, first, posts_captured=5, tips_found=2, status="ok")
+        second = medallion.start_run(self.db, "feed", "m")
+        medallion.finish_run(self.db, second, posts_captured=0, tips_found=0, status="error", error="expired")
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status, posts_captured, tips_found, error FROM runs ORDER BY run_id"
+            ).fetchall(),
+            [("ok", 5, 2, None), ("error", 0, 0, "expired")],
+        )
+
+
+class AnalyticsTests(unittest.TestCase):
+    def test_resolve_range(self):
+        today = date(2026, 11, 27)
+        self.assertEqual(analytics.resolve_range("Today", today), ("2026-11-27", "2026-11-27"))
+        self.assertEqual(analytics.resolve_range("Last 7 days", today), ("2026-11-21", "2026-11-27"))
+        self.assertEqual(analytics.resolve_range("Last 30 days", today), ("2026-10-29", "2026-11-27"))
+        self.assertEqual(analytics.resolve_range("All time", today)[0], "0001-01-01")
+        self.assertEqual(
+            analytics.resolve_range("Custom", today, (date(2026, 11, 5), date(2026, 11, 1))),
+            ("2026-11-01", "2026-11-05"),
+        )
+        self.assertEqual(analytics.resolve_range("Custom", today), ("2026-11-21", "2026-11-27"))
+
+    def daily(self):
+        return pd.DataFrame(
+            [
+                ("2026-11-26", "AAA", 2, 2, 0, 0, 1.0),
+                ("2026-11-26", "BBB", 2, 1, 1, 0, 0.0),
+                ("2026-11-26", "CCC", 1, 1, 0, 0, 1.0),
+                ("2026-11-27", "AAA", 2, 0, 2, 0, -1.0),
+                ("2026-11-27", "BBB", 1, 1, 0, 0, 1.0),
+                ("2026-11-27", "CCC", 1, 1, 0, 0, 1.0),
+                ("2026-11-27", "DDD", 3, 3, 0, 0, 1.0),
+            ],
+            columns=["market_date", "ticker", "tips", "bullish", "bearish", "neutral", "net_sentiment"],
+        )
+
+    def test_ticker_summary_adds_days_and_recomputes_net(self):
+        summary = analytics.ticker_summary(self.daily()).set_index("ticker")
+        self.assertEqual(summary.loc["AAA", "tips"], 4)
+        self.assertEqual(summary.loc["AAA", "net_sentiment"], 0.0)
+        self.assertEqual(summary.index[0], "AAA")
+        self.assertTrue(analytics.ticker_summary(self.daily().iloc[0:0]).empty)
+
+    def test_author_summary(self):
+        daily = pd.DataFrame(
+            [("d1", "@a", 4, 2, 1, 1), ("d2", "@a", 2, 1, 1, 0), ("d1", "@b", 1, 0, 0, 0)],
+            columns=["market_date", "author", "posts_analyzed", "tips", "bullish", "bearish"],
+        )
+        summary = analytics.author_summary(daily).set_index("author")
+        self.assertEqual((summary.loc["@a", "posts_analyzed"], summary.loc["@a", "tips"]), (6, 3))
+        self.assertEqual(summary.loc["@a", "tip_rate"], 0.5)
+
+    def test_movers_flag_flips_new_and_shifts_only(self):
+        moved, previous = analytics.movers(self.daily(), "2026-11-27")
+        self.assertEqual(previous, "2026-11-26")
+        self.assertEqual(dict(zip(moved.ticker, moved.status)), {"AAA": "flipped", "DDD": "new", "BBB": "shifted"})
+        self.assertNotIn("CCC", moved.ticker.tolist())
+        self.assertEqual(moved.ticker.tolist()[0], "AAA")
+
+    def test_movers_without_history(self):
+        moved, previous = analytics.movers(self.daily(), "2026-11-26")
+        self.assertTrue(moved.empty)
+        self.assertIsNone(previous)
+
+
+class DashboardTests(unittest.TestCase):
+    def run_dashboard(self, populate, period=None):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                medallion.init_schema(db)
+                if populate:
+                    add_tip(db, "1", "@a", "abc", "bullish", "2026-11-26T15:00:00Z")
+                    add_tip(db, "2", "@a", "abc", "bearish", "2026-11-27T15:00:00Z")
+                    add_tip(db, "3", "@b", "xyz", "bullish", "2026-11-27T16:00:00Z")
+                    run_id = medallion.start_run(db, "feed", "m")
+                    medallion.finish_run(db, run_id, posts_captured=3, tips_found=3, status="error", error="boom")
+            os.environ["DB_PATH"] = str(path)
+            try:
+                app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+                if period:
+                    app.sidebar.radio[0].set_value(period).run()
+                return app
+            finally:
+                del os.environ["DB_PATH"]
+
+    def test_dashboard_renders_for_every_period_and_empty_database(self):
+        self.assertFalse(self.run_dashboard(False).exception)
+        for period in analytics.PERIODS:
+            app = self.run_dashboard(True, period)
+            self.assertFalse(app.exception, f"{period}: {app.exception}")
+            self.assertEqual(len(app.tabs), 5)
+            self.assertEqual(len(app.metric), 5)
+
+    def test_all_time_period_counts_every_day(self):
+        app = self.run_dashboard(True, "All time")
+        self.assertEqual(app.metric[0].value, "3")
+        self.assertEqual(app.metric[2].value, "3")
+
+
+if __name__ == "__main__":
+    unittest.main()
