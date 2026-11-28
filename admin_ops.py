@@ -167,6 +167,49 @@ def tail(path: Path, lines: int = 40) -> str:
     return "\n".join(text.splitlines()[-lines:])
 
 
+# Per-run counts. Finished runs record their own totals; a run that is still in
+# progress, was cancelled, or crashed has none, so they are derived from the rows
+# captured inside the run's time window (up to the next run's start).
+_RUN_COUNTS_SQL = """
+SELECT
+    r.run_id,
+    r.status,
+    COALESCE(r.posts_captured, (
+        SELECT COUNT(*) FROM bronze_tweets b
+        WHERE b.scraped_at >= r.started_at AND b.scraped_at <= COALESCE(
+            r.finished_at, (SELECT MIN(n.started_at) FROM runs n WHERE n.run_id > r.run_id), '9999')
+    )) AS posts,
+    COALESCE(r.tips_found, (
+        SELECT COUNT(*) FROM silver_tips s
+        WHERE s.is_trading_tip = 1 AND s.processed_at >= r.started_at AND s.processed_at <= COALESCE(
+            r.finished_at, (SELECT MIN(n.started_at) FROM runs n WHERE n.run_id > r.run_id), '9999')
+    )) AS tips
+FROM runs r
+ORDER BY r.run_id
+"""
+
+
+def run_counters(path: Path | None = None) -> dict:
+    """Cumulative runs / posts retrieved / tips made, plus the latest run's share.
+
+    The latest run counts live while it is in progress, so the totals tick up as
+    posts arrive and settle on the final numbers when it finishes.
+    """
+    with closing(sqlite3.connect(path or db_path())) as database:
+        medallion.init_schema(database)
+        rows = database.execute(_RUN_COUNTS_SQL).fetchall()
+    runs = [{"run_id": i, "status": status, "posts": posts, "tips": tips} for i, status, posts, tips in rows]
+    last = runs[-1] if runs else None
+    if last:
+        last = {**last, "running": last["status"] == "running"}
+    return {
+        "runs": sum(run["status"] != "running" for run in runs),
+        "posts": sum(run["posts"] for run in runs),
+        "tips": sum(run["tips"] for run in runs),
+        "last": last,
+    }
+
+
 # ------------------------------------------------------------------ schedule
 
 

@@ -68,7 +68,33 @@ def run_status() -> None:
     st.dataframe(runs, hide_index=True, width="stretch")
 
 
+@st.fragment(run_every=3)
+def run_counters_panel() -> None:
+    totals = admin_ops.run_counters()
+    last = totals["last"]
+    running = bool(last and last["running"])
+    suffix = "so far" if running else "last run"
+    columns = st.columns(4)
+    columns[0].metric(
+        "Trips made", totals["runs"], delta="1 in progress" if running else None, delta_color="off"
+    )
+    columns[1].metric(
+        "Posts retrieved", f"{totals['posts']:,}", delta=f"+{last['posts']} {suffix}" if last else None
+    )
+    columns[2].metric(
+        "Trading tips found", f"{totals['tips']:,}", delta=f"+{last['tips']} {suffix}" if last else None
+    )
+    columns[3].metric(
+        "Tip rate", f"{totals['tips'] / totals['posts']:.0%}" if totals["posts"] else "—", delta_color="off"
+    )
+    st.caption(
+        "A trip is one run of the scraper to X, scheduled or manual. Totals cover every run in the run log "
+        "and count up live while a run is in progress."
+    )
+
+
 def run_now_tab() -> None:
+    run_counters_panel()
     st.caption(
         "Starts the scraper on this computer and loads new posts into bronze, silver and gold. "
         "Already-seen posts are skipped. Uncheck background mode to watch the browser."

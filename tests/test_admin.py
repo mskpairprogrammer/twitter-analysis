@@ -151,6 +151,58 @@ class OpsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 admin_ops.task_name()
 
+    def test_run_counters_total_finished_runs_and_count_live_progress(self):
+        path = admin_ops.db_path()
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            medallion.init_schema(db)
+            self.assertEqual(
+                admin_ops.run_counters(), {"runs": 0, "posts": 0, "tips": 0, "last": None}
+            )
+            first = medallion.start_run(db, "feed", "m")
+            medallion.finish_run(db, first, posts_captured=10, tips_found=4, status="ok")
+            failed = medallion.start_run(db, "feed", "m")
+            medallion.finish_run(db, failed, posts_captured=3, tips_found=1, status="error", error="x")
+
+            # A run in progress: its counts come from rows captured since it started.
+            live = medallion.start_run(db, "feed", "m")
+            started = db.execute("SELECT started_at FROM runs WHERE run_id = ?", (live,)).fetchone()[0]
+            for i, is_tip in enumerate((True, False, True)):
+                medallion.write_bronze(
+                    db, tweet_id=f"l{i}", author="@a", url="u", text="t", feed_url="f", scraped_at=started
+                )
+                medallion.write_silver(
+                    db, tweet_id=f"l{i}", author="@a", url="u", text="t", is_trading_tip=is_tip, ticker="ABC",
+                    sentiment="bullish", entry_or_level=None, thesis=None, model="m", processed_at=started,
+                )
+            # Older rows must not leak into the live run.
+            medallion.write_bronze(
+                db, tweet_id="old", author="@a", url="u", text="t", feed_url="f",
+                scraped_at="2000-01-01T00:00:00+00:00",
+            )
+
+        counters = admin_ops.run_counters()
+        self.assertEqual((counters["runs"], counters["posts"], counters["tips"]), (2, 16, 7))
+        self.assertEqual(counters["last"], {"run_id": live, "status": "running", "posts": 3, "tips": 2, "running": True})
+
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            medallion.finish_run(db, live, posts_captured=3, tips_found=2, status="ok")
+        counters = admin_ops.run_counters()
+        self.assertEqual((counters["runs"], counters["posts"], counters["tips"]), (3, 16, 7))
+        self.assertFalse(counters["last"]["running"])
+
+    def test_cancelled_run_counts_the_posts_it_captured_before_stopping(self):
+        with contextlib.closing(sqlite3.connect(admin_ops.db_path())) as db:
+            medallion.init_schema(db)
+            run_id = medallion.start_run(db, "feed", "m")
+            started = db.execute("SELECT started_at FROM runs").fetchone()[0]
+            medallion.write_bronze(db, tweet_id="a", author="@a", url="u", text="t", feed_url="f", scraped_at=started)
+            db.execute("UPDATE runs SET status = 'cancelled', finished_at = ?", (medallion.utc_now(),))
+            db.commit()
+            later = medallion.start_run(db, "feed", "m")  # a later run must not claim the earlier run's posts
+            medallion.finish_run(db, later, posts_captured=0, tips_found=0, status="ok")
+        counters = admin_ops.run_counters()
+        self.assertEqual((counters["runs"], counters["posts"]), (2, 1))
+
 
 class AdminPageTests(unittest.TestCase):
     SCHEDULE = {
@@ -177,14 +229,41 @@ class AdminPageTests(unittest.TestCase):
     def button(app, text):
         return next(b for b in app.button if text in b.label)
 
+    @staticmethod
+    def metrics(app):
+        return {metric.label: metric for metric in app.metric}
+
     def test_page_renders_with_and_without_a_schedule(self):
         app = self.run_page()
         self.assertFalse(app.exception, app.exception)
         self.assertEqual(len(app.tabs), 2)
-        self.assertEqual(app.metric[0].value, "Enabled")
+        self.assertEqual(self.metrics(app)["Status"].value, "Enabled")
         app = self.run_page(schedule={"exists": False})
         self.assertFalse(app.exception, app.exception)
-        self.assertEqual(len(app.metric), 0)
+        self.assertNotIn("Status", self.metrics(app))
+
+    def test_counters_show_totals_from_the_run_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "t.db"
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                medallion.init_schema(db)
+                for posts, tips in ((10, 4), (20, 5)):
+                    run_id = medallion.start_run(db, "feed", "m")
+                    medallion.finish_run(db, run_id, posts_captured=posts, tips_found=tips, status="ok")
+            with patch.dict(os.environ, {"DB_PATH": str(path), "TARGET_URL": "", "ADMIN_PASSWORD": ""}), patch.object(
+                admin_ops, "get_schedule", return_value=self.SCHEDULE
+            ), patch.object(admin_ops, "active_pid", return_value=None), patch.object(
+                admin_ops, "LOG_DIR", Path(directory) / "logs"
+            ):
+                app = AppTest.from_file(str(ADMIN_PAGE), default_timeout=30).run()
+        self.assertFalse(app.exception, app.exception)
+        metrics = self.metrics(app)
+        self.assertEqual(metrics["Trips made"].value, "2")
+        self.assertEqual(metrics["Posts retrieved"].value, "30")
+        self.assertEqual(metrics["Posts retrieved"].delta, "+20 last run")
+        self.assertEqual(metrics["Trading tips found"].value, "9")
+        self.assertEqual(metrics["Trading tips found"].delta, "+5 last run")
+        self.assertEqual(metrics["Tip rate"].value, "30%")
 
     def test_start_run_button_launches_with_form_values(self):
         def click(app):

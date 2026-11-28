@@ -197,7 +197,10 @@ location is `scraper.database` in `config.toml` (or `DB_PATH`).
 
 The dashboard has an **Admin** page in its sidebar (http://localhost:8501/Admin):
 
-- **Run now:** start a scrape immediately with a chosen number of posts and
+- **Run now:** a live counter strip (trips made, posts retrieved, trading tips
+  found, tip rate) sits above the form. A "trip" is one run of the scraper to X,
+  scheduled or manual; totals come from the run log and count up while a run is
+  in progress. Below it, start a scrape immediately with a chosen number of posts and
   scrolls and an optional feed URL. It runs in the background (headless, no
   window) by default; untick that to watch the browser. It shows live status and
   the log, lets you stop a run, and lists recent runs. Only one run at a time is
