@@ -1,3 +1,4 @@
+<img width="2550" height="1347" alt="2026-11-27_22-56-30" src="https://github.com/user-attachments/assets/45f55393-8c32-4a11-a19a-87239c80e3ab" />
 # X trading-tip scraper
 
 Scrolls an authenticated X (Twitter) feed with Playwright, captures new posts
