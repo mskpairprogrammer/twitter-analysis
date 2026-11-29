@@ -38,7 +38,7 @@ def require_login() -> None:
 
 
 def recent_runs(limit: int = 10) -> pd.DataFrame:
-    with closing(sqlite3.connect(admin_ops.db_path())) as database:
+    with closing(medallion.connect(admin_ops.db_path())) as database:
         medallion.init_schema(database)
         return pd.read_sql_query("SELECT * FROM runs ORDER BY run_id DESC LIMIT ?", database, params=(limit,))
 
@@ -51,17 +51,20 @@ def _elapsed(started_at: str) -> str:
     return f"{seconds // 60}:{seconds % 60:02d}"
 
 
-@st.fragment(run_every=2)
-def run_banner() -> None:
-    """Always-visible run state at the top of the tab: running (live), or the last result."""
+@st.fragment(run_every=3)
+def live_run_panel() -> None:
+    """Single polling fragment for the run banner, counters, log tail, and recent runs."""
     pid = admin_ops.active_pid()
-    runs = recent_runs(1)
+    lock = admin_ops.active_lock() if pid is not None else None
+    runs = recent_runs()
+    totals = admin_ops.run_counters()
     last = runs.iloc[0] if not runs.empty else None
+
     if pid is not None or (last is not None and last.status == "running"):
         live = last is not None and last.status == "running"
-        counts = (admin_ops.run_counters()["last"] if live else None) or {"posts": 0, "tips": 0}
+        counts = (totals["last"] if live else None) or {"posts": 0, "tips": 0}
         origin = f"PID {pid}" if pid is not None else "started outside this page"
-        limits = admin_ops.active_limits()
+        limits = admin_ops.active_limits(lock) if lock is not None else None
         origin += f" · {limits}" if limits else ""
         title = f"Run #{last.run_id} in progress" if live else "Run starting (opening the browser)"
         elapsed = f" · running for {_elapsed(last.started_at)}" if live else ""
@@ -78,33 +81,20 @@ def run_banner() -> None:
     else:
         st.warning(f"Last run #{last.run_id} {last.status}: {last.error}")
 
-
-@st.fragment(run_every=3)
-def run_status() -> None:
-    pid = admin_ops.active_pid()
-    log = admin_ops.latest_log()
-    if log is not None:
-        with st.expander(f"Latest ad hoc log · {log.name}", expanded=pid is not None):
-            st.code(admin_ops.tail(log) or "(empty)", language=None)
-    st.caption("Recent runs")
-    st.dataframe(recent_runs(), hide_index=True, width="stretch")
-
-
-@st.fragment(run_every=3)
-def run_counters_panel() -> None:
-    totals = admin_ops.run_counters()
-    last = totals["last"]
-    running = bool(last and last["running"])
+    last_counter = totals["last"]
+    running = bool(last_counter and last_counter["running"])
     suffix = "so far" if running else "last run"
     columns = st.columns(4)
     columns[0].metric(
         "Trips made", totals["runs"], delta="1 in progress" if running else None, delta_color="off"
     )
     columns[1].metric(
-        "Posts retrieved", f"{totals['posts']:,}", delta=f"+{last['posts']} {suffix}" if last else None
+        "Posts retrieved", f"{totals['posts']:,}", delta=f"+{last_counter['posts']} {suffix}" if last_counter else None
     )
     columns[2].metric(
-        "Trading tips found", f"{totals['tips']:,}", delta=f"+{last['tips']} {suffix}" if last else None
+        "Trading tips found",
+        f"{totals['tips']:,}",
+        delta=f"+{last_counter['tips']} {suffix}" if last_counter else None,
     )
     columns[3].metric(
         "Tip rate", f"{totals['tips'] / totals['posts']:.0%}" if totals["posts"] else "—", delta_color="off"
@@ -114,13 +104,20 @@ def run_counters_panel() -> None:
         "and count up live while a run is in progress."
     )
 
+    log = admin_ops.latest_log()
+    if log is not None:
+        with st.expander(f"Latest ad hoc log · {log.name}", expanded=pid is not None):
+            st.code(admin_ops.tail(log) or "(empty)", language=None)
+    st.caption("Recent runs")
+    st.dataframe(runs, hide_index=True, width="stretch")
 
-def show_flash() -> None:
-    """Show the outcome of the last Start click, which is kept across the refresh it triggers."""
-    flash = st.session_state.pop("run_flash", None)
+
+def show_flash(key: str = "run_flash", success_icon: str = "▶️") -> None:
+    """Show a flash message kept across a rerun."""
+    flash = st.session_state.pop(key, None)
     if flash:
         kind, message = flash
-        st.toast(message, icon="▶️" if kind == "success" else "⚠️")
+        st.toast(message, icon=success_icon if kind == "success" else "⚠️")
         (st.success if kind == "success" else st.error)(message)
 
 
@@ -163,9 +160,7 @@ def run_now_tab() -> None:
             st.session_state.run_flash = ("error", str(error))
         st.rerun()  # redraw so the message and live banner appear immediately
     show_flash()
-    run_banner()
-    run_counters_panel()
-    run_status()
+    live_run_panel()
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -184,17 +179,25 @@ def schedule_tab() -> None:
         st.error(f"Could not read the schedule: {error}")
         return
 
+    show_flash("schedule_flash", success_icon="💾")
     name = admin_ops.task_name()
     if not schedule["exists"]:
         st.info(f"No scheduled task named **{name}** yet. Configure times below and save to create it.")
     else:
+        last_result = (
+            "—"
+            if schedule["last_run"] is None
+            else ("OK" if schedule["last_result"] == 0 else str(schedule["last_result"]))
+        )
         columns = st.columns(4)
         columns[0].metric("Status", "Enabled" if schedule["enabled"] else "Disabled")
         columns[1].metric("Next run", (schedule["next_run"] or "—").replace("T", " "))
         columns[2].metric("Last run", (schedule["last_run"] or "never").replace("T", " "))
-        columns[3].metric("Last result", "OK" if schedule["last_result"] == 0 else str(schedule["last_result"]))
+        columns[3].metric("Last result", last_result)
 
     defaults = settings.section("schedule")
+    saved_posts = defaults["max_posts"] if schedule.get("max_posts") is None else schedule["max_posts"]
+    saved_scrolls = defaults["max_scrolls"] if schedule.get("max_scrolls") is None else schedule["max_scrolls"]
     with st.form("schedule"):
         st.caption("Times are 24-hour local time, comma separated. The task runs only while you are logged on.")
         weekday_text = st.text_input(
@@ -206,12 +209,8 @@ def schedule_tab() -> None:
             value=", ".join(schedule["weekend_times"] if schedule["exists"] else defaults["weekend_times"]),
         )
         left, right = st.columns(2)
-        max_posts = left.number_input(
-            "Max new posts per run", 1, admin_ops.MAX_POSTS, schedule.get("max_posts") or defaults["max_posts"]
-        )
-        max_scrolls = right.number_input(
-            "Max scrolls per run", 0, admin_ops.MAX_SCROLLS, schedule.get("max_scrolls") or defaults["max_scrolls"]
-        )
+        max_posts = left.number_input("Max new posts per run", 1, admin_ops.MAX_POSTS, saved_posts)
+        max_scrolls = right.number_input("Max scrolls per run", 0, admin_ops.MAX_SCROLLS, saved_scrolls)
         background = st.checkbox(
             "Run in background (no window)",
             value=schedule["headless"] if schedule["exists"] else defaults["headless"],
@@ -227,7 +226,7 @@ def schedule_tab() -> None:
                 int(max_scrolls),
                 background,
             )
-            st.success("Schedule saved.")
+            st.session_state.schedule_flash = ("success", "Schedule saved.")
             cached_schedule.clear()
             st.rerun()
         except (ValueError, RuntimeError) as error:
@@ -289,6 +288,7 @@ def reset_tab() -> None:
         st.toast(str(error), icon="⚠️")
         st.error(str(error))
         return
+    st.cache_data.clear()
     removed = ", ".join(f"{name}: {count:,}" for name, count in result["removed"].items())
     st.toast("Tables purged.", icon="🗑")
     st.success(f"Purged ({removed}). Backup: {result['backup'].name}")

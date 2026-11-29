@@ -5,7 +5,6 @@ Run with: streamlit run dashboard.py
 
 from __future__ import annotations
 
-import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
 
@@ -24,7 +23,7 @@ BETWEEN = "market_date BETWEEN ? AND ?"
 
 @st.cache_data(ttl=10)
 def load(path: str, query: str, params: tuple = ()) -> pd.DataFrame:
-    with closing(sqlite3.connect(path)) as database:
+    with closing(medallion.connect(path)) as database:
         return pd.read_sql_query(query, database, params=params)
 
 
@@ -33,21 +32,24 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
 
 
 def prepare_database() -> None:
-    with closing(sqlite3.connect(DB_PATH)) as database:
+    with closing(medallion.connect(DB_PATH)) as database:
         medallion.init_schema(database)
 
 
 def choose_period() -> tuple[str, str, str]:
-    today = datetime.now(medallion.MARKET_TZ).date()
+    tz_name = settings.market_timezone()
+    today = datetime.now(medallion.market_tz()).date()
     period = st.sidebar.radio("Period", analytics.PERIODS, index=1)
     custom = None
     if period == "Custom":
         picked = st.sidebar.date_input("Dates", value=(today - timedelta(days=6), today))
         if len(picked) == 2:
             custom = picked
+        elif len(picked) == 1:
+            custom = (picked[0], picked[0])
     start, end = analytics.resolve_range(period, today, custom)
     st.sidebar.caption(
-        "Days are US/Eastern market days, based on each post's own timestamp "
+        f"Days are {tz_name} market days, based on each post's own timestamp "
         f"(today is {today.isoformat()})."
     )
     label = period if period != "Custom" else f"{start} → {end}"
@@ -122,13 +124,16 @@ def trends_tab(start: str, end: str) -> None:
     st.subheader("Net sentiment over time")
     ranked = analytics.ticker_summary(daily).ticker.tolist()
     chosen = st.multiselect("Tickers", ranked, default=ranked[:5])
-    pivot = daily[daily.ticker.isin(chosen)].pivot(
-        index="market_date", columns="ticker", values="net_sentiment"
-    )
-    if len(pivot) < 2:
-        st.info("Trend lines need at least two days of data in the selected period.")
+    if not chosen:
+        st.info("Select at least one ticker.")
     else:
-        st.line_chart(pivot)
+        pivot = daily[daily.ticker.isin(chosen)].pivot(
+            index="market_date", columns="ticker", values="net_sentiment"
+        )
+        if len(pivot) < 2:
+            st.info("Trend lines need at least two days of data in the selected period.")
+        else:
+            st.line_chart(pivot)
 
     st.subheader("What changed")
     latest = query(
@@ -167,7 +172,10 @@ def silver_tab(start: str, end: str) -> None:
     if tips_only:
         view = view[view.is_trading_tip == 1]
     if sentiments:
-        view = view[view.sentiment.isin(sentiments) | view.sentiment.isna()]
+        if set(sentiments) == set(SENTIMENT_COLORS):
+            view = view[view.sentiment.isin(sentiments) | view.sentiment.isna()]
+        else:
+            view = view[view.sentiment.isin(sentiments)]
     if tickers:
         view = view[view.ticker.isin(tickers)]
 

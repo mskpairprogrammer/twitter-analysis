@@ -4,5 +4,5 @@ __pycache__/
 x_browser_profile/
 seen_tweets.db*
 logs/
-run100.log
+*.log
 eval/

@@ -80,6 +80,23 @@ class SettingsTests(unittest.TestCase):
         with patch.dict(os.environ, clean):
             self.assertEqual(extractors.resolve_settings(), ("anthropic", "claude-from-config"))
 
+    def test_whitespace_env_vars_fall_back_to_config(self):
+        self.use_config(
+            '[llm]\nprovider = "gemini"\n[llm.models]\ngemini = "g"\n'
+            '[scraper]\ntarget_url = "https://x.com/cfg"\ndatabase = "cfg.db"\n'
+            '[schedule]\ntask_name = "CfgTask"\n'
+        )
+        blank = {
+            "LLM_PROVIDER": "   ", "TARGET_URL": "  ", "DB_PATH": "\t", "SCHEDULE_TASK_NAME": " ",
+            "LLM_MODEL": "  ", "GEMINI_MODEL": " ",
+        }
+        with patch.dict(os.environ, blank):
+            self.assertEqual(settings.llm_provider(), "gemini")
+            self.assertEqual(settings.target_url(), "https://x.com/cfg")
+            self.assertEqual(settings.database_path(), settings.ROOT / "cfg.db")
+            self.assertEqual(settings.task_name(), "CfgTask")
+            self.assertEqual(extractors.resolve_settings(), ("gemini", "g"))
+
     def test_cli_prints_a_section_for_powershell(self):
         result = subprocess.run(
             [sys.executable, str(ROOT / "settings.py"), "schedule"],

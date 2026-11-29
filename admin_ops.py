@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -26,6 +27,8 @@ MAX_SCROLLS = 2000
 WEEKDAYS_MASK = 62  # Monday..Friday in the Task Scheduler bitmask
 WEEKEND_MASK = 65  # Sunday + Saturday
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
 
 
 def db_path() -> Path:
@@ -69,15 +72,41 @@ def parse_times(text: str) -> list[str]:
 # --------------------------------------------------------------- ad hoc runs
 
 
+def _process_created(pid: int) -> int | None:
+    """Windows process creation timestamp (100ns FILETIME) to guard against PID reuse."""
+    if os.name != "nt" or pid <= 0:
+        return None
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        created = ctypes.c_ulonglong()
+        other = ctypes.c_ulonglong()
+        if not kernel32.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(other), ctypes.byref(other), ctypes.byref(other)
+        ):
+            return None
+        return int(created.value)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
     if os.name == "nt":
-        output = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
-            capture_output=True,
-            text=True,
-            creationflags=_NO_WINDOW,
-        ).stdout
-        return f'"{pid}"' in output
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == _STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except OSError:
@@ -85,8 +114,8 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
-def active_pid() -> int | None:
-    """PID of the ad hoc run in progress, clearing stale lock files."""
+def active_lock() -> dict | None:
+    """Lock metadata for the ad hoc run in progress, clearing stale or recycled-PID locks."""
     try:
         lock = json.loads(LOCK_FILE.read_text(encoding="utf-8"))
         started = datetime.fromisoformat(lock["started_at"])
@@ -96,7 +125,64 @@ def active_pid() -> int | None:
     if datetime.now(timezone.utc) - started > STALE_AFTER or not pid_alive(pid):
         LOCK_FILE.unlink(missing_ok=True)
         return None
-    return pid
+    expected_created = lock.get("process_created")
+    if expected_created is not None and os.name == "nt":
+        actual_created = _process_created(pid)
+        if actual_created is not None and actual_created != expected_created:
+            LOCK_FILE.unlink(missing_ok=True)
+            return None
+    return lock
+
+
+def active_pid() -> int | None:
+    """PID of the ad hoc run in progress, clearing stale lock files."""
+    lock = active_lock()
+    return int(lock["pid"]) if lock is not None else None
+
+
+@contextmanager
+def _scraper_profile_lock():
+    """Acquire the shared scraper profile lock non-blockingly (same lock as x_trade_scraper)."""
+    path = LOG_DIR / "scraper.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+b")
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            if handle.tell() == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise RuntimeError("A run is in progress. Stop it or wait for it to finish before purging.") from exc
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise RuntimeError("A run is in progress. Stop it or wait for it to finish before purging.") from exc
+        locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
 
 
 def launch_scrape(
@@ -104,8 +190,10 @@ def launch_scrape(
 ) -> tuple[int, Path]:
     """Start a detached scrape; `headless` defaults to config.toml [adhoc]."""
     validate_scrape_options(max_posts, max_scrolls, target_url)
-    if active_pid() is not None:
-        raise RuntimeError("A run is already in progress.")
+    with closing(medallion.connect(db_path())) as database:
+        medallion.init_schema(database)
+        if _run_in_progress(database):
+            raise RuntimeError("A run is already in progress.")
     if headless is None:
         headless = settings.get("adhoc.headless")
 
@@ -129,27 +217,30 @@ def launch_scrape(
             stdin=subprocess.DEVNULL,
             creationflags=flags,
         )
-    LOCK_FILE.write_text(
-        json.dumps({
-            "pid": process.pid,
-            "started_at": medallion.utc_now(),
-            "log": log_path.name,
-            "max_posts": max_posts,
-            "max_scrolls": max_scrolls,
-        }),
-        encoding="utf-8",
-    )
+    lock_payload: dict[str, object] = {
+        "pid": process.pid,
+        "started_at": medallion.utc_now(),
+        "log": log_path.name,
+        "max_posts": max_posts,
+        "max_scrolls": max_scrolls,
+    }
+    created = _process_created(process.pid)
+    if created is not None:
+        lock_payload["process_created"] = created
+    tmp_lock = LOCK_FILE.with_suffix(".tmp")
+    tmp_lock.write_text(json.dumps(lock_payload), encoding="utf-8")
+    tmp_lock.replace(LOCK_FILE)
     return process.pid, log_path
 
 
-def active_limits() -> str | None:
+def active_limits(lock: dict | None = None) -> str | None:
     """'N posts / M scrolls' for the ad hoc run in progress, if known."""
-    if active_pid() is None:
+    data = lock if lock is not None else active_lock()
+    if data is None:
         return None
     try:
-        lock = json.loads(LOCK_FILE.read_text(encoding="utf-8"))
-        return f"max {lock['max_posts']} posts / {lock['max_scrolls']} scrolls"
-    except (OSError, ValueError, KeyError):
+        return f"max {data['max_posts']} posts / {data['max_scrolls']} scrolls"
+    except KeyError:
         return None
 
 
@@ -158,15 +249,20 @@ def stop_run() -> bool:
     if pid is None:
         return False
     if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=_NO_WINDOW)
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            timeout=15,
+            creationflags=_NO_WINDOW,
+        )
     else:
         os.kill(pid, 15)
     LOCK_FILE.unlink(missing_ok=True)
-    with closing(sqlite3.connect(db_path())) as database:
+    with closing(medallion.connect(db_path())) as database:
         medallion.init_schema(database)
         database.execute(
             "UPDATE runs SET status = 'cancelled', finished_at = ?, error = 'stopped from admin page' "
-            "WHERE status = 'running'",
+            "WHERE run_id = (SELECT MAX(run_id) FROM runs WHERE status = 'running')",
             (medallion.utc_now(),),
         )
         database.commit()
@@ -183,6 +279,16 @@ def _run_in_progress(database: sqlite3.Connection) -> bool:
     ).fetchone() is not None
 
 
+def _unique_backup_path(target: Path) -> Path:
+    stamp = f"{datetime.now():%Y%m%d-%H%M%S}"
+    candidate = target.with_name(f"{target.name}.bak-{stamp}")
+    counter = 1
+    while candidate.exists():
+        candidate = target.with_name(f"{target.name}.bak-{stamp}-{counter}")
+        counter += 1
+    return candidate
+
+
 def purge_data(clear_runs: bool = True, path: Path | None = None) -> dict:
     """Empty bronze, silver and the seen-post list so the next run is a fresh load.
 
@@ -191,14 +297,14 @@ def purge_data(clear_runs: bool = True, path: Path | None = None) -> dict:
     the Admin counters) restarts from zero as well. Refuses while a run is active.
     """
     target = path or db_path()
-    with closing(sqlite3.connect(target)) as database:
+    with _scraper_profile_lock(), closing(medallion.connect(target)) as database:
         medallion.init_schema(database)
         if _run_in_progress(database):
             raise RuntimeError("A run is in progress. Stop it or wait for it to finish before purging.")
         tables = ["bronze_tweets", "silver_tips", "seen_tweets"] + (["runs"] if clear_runs else [])
         removed = {t: database.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}
-        backup = target.with_name(f"{target.name}.bak-{datetime.now():%Y%m%d-%H%M%S}")
-        with closing(sqlite3.connect(backup)) as copy:
+        backup = _unique_backup_path(target)
+        with closing(medallion.connect(backup)) as copy:
             database.backup(copy)
         with database:
             for table in tables:
@@ -214,30 +320,54 @@ def latest_log() -> Path | None:
     return logs[-1] if logs else None
 
 
-def tail(path: Path, lines: int = 40) -> str:
+def tail(path: Path, lines: int = 40, max_bytes: int = 65536) -> str:
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - max_bytes))
+            raw = handle.read()
     except OSError:
         return ""
+    text = raw.decode("utf-8", errors="replace")
     return "\n".join(text.splitlines()[-lines:])
 
 
 # Per-run counts. Finished runs record their own totals; a run that is still in
 # progress, was cancelled, or crashed has none, so they are derived from the rows
-# captured inside the run's time window (up to the next run's start).
+# captured inside the run's time window (strictly before the next run's start when
+# finished_at is NULL, so boundary timestamps are never double-counted).
 _RUN_COUNTS_SQL = """
 SELECT
     r.run_id,
     r.status,
     COALESCE(r.posts_captured, (
         SELECT COUNT(*) FROM bronze_tweets b
-        WHERE b.scraped_at >= r.started_at AND b.scraped_at <= COALESCE(
-            r.finished_at, (SELECT MIN(n.started_at) FROM runs n WHERE n.run_id > r.run_id), '9999')
+        WHERE b.scraped_at >= r.started_at
+          AND (
+              (r.finished_at IS NOT NULL AND b.scraped_at <= r.finished_at)
+              OR (
+                  r.finished_at IS NULL
+                  AND b.scraped_at < COALESCE(
+                      (SELECT MIN(n.started_at) FROM runs n WHERE n.run_id > r.run_id),
+                      '9999'
+                  )
+              )
+          )
     )) AS posts,
     COALESCE(r.tips_found, (
         SELECT COUNT(*) FROM silver_tips s
-        WHERE s.is_trading_tip = 1 AND s.processed_at >= r.started_at AND s.processed_at <= COALESCE(
-            r.finished_at, (SELECT MIN(n.started_at) FROM runs n WHERE n.run_id > r.run_id), '9999')
+        WHERE s.is_trading_tip = 1 AND s.processed_at >= r.started_at
+          AND (
+              (r.finished_at IS NOT NULL AND s.processed_at <= r.finished_at)
+              OR (
+                  r.finished_at IS NULL
+                  AND s.processed_at < COALESCE(
+                      (SELECT MIN(n.started_at) FROM runs n WHERE n.run_id > r.run_id),
+                      '9999'
+                  )
+              )
+          )
     )) AS tips
 FROM runs r
 ORDER BY r.run_id
@@ -250,7 +380,7 @@ def run_counters(path: Path | None = None) -> dict:
     The latest run counts live while it is in progress, so the totals tick up as
     posts arrive and settle on the final numbers when it finishes.
     """
-    with closing(sqlite3.connect(path or db_path())) as database:
+    with closing(medallion.connect(path or db_path())) as database:
         medallion.init_schema(database)
         rows = database.execute(_RUN_COUNTS_SQL).fetchall()
     runs = [{"run_id": i, "status": status, "posts": posts, "tips": tips} for i, status, posts, tips in rows]
@@ -312,8 +442,9 @@ function Stamp($value) {{ if ($value -and $value.Year -gt 2000) {{ $value.ToStri
             weekday.add(trigger["time"])
         elif trigger["days"] == WEEKEND_MASK:
             weekend.add(trigger["time"])
-    posts = re.search(r"--max-posts (\d+)", data.get("arguments", ""))
-    scrolls = re.search(r"--max-scrolls (\d+)", data.get("arguments", ""))
+    args_text = data.get("arguments", "")
+    posts = re.search(r"--max-posts (\d+)", args_text)
+    scrolls = re.search(r"--max-scrolls (\d+)", args_text)
     return {
         "exists": True,
         "enabled": data["enabled"],
@@ -325,7 +456,7 @@ function Stamp($value) {{ if ($value -and $value.Year -gt 2000) {{ $value.ToStri
         "weekend_times": sorted(weekend),
         "max_posts": int(posts.group(1)) if posts else None,
         "max_scrolls": int(scrolls.group(1)) if scrolls else None,
-        "headless": "--headless" in data.get("arguments", ""),
+        "headless": bool(re.search(r"(?:^|\s)--headless(?:\s|$)", args_text)),
     }
 
 

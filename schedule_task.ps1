@@ -23,7 +23,9 @@ if (-not (Test-Path $python)) { throw "Missing $python. Create the virtual envir
 if ($Visible -and $Headless) { throw 'Use only one of -Visible and -Headless.' }
 
 # Single source of defaults: config.toml, read through settings.py.
-$config = (& $python (Join-Path $project 'settings.py') schedule) | ConvertFrom-Json
+$rawConfig = & $python (Join-Path $project 'settings.py') schedule
+if ($LASTEXITCODE -ne 0) { throw "Failed to load schedule defaults from settings.py (exit code $LASTEXITCODE)." }
+$config = $rawConfig | ConvertFrom-Json
 if (-not $PSBoundParameters.ContainsKey('WeekdayTimes')) { $WeekdayTimes = @($config.weekday_times) }
 if (-not $PSBoundParameters.ContainsKey('WeekendTimes')) { $WeekendTimes = @($config.weekend_times) }
 if ($null -eq $MaxPosts) { $MaxPosts = [int]$config.max_posts }
@@ -31,9 +33,21 @@ if ($null -eq $MaxScrolls) { $MaxScrolls = [int]$config.max_scrolls }
 if (-not $TaskName) { $TaskName = $config.task_name }
 $runHeadless = if ($Visible) { $false } elseif ($Headless) { $true } else { [bool]$config.headless }
 
+if ($TaskName -notmatch '^[A-Za-z0-9_-]+$') {
+    throw "TaskName '$TaskName' may only contain letters, digits, '_' and '-'."
+}
+if ($MaxPosts -lt 1 -or $MaxPosts -gt 5000) { throw 'MaxPosts must be between 1 and 5000.' }
+if ($MaxScrolls -lt 0 -or $MaxScrolls -gt 2000) { throw 'MaxScrolls must be between 0 and 2000.' }
+
 # Accept both "a","b" and "a,b" (the latter is how -File passes arrays).
 $WeekdayTimes = @($WeekdayTimes | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $WeekendTimes = @($WeekendTimes | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
+foreach ($time in @($WeekdayTimes + $WeekendTimes)) {
+    if ($time -notmatch '^(\d{1,2}):(\d{2})$' -or [int]$Matches[1] -gt 23 -or [int]$Matches[2] -gt 59) {
+        throw "'$time' is not a valid 24-hour time (use HH:MM)."
+    }
+}
 
 if ($Unregister) {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false

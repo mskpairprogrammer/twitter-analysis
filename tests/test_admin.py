@@ -249,6 +249,70 @@ class OpsTests(unittest.TestCase):
         with patch.object(admin_ops, "active_pid", return_value=99), self.assertRaisesRegex(RuntimeError, "in progress"):
             admin_ops.purge_data()
 
+    def test_launch_blocks_when_scheduled_run_is_in_progress(self):
+        with contextlib.closing(medallion.connect(admin_ops.db_path())) as db:
+            medallion.init_schema(db)
+            medallion.start_run(db, "feed", "m")
+        with patch.object(admin_ops.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(RuntimeError, "already in progress"):
+                admin_ops.launch_scrape(10, 10)
+        popen.assert_not_called()
+
+    def test_lock_clears_when_windows_pid_creation_time_differs(self):
+        admin_ops.LOG_DIR.mkdir()
+        admin_ops.LOCK_FILE.write_text(
+            json.dumps({"pid": 123, "started_at": medallion.utc_now(), "process_created": 111}),
+            encoding="utf-8",
+        )
+        with patch.object(admin_ops, "pid_alive", return_value=True), patch.object(
+            admin_ops, "_process_created", return_value=222
+        ), patch.object(admin_ops.os, "name", "nt"):
+            self.assertIsNone(admin_ops.active_pid())
+        self.assertFalse(admin_ops.LOCK_FILE.exists())
+
+    def test_stop_run_cancels_only_latest_running_row(self):
+        admin_ops.LOG_DIR.mkdir()
+        admin_ops.LOCK_FILE.write_text(json.dumps({"pid": 99, "started_at": medallion.utc_now()}))
+        with contextlib.closing(medallion.connect(admin_ops.db_path())) as db:
+            medallion.init_schema(db)
+            old_id = medallion.start_run(db, "feed", "m")
+            new_id = medallion.start_run(db, "feed", "m")
+        with patch.object(admin_ops, "pid_alive", return_value=True), patch.object(
+            admin_ops.subprocess, "run"
+        ):
+            self.assertTrue(admin_ops.stop_run())
+        with contextlib.closing(medallion.connect(admin_ops.db_path())) as db:
+            statuses = dict(db.execute("SELECT run_id, status FROM runs ORDER BY run_id").fetchall())
+        self.assertEqual(statuses, {old_id: "running", new_id: "cancelled"})
+
+    def test_crashed_run_does_not_double_count_next_runs_boundary_timestamp(self):
+        with contextlib.closing(medallion.connect(admin_ops.db_path())) as db:
+            medallion.init_schema(db)
+            r1 = medallion.start_run(db, "feed", "m")
+            db.execute("UPDATE runs SET started_at = '2026-11-28T10:00:00+00:00' WHERE run_id = ?", (r1,))
+            r2 = medallion.start_run(db, "feed", "m")
+            db.execute("UPDATE runs SET started_at = '2026-11-28T10:05:00+00:00' WHERE run_id = ?", (r2,))
+            medallion.write_bronze(
+                db, tweet_id="t2", author="@a", url="u", text="t", feed_url="f",
+                scraped_at="2026-11-28T10:05:00+00:00",
+            )
+            medallion.finish_run(db, r2, posts_captured=1, tips_found=0, status="ok")
+        counters = admin_ops.run_counters()
+        self.assertEqual(counters["posts"], 1)
+
+    def test_tail_reads_last_lines_of_large_file(self):
+        admin_ops.LOG_DIR.mkdir()
+        log = admin_ops.LOG_DIR / "big.log"
+        log.write_text("\n".join(f"line-{i}" for i in range(5000)), encoding="utf-8")
+        self.assertEqual(admin_ops.tail(log, lines=3, max_bytes=128), "line-4997\nline-4998\nline-4999")
+
+    def test_purge_creates_unique_backups_within_same_second(self):
+        first = admin_ops.purge_data()
+        second = admin_ops.purge_data()
+        self.assertNotEqual(first["backup"], second["backup"])
+        self.assertTrue(first["backup"].exists())
+        self.assertTrue(second["backup"].exists())
+
 
 class AdminPageTests(unittest.TestCase):
     SCHEDULE = {
@@ -407,6 +471,19 @@ class AdminPageTests(unittest.TestCase):
         right = self.run_page(env={"ADMIN_PASSWORD": "secret"}, interact=attempt("secret"))
         self.assertFalse(right.exception, right.exception)
         self.assertEqual(len(right.tabs), 3)
+
+    def test_schedule_preserves_zero_max_scrolls_and_shows_saved_flash(self):
+        schedule = {**self.SCHEDULE, "max_scrolls": 0, "last_run": None, "last_result": 267011}
+
+        def save(app):
+            self.button(app, "Save schedule").click().run()
+
+        with patch.object(admin_ops, "save_schedule") as save_mock:
+            app = self.run_page(schedule=schedule, interact=save)
+        self.assertFalse(app.exception, app.exception)
+        self.assertEqual(self.metrics(app)["Last result"].value, "—")
+        save_mock.assert_called_once_with(["07:00"], [], 100, 0, True)
+        self.assertTrue(any("Schedule saved." in item.value for item in app.success))
 
 
 if __name__ == "__main__":

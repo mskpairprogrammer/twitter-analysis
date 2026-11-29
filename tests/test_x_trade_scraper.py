@@ -8,14 +8,18 @@ from unittest.mock import Mock, patch
 
 from playwright.sync_api import sync_playwright
 
+from extractors import ExtractionError
 from x_trade_scraper import (
+    STAGNANT_SCROLL_LIMIT,
     FeedProcessor,
     TradeTip,
     Tweet,
+    _rotate_log,
     deny_media_permissions,
     first_post_url,
     is_home_url,
     mask_headless_user_agent,
+    profile_lock,
     read_tweets,
     scrape,
     select_feed_tab,
@@ -231,6 +235,82 @@ class ScraperTests(unittest.TestCase):
             scrape(page, processor, 2)
         self.assertIn("Limits: up to 200 new posts, 2 scrolls.", output.getvalue())
         self.assertIn("Stopping after 2 scrolls (the max-scrolls limit) with 70 new posts", output.getvalue())
+
+    def test_per_post_extraction_error_is_skipped_without_poisoning_run(self):
+        self.extractor.extract.side_effect = [
+            ExtractionError("LLM refused post 1: policy", per_post=True),
+            self.extractor.extract.return_value,
+        ]
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            self.assertFalse(self.processor.process([tweet("1"), tweet("2")]))
+        self.assertEqual(self.processor.skipped_errors, 1)
+        self.assertEqual(self.processor.captured, 1)
+        self.assertIn("Skipping post", stderr.getvalue())
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM bronze_tweets").fetchone()[0], 2)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM silver_tips").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM seen_tweets").fetchone()[0], 2)
+
+    def test_retryable_extraction_error_retries_and_succeeds(self):
+        good = self.extractor.extract.return_value
+        self.extractor.extract.side_effect = [
+            ExtractionError("429 rate limit", retryable=True),
+            good,
+        ]
+        processor = FeedProcessor(self.db, self.extractor, max_retries=2, retry_delay=0.0)
+        with contextlib.redirect_stdout(io.StringIO()):
+            processor.process([tweet("1")])
+        self.assertEqual(self.extractor.extract.call_count, 2)
+        self.assertEqual(processor.captured, 1)
+
+    def test_profile_lock_blocks_concurrent_acquisition(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / "scraper.lock"
+            with profile_lock(lock_path):
+                with self.assertRaisesRegex(RuntimeError, "Another scraper run"):
+                    with profile_lock(lock_path):
+                        pass
+            with profile_lock(lock_path):
+                pass  # released cleanly
+
+    def test_scrape_stops_early_after_stagnant_scrolls(self):
+        page = Mock()
+        processor = Mock(max_posts=100, captured=1)
+        processor.process.return_value = False
+        output = io.StringIO()
+        with patch("x_trade_scraper.read_tweets", return_value=[tweet("1")]), \
+             patch("x_trade_scraper.time.sleep"), \
+             patch("x_trade_scraper.random.random", return_value=1.0), \
+             contextlib.redirect_stdout(output):
+            scrape(page, processor, 20)
+        self.assertEqual(page.mouse.wheel.call_count, STAGNANT_SCROLL_LIMIT)
+        self.assertIn("consecutive scrolls with no new posts visible", output.getvalue())
+
+    def test_read_tweets_keeps_mixed_case_handle_and_ignores_ad_in_user_name(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page()
+                page.set_content("""
+                    <article data-testid="tweet">
+                      <div data-testid="User-Name"><span>Ad</span> <span>@Other</span> <span>@AliceTrader</span></div>
+                      <a href="/alicetrader/status/9"><time datetime="2026-11-27T15:00:00.000Z">now</time></a>
+                      <div data-testid="tweetText">Long $SPY</div>
+                    </article>
+                """)
+                posts = read_tweets(page)
+                self.assertEqual(len(posts), 1)
+                self.assertEqual(posts[0].author, "@AliceTrader")
+            finally:
+                browser.close()
+
+    def test_rotate_log_rolls_over_when_over_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "scrape.log"
+            log.write_bytes(b"x" * 100)
+            _rotate_log(log, max_bytes=50)
+            self.assertFalse(log.exists())
+            self.assertTrue((Path(directory) / "scrape.log.1").exists())
 
 
 if __name__ == "__main__":
