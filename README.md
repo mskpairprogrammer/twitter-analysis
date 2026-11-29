@@ -51,6 +51,7 @@ uses your installed Google Chrome (see below).
 | `config.toml`, `settings.py` | Non-secret settings and the loader |
 | `analytics.py` | Period and aggregation helpers for the dashboard |
 | `dashboard.py`, `pages/Admin.py`, `admin_ops.py` | Streamlit UI and the operations behind the Admin page |
+| `launch_app.py`, `install_shortcut.ps1` | Standalone desktop-app launcher (Chrome/Edge `--app` mode) and Windows shortcut installer |
 | `compare_models.py` | Score LLMs against your own hand labels |
 | `schedule_task.ps1` | Windows Task Scheduler setup |
 | `tests/` | Unit and browser tests |
@@ -198,6 +199,26 @@ days, Last 30 days, All time, Custom) drives every number and table. Tabs:
 
 Run the scraper in another terminal and refresh to see new data. The database
 location is `scraper.database` in `config.toml` (or `DB_PATH`).
+
+### Standalone app (Windows)
+
+To launch the dashboard as a standalone chromeless window (no terminal, no browser
+tabs) that automatically stops Streamlit when you close the window:
+
+```powershell
+.\install_shortcut.ps1            # creates Desktop and Start Menu shortcuts
+.\install_shortcut.ps1 -Remove    # removes them
+```
+
+Or run it directly without a console window:
+
+```powershell
+.\.venv\Scripts\pythonw.exe launch_app.py
+```
+
+The launcher uses a separate window profile under `logs/app_window_profile/` (never
+touching `x_browser_profile/`), falls back to Microsoft Edge if Chrome isn't
+installed, and accepts `--port` and `--keep-running`.
 
 ## Admin page (ad hoc runs and schedule)
 
