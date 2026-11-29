@@ -91,6 +91,11 @@ python x_trade_scraper.py --max-posts 100 --no-headless
   without this a visit to `/home` may show "For you". The run fails with a clear
   error if the tab can't be found rather than scraping the wrong feed. Pass
   `''` to scrape whatever tab is showing; Lists and other URLs are never changed.
+- `--skip-reposts` / `--no-skip-reposts` and `--skip-reply-parents` /
+  `--no-skip-reply-parents`: skip reposted tweets, non-followed cards with an
+  inline Follow button, and parent tweets pulled in above a followed account's
+  reply (both enabled by default in `config.toml`; self-threads and pinned posts
+  are kept).
 - `--max-posts N`: stop after capturing N new posts (default: no limit).
 - `--headless` / `--no-headless`: hide or show the browser window (default
   `scraper.headless`). Headless runs mask the "HeadlessChrome" user agent.
@@ -187,8 +192,11 @@ are migrated automatically.
 streamlit run dashboard.py
 ```
 
-Opens at http://localhost:8501. The sidebar **Period** picker (Today, Last 7
-days, Last 30 days, All time, Custom) drives every number and table. Tabs:
+Opens at http://localhost:8501. The sidebar **Period** presets (Today, Last 7
+days, Last 30 days, All time, Custom) and **Created from / Created to** date
+pickers filter every chart and table by post creation date, and stay synced
+with URL query parameters (`?start=YYYY-MM-DD&end=YYYY-MM-DD` or
+`?period=Today`). Tabs:
 
 - **Gold:** ticker sentiment chart, consensus table, author leaderboard.
 - **Trends:** net sentiment over time, plus "what changed" (new, flipped and
