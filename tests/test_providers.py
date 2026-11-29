@@ -81,8 +81,27 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(arguments["messages"][0]["content"], extractors.SYSTEM_PROMPT)
         self.assertEqual(arguments["messages"][1]["content"], POST.text)
         message.refusal = "Cannot comply"
-        with self.assertRaisesRegex(ExtractionError, "Cannot comply"):
+        with self.assertRaisesRegex(ExtractionError, "Cannot comply") as ctx:
             extractor.extract(POST)
+        self.assertTrue(ctx.exception.per_post)
+        self.assertFalse(ctx.exception.retryable)
+
+    def test_sentiment_normalization_and_retryable_classification(self):
+        normalized = TradeTip(
+            is_trading_tip=True, ticker="NVDA", sentiment=" Bullish ", entry_or_level=None, thesis=None
+        )
+        self.assertEqual(normalized.sentiment, "bullish")
+
+        class RateLimitError(Exception):
+            status_code = 429
+
+        client = Mock()
+        client.chat.completions.parse.side_effect = RateLimitError("slow down")
+        extractor = OpenAITipExtractor("m", client=client)
+        with self.assertRaises(ExtractionError) as ctx:
+            extractor.extract(POST)
+        self.assertTrue(ctx.exception.retryable)
+        self.assertFalse(ctx.exception.per_post)
 
     def test_anthropic_uses_structured_parse(self):
         client = Mock()
@@ -170,6 +189,42 @@ class CompareTests(unittest.TestCase):
         predictions = {"1": compare_models.Prediction(None, 2.0, "boom")}
         score = compare_models.score_model(labels, predictions)
         self.assertEqual((score["scored"], score["failures"]), (0, 1))
+
+    def test_all_negative_labels_leave_f1_undefined(self):
+        labels = [label("1", "no"), label("2", "no")]
+        predictions = {"1": prediction(False), "2": prediction(False)}
+        score = compare_models.score_model(labels, predictions)
+        self.assertEqual(score["scored"], 2)
+        self.assertIsNone(score["precision"])
+        self.assertIsNone(score["recall"])
+        self.assertIsNone(score["f1"])
+
+    def test_sample_handles_uninitialized_db_and_run_deduplicates_models_and_limit_zero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            empty_db = root / "empty.db"
+            args = SimpleNamespace(db=empty_db, n=5, seed=1, out=root / "labels.csv", force=False)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(compare_models.cmd_sample(args), 1)
+            self.assertIn("No stored posts", err.getvalue())
+
+            labels_path = root / "labels.csv"
+            compare_models.write_csv(
+                labels_path, compare_models.LABEL_FIELDS,
+                [{**label("1", "yes", "ABC", "bullish", "10"), "url": "u", "text": "Buy $ABC above 10"}],
+            )
+            fake = Mock(label="openai:fake")
+            fake.extract.return_value = TIP
+            run_args = SimpleNamespace(
+                labels=labels_path, out=root / "pred.csv", limit=0, workers=2,
+                models=["openai:fake", "openai:fake"],
+            )
+            with patch.dict(os.environ, {"OPENAI_API_KEY": "k"}), patch.object(
+                extractors, "build_extractor", return_value=fake
+            ) as build, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(compare_models.cmd_run(run_args), 0)
+            build.assert_called_once()
+            fake.extract.assert_not_called()  # limit=0 runs zero posts
 
     def test_agreement(self):
         a = {"1": prediction(True), "2": prediction(False), "3": prediction(True)}

@@ -18,7 +18,17 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")  # does not override variables that are already set
 
-CONFIG_PATH = Path(os.getenv("APP_CONFIG") or ROOT / "config.toml")
+
+def resolve_path(value: str | os.PathLike) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else ROOT / path
+
+
+def _env(name: str) -> str:
+    return os.getenv(name, "").strip()
+
+
+CONFIG_PATH = resolve_path(_env("APP_CONFIG") or ROOT / "config.toml")
 _cache: dict[str, Any] | None = None
 
 
@@ -54,16 +64,11 @@ def section(name: str) -> dict[str, Any]:
     return value
 
 
-def resolve_path(value: str | os.PathLike) -> Path:
-    path = Path(value)
-    return path if path.is_absolute() else ROOT / path
-
-
 # ----------------------------------------------------------------- common values
 
 
 def llm_provider() -> str:
-    return (os.getenv("LLM_PROVIDER") or get("llm.provider")).strip().lower()
+    return (_env("LLM_PROVIDER") or get("llm.provider")).strip().lower()
 
 
 def default_model(provider: str) -> str:
@@ -71,11 +76,11 @@ def default_model(provider: str) -> str:
 
 
 def target_url() -> str:
-    return os.getenv("TARGET_URL") or get("scraper.target_url")
+    return _env("TARGET_URL") or get("scraper.target_url")
 
 
 def database_path() -> Path:
-    return resolve_path(os.getenv("DB_PATH") or get("scraper.database"))
+    return resolve_path(_env("DB_PATH") or get("scraper.database"))
 
 
 def profile_dir() -> Path:
@@ -83,7 +88,7 @@ def profile_dir() -> Path:
 
 
 def task_name() -> str:
-    return os.getenv("SCHEDULE_TASK_NAME") or get("schedule.task_name")
+    return _env("SCHEDULE_TASK_NAME") or get("schedule.task_name")
 
 
 def market_timezone() -> str:

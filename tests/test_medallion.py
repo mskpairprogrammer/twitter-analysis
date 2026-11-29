@@ -138,6 +138,41 @@ class MedallionTests(unittest.TestCase):
             [("2026-11-27", 2, 2, 2, 1, 1), ("2026-11-28", 3, 2, 1, 1, 0)],
         )
 
+    def test_gold_views_zero_null_sentiments_and_ignore_non_tip_sentiment(self):
+        add_tip(self.db, "1", "@a", "NVDA", None, "2026-11-27T15:00:00Z", is_tip=True)
+        add_tip(self.db, "2", "@b", None, "bullish", "2026-11-27T16:00:00Z", is_tip=False)
+        add_tip(self.db, "3", "@c", None, None, "2026-11-27T17:00:00Z", is_tip=False)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT ticker, tips, bullish, bearish, neutral, net_sentiment FROM gold_ticker_daily"
+            ).fetchall(),
+            [("NVDA", 1, 0, 0, 0, 0.0)],
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT author, posts_analyzed, tips, bullish, bearish FROM gold_author_daily ORDER BY author"
+            ).fetchall(),
+            [("@a", 1, 1, 0, 0), ("@b", 1, 0, 0, 0), ("@c", 1, 0, 0, 0)],
+        )
+
+    def test_schema_creates_indexes_and_connect_sets_busy_timeout(self):
+        indexes = {
+            row[0]
+            for row in self.db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+        }
+        for name in (
+            "idx_bronze_market_date",
+            "idx_bronze_scraped_at",
+            "idx_silver_market_date",
+            "idx_silver_processed_at",
+            "idx_silver_tip_date",
+            "idx_runs_status_started",
+        ):
+            self.assertIn(name, indexes)
+        with tempfile.TemporaryDirectory() as directory:
+            with contextlib.closing(medallion.connect(Path(directory) / "t.db", timeout=12.0)) as conn:
+                self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 12000)
+
     def test_schema_setup_is_one_time_and_read_only_afterwards(self):
         with tempfile.TemporaryDirectory() as directory:
             with contextlib.closing(sqlite3.connect(Path(directory) / "t.db")) as db:
@@ -252,6 +287,24 @@ class DashboardTests(unittest.TestCase):
         app = self.run_dashboard(True, "All time")
         self.assertEqual(app.metric[0].value, "3")
         self.assertEqual(app.metric[2].value, "3")
+
+    def test_silver_sentiment_filter_excludes_null_when_narrowed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                add_tip(db, "1", "@a", "NVDA", "bullish", "2026-11-27T15:00:00Z")
+                add_tip(db, "2", "@b", "SPY", None, "2026-11-27T16:00:00Z")
+            os.environ["DB_PATH"] = str(path)
+            try:
+                app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+                app.sidebar.radio[0].set_value("All time").run()
+                sentiment_box = next(m for m in app.multiselect if m.label == "Sentiment")
+                sentiment_box.set_value(["bullish"]).run()
+                self.assertFalse(app.exception, app.exception)
+                self.assertTrue(any("1 of 2 analyzed posts" in c.value for c in app.caption))
+            finally:
+                del os.environ["DB_PATH"]
 
 
 if __name__ == "__main__":

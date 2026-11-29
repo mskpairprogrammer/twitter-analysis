@@ -9,23 +9,25 @@ import re
 import sqlite3
 import sys
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
-from dotenv import load_dotenv
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import BrowserContext, Page, TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 import medallion
 import settings
-from extractors import TipExtractor, TradeTip, build_extractor, missing_key, resolve_settings
+from extractors import ExtractionError, TipExtractor, TradeTip, build_extractor, missing_key, resolve_settings
 
 
 TWEET_SELECTOR = 'article[data-testid="tweet"]'
 STATUS_PATH = re.compile(r"^/([A-Za-z0-9_]+)/status/(\d+)/?$")
+STAGNANT_SCROLL_LIMIT = 5
+MAX_LOG_BYTES = 5 * 1024 * 1024
+PROFILE_LOCK_PATH = settings.ROOT / "logs" / "scraper.lock"
 
 
 @dataclass(frozen=True)
@@ -37,20 +39,77 @@ class Tweet:
     posted_at: str | None = None
 
 
-def deny_media_permissions(context: BrowserContext, page: Page) -> None:
-    session = context.new_cdp_session(page)
+@contextmanager
+def profile_lock(lock_path: Path | None = None):
+    """Hold an exclusive non-blocking OS lock so two runs never share the browser profile."""
+    path = lock_path or PROFILE_LOCK_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+b")
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            if handle.tell() == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise RuntimeError("Another scraper run is already using the browser profile.") from exc
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise RuntimeError("Another scraper run is already using the browser profile.") from exc
+        locked = True
+        yield path
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+def _rotate_log(path: Path, max_bytes: int = MAX_LOG_BYTES) -> None:
+    """Keep scheduled log files bounded by rolling over once they exceed max_bytes."""
+    try:
+        if path.exists() and path.stat().st_size >= max_bytes:
+            rotated = path.with_name(f"{path.name}.1")
+            path.replace(rotated)
+    except OSError:
+        pass
+
+
+def deny_media_permissions(context: BrowserContext, page: Page, session=None) -> None:
+    """Deny camera/microphone via CDP (session must stay attached to keep overrides active)."""
+    cdp = session or context.new_cdp_session(page)
     for permission in ("camera", "microphone"):
-        session.send(
+        cdp.send(
             "Browser.setPermission",
             {"permission": {"name": permission}, "setting": "denied"},
         )
 
 
-def mask_headless_user_agent(context: BrowserContext, page: Page) -> None:
+def mask_headless_user_agent(context: BrowserContext, page: Page, session=None) -> None:
     """Headless Chrome announces itself as 'HeadlessChrome'; present as regular Chrome."""
     agent = page.evaluate("navigator.userAgent")
     if "HeadlessChrome" in agent:
-        context.new_cdp_session(page).send(
+        cdp = session or context.new_cdp_session(page)
+        cdp.send(
             "Emulation.setUserAgentOverride",
             {"userAgent": agent.replace("HeadlessChrome", "Chrome")},
         )
@@ -67,6 +126,7 @@ def read_tweets(page: Page) -> list[Tweet]:
                 .find(node => !node.closest('[role="link"]'));
             const ad = Array.from(article.querySelectorAll('span'))
                 .some(node => /^(ad|promoted)$/i.test(node.textContent.trim()) &&
+                    !node.closest('div[data-testid="User-Name"]') &&
                     !node.closest('div[data-testid="tweetText"]') &&
                     !node.closest('[role="link"]'));
             return {
@@ -90,10 +150,14 @@ def read_tweets(page: Page) -> list[Tweet]:
         ):
             continue
         handle, tweet_id = match.groups()
-        author_match = re.search(r"(?<!\w)@([A-Za-z0-9_]{1,15})\b", row["name"])
-        author = handle
-        if author_match and author_match.group(1).lower() == handle.lower():
-            author = author_match.group(1)
+        author = next(
+            (
+                candidate
+                for candidate in re.findall(r"(?<!\w)@([A-Za-z0-9_]{1,15})\b", row["name"])
+                if candidate.lower() == handle.lower()
+            ),
+            handle,
+        )
         tweets.append(
             Tweet(
                 tweet_id,
@@ -114,17 +178,32 @@ class FeedProcessor:
         max_posts: int | None = None,
         feed_url: str = "",
         model_name: str = "unknown",
+        max_retries: int = 2,
+        retry_delay: float = 1.0,
     ) -> None:
         self.database = database
         self.extractor = extractor
         self.max_posts = max_posts
         self.feed_url = feed_url
         self.model_name = model_name
+        self.max_retries = max_retries
+        self.retry_delay = retry_delay
         self.captured = 0
         self.tips_found = 0
+        self.skipped_errors = 0
         self.encountered: set[str] = set()
         self.consecutive_seen = 0
         medallion.init_schema(self.database)
+
+    def _extract_with_retries(self, tweet: Tweet) -> TradeTip:
+        for attempt in range(self.max_retries + 1):
+            try:
+                return self.extractor.extract(tweet)
+            except ExtractionError as exc:
+                if not exc.retryable or attempt >= self.max_retries:
+                    raise
+                time.sleep(self.retry_delay * (2**attempt))
+        raise AssertionError("unreachable")
 
     def process(self, tweets: list[Tweet]) -> bool:
         for tweet in tweets:
@@ -153,7 +232,17 @@ class FeedProcessor:
                 posted_at=tweet.posted_at,
             )
             if tweet.text:
-                tip = self.extractor.extract(tweet)
+                try:
+                    tip = self._extract_with_retries(tweet)
+                except ExtractionError as exc:
+                    if not exc.per_post:
+                        raise
+                    # A refusal or malformed output on one post must not poison-pill future runs.
+                    self.skipped_errors += 1
+                    print(f"Skipping post {tweet.url} after per-post LLM error: {exc}", file=sys.stderr, flush=True)
+                    self.database.execute("INSERT OR IGNORE INTO seen_tweets (id) VALUES (?)", (tweet.id,))
+                    self.database.commit()
+                    continue
                 medallion.write_silver(
                     self.database,
                     tweet_id=tweet.id,
@@ -167,15 +256,18 @@ class FeedProcessor:
                     thesis=tip.thesis,
                     model=self.model_name,
                     posted_at=tweet.posted_at,
+                    commit=False,
                 )
+                self.database.execute("INSERT INTO seen_tweets (id) VALUES (?)", (tweet.id,))
+                self.database.commit()
                 if tip.is_trading_tip:
                     self.tips_found += 1
                     print(f"\nTrading tip from {tweet.author}: {tweet.url}")
                     print(tip.model_dump_json(indent=2), flush=True)
             else:
                 print(f"Skipping textless post {tweet.url}", flush=True)
-            self.database.execute("INSERT INTO seen_tweets (id) VALUES (?)", (tweet.id,))
-            self.database.commit()
+                self.database.execute("INSERT INTO seen_tweets (id) VALUES (?)", (tweet.id,))
+                self.database.commit()
             self.captured += 1
             if self.max_posts is not None and self.captured >= self.max_posts:
                 print(f"\nStopping after capturing {self.captured} new posts.")
@@ -185,6 +277,13 @@ class FeedProcessor:
 
 def is_home_url(url: str) -> bool:
     return urlsplit(url).path.rstrip("/") == "/home"
+
+
+def _check_login_redirect(page: Page, exc: Exception) -> None:
+    if "login" in page.url or "/i/flow" in page.url:
+        raise RuntimeError(
+            "The X session has expired (redirected to login). Run with --login again."
+        ) from exc
 
 
 def select_feed_tab(page: Page, name: str, timeout_ms: int = 20000) -> None:
@@ -198,6 +297,7 @@ def select_feed_tab(page: Page, name: str, timeout_ms: int = 20000) -> None:
     try:
         tab.wait_for(state="visible", timeout=timeout_ms)
     except PlaywrightTimeoutError as exc:
+        _check_login_redirect(page, exc)
         raise RuntimeError(
             f"Could not find the '{name}' tab on {page.url}. Check the login session, or set "
             "scraper.feed_tab to \"\" in config.toml to scrape whatever tab is showing."
@@ -228,10 +328,7 @@ def scrape(page: Page, processor: FeedProcessor, max_scrolls: int) -> None:
     try:
         page.locator(TWEET_SELECTOR).first.wait_for(state="attached", timeout=30000)
     except PlaywrightTimeoutError as exc:
-        if "login" in page.url or "/i/flow" in page.url:
-            raise RuntimeError(
-                "The X session has expired (redirected to login). Run with --login again."
-            ) from exc
+        _check_login_redirect(page, exc)
         raise RuntimeError(
             f"No posts loaded at {page.url}. Check the feed URL, login session, "
             "network, or whether the feed is empty."
@@ -239,18 +336,38 @@ def scrape(page: Page, processor: FeedProcessor, max_scrolls: int) -> None:
 
     limit = "no post limit" if processor.max_posts is None else f"up to {processor.max_posts} new posts"
     print(f"Limits: {limit}, {max_scrolls} scrolls.", flush=True)
-    if processor.process(read_tweets(page)):
+    seen_on_page: set[str] = set()
+    initial = read_tweets(page)
+    seen_on_page.update(t.id for t in initial)
+    if processor.process(initial):
         return
-    for _ in range(max_scrolls):
+    stagnant = 0
+    for scroll_index in range(1, max_scrolls + 1):
+        before = len(seen_on_page)
         page.mouse.wheel(0, random.randint(600, 1200))
         time.sleep(random.uniform(2.5, 6.0))
-        if processor.process(read_tweets(page)):
+        batch = read_tweets(page)
+        seen_on_page.update(t.id for t in batch)
+        if processor.process(batch):
             return
         if random.random() < 0.2:
             page.mouse.wheel(0, -random.randint(50, 180))
             time.sleep(random.uniform(0.5, 1.5))
-            if processor.process(read_tweets(page)):
+            jitter_batch = read_tweets(page)
+            seen_on_page.update(t.id for t in jitter_batch)
+            if processor.process(jitter_batch):
                 return
+        if len(seen_on_page) == before:
+            stagnant += 1
+            if stagnant >= STAGNANT_SCROLL_LIMIT:
+                print(
+                    f"\nStopping after {scroll_index} scrolls ({STAGNANT_SCROLL_LIMIT} consecutive scrolls "
+                    f"with no new posts visible) with {processor.captured} new posts.",
+                    flush=True,
+                )
+                return
+        else:
+            stagnant = 0
     print(
         f"\nStopping after {max_scrolls} scrolls (the max-scrolls limit) with {processor.captured} new posts; "
         "raise Max scrolls to read further down the feed.",
@@ -286,7 +403,6 @@ def positive_int(value: str) -> int:
 
 
 def main() -> int:
-    load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--login", action="store_true", help="Log in manually using a visible browser")
     parser.add_argument("--target-url", default=settings.target_url())
@@ -324,86 +440,103 @@ def main() -> int:
     )
     parser.add_argument("--model", help="LLM model name (default: LLM_MODEL or the provider's default)")
     args = parser.parse_args()
-    if args.log_file:
-        Path(args.log_file).parent.mkdir(parents=True, exist_ok=True)
-        sys.stdout = sys.stderr = open(args.log_file, "a", encoding="utf-8", buffering=1)
-        print(f"\n=== run started {time.strftime('%Y-%m-%d %H:%M:%S')} ===")
-    extractor = None
-    if not args.login:
-        target = urlsplit(args.target_url)
-        if target.scheme != "https" or target.hostname not in ("x.com", "www.x.com"):
-            parser.error("--target-url must be an HTTPS URL on x.com")
-        try:
-            provider, model = resolve_settings(args.provider, args.model)
-        except ValueError as exc:
-            parser.error(str(exc))
-        if key := missing_key(provider):
-            parser.error(f"set {key} before scraping with the {provider} provider")
-        try:
-            extractor = build_extractor(provider, model)
-        except ImportError as exc:
-            parser.error(f"the {provider} provider needs its SDK: pip install -r requirements.txt ({exc})")
-    try:
-        with sync_playwright() as playwright:
-            # Installed Chrome without the automation flag is accepted by Google
-            # sign-in; the bundled Chromium is usually rejected.
-            headless = False if args.login else args.headless
-            context = playwright.chromium.launch_persistent_context(
-                str(settings.profile_dir()),
-                channel=args.channel or None,
-                headless=headless,
-                no_viewport=not headless,  # use the real (maximized) window size
-                ignore_default_args=["--enable-automation"],
-                args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
-            )
+    with ExitStack() as stack:
+        if args.log_file:
+            log_path = Path(args.log_file)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            _rotate_log(log_path)
+            orig_stdout, orig_stderr = sys.stdout, sys.stderr
+            log_handle = stack.enter_context(log_path.open("a", encoding="utf-8", buffering=1))
+            sys.stdout = sys.stderr = log_handle
+
+            def _restore_streams() -> None:
+                sys.stdout, sys.stderr = orig_stdout, orig_stderr
+
+            stack.callback(_restore_streams)
+            print(f"\n=== run started {time.strftime('%Y-%m-%d %H:%M:%S')} ===")
+        extractor = None
+        if not args.login:
+            target = urlsplit(args.target_url)
+            if target.scheme != "https" or target.hostname not in ("x.com", "www.x.com"):
+                parser.error("--target-url must be an HTTPS URL on x.com")
             try:
-                page = context.pages[0] if context.pages else context.new_page()
-                deny_media_permissions(context, page)
-                if headless:
-                    mask_headless_user_agent(context, page)
-                if args.login:
-                    page.goto("https://x.com/login", wait_until="domcontentloaded")
-                    print("Log in manually in the browser window (Google sign-in is fine).")
-                    print("The session is saved automatically once login is detected.")
-                    if wait_for_manual_login(context):
-                        print(f"Login detected; session saved to {settings.profile_dir()}.")
+                provider, model = resolve_settings(args.provider, args.model)
+            except ValueError as exc:
+                parser.error(str(exc))
+            if key := missing_key(provider):
+                parser.error(f"set {key} before scraping with the {provider} provider")
+            try:
+                extractor = build_extractor(provider, model)
+            except ImportError as exc:
+                parser.error(f"the {provider} provider needs its SDK: pip install -r requirements.txt ({exc})")
+        try:
+            with profile_lock(), sync_playwright() as playwright:
+                # Installed Chrome without the automation flag is accepted by Google
+                # sign-in; the bundled Chromium is usually rejected.
+                headless = False if args.login else args.headless
+                context = playwright.chromium.launch_persistent_context(
+                    str(settings.profile_dir()),
+                    channel=args.channel or None,
+                    headless=headless,
+                    no_viewport=not headless,  # use the real (maximized) window size
+                    ignore_default_args=["--enable-automation"],
+                    args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
+                )
+                cdp = None
+                try:
+                    page = context.pages[0] if context.pages else context.new_page()
+                    cdp = context.new_cdp_session(page)
+                    deny_media_permissions(context, page, session=cdp)
+                    if headless:
+                        mask_headless_user_agent(context, page, session=cdp)
+                    if args.login:
+                        page.goto("https://x.com/login", wait_until="domcontentloaded")
+                        print("Log in manually in the browser window (Google sign-in is fine).")
+                        print("The session is saved automatically once login is detected.")
+                        if wait_for_manual_login(context):
+                            print(f"Login detected; session saved to {settings.profile_dir()}.")
+                        else:
+                            print("Login not detected; the browser was closed or timed out.", file=sys.stderr)
+                            return 1
                     else:
-                        print("Login not detected; the browser was closed or timed out.", file=sys.stderr)
-                        return 1
-                else:
-                    with closing(sqlite3.connect(settings.database_path())) as database:
-                        processor = FeedProcessor(
-                            database, extractor, args.max_posts, args.target_url, extractor.label
-                        )
-                        run_id = medallion.start_run(database, args.target_url, extractor.label)
-                        try:
-                            page.goto(args.target_url, wait_until="domcontentloaded")
-                            if args.feed_tab and is_home_url(args.target_url):
-                                select_feed_tab(page, args.feed_tab)
-                            scrape(page, processor, args.max_scrolls)
-                        except BaseException as exc:
+                        with closing(medallion.connect(settings.database_path())) as database:
+                            processor = FeedProcessor(
+                                database, extractor, args.max_posts, args.target_url, extractor.label
+                            )
+                            run_id = medallion.start_run(database, args.target_url, extractor.label)
+                            try:
+                                page.goto(args.target_url, wait_until="domcontentloaded")
+                                if args.feed_tab and is_home_url(args.target_url):
+                                    select_feed_tab(page, args.feed_tab)
+                                scrape(page, processor, args.max_scrolls)
+                            except BaseException as exc:
+                                medallion.finish_run(
+                                    database,
+                                    run_id,
+                                    posts_captured=processor.captured,
+                                    tips_found=processor.tips_found,
+                                    status="error",
+                                    error=str(exc) or type(exc).__name__,
+                                )
+                                raise
                             medallion.finish_run(
                                 database,
                                 run_id,
                                 posts_captured=processor.captured,
                                 tips_found=processor.tips_found,
-                                status="error",
-                                error=str(exc) or type(exc).__name__,
+                                status="ok",
                             )
-                            raise
-                        medallion.finish_run(
-                            database,
-                            run_id,
-                            posts_captured=processor.captured,
-                            tips_found=processor.tips_found,
-                            status="ok",
-                        )
-            finally:
-                context.close()
-    except (PlaywrightError, sqlite3.Error, OSError, RuntimeError, EOFError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    return 0
+                finally:
+                    if cdp is not None:
+                        try:
+                            cdp.detach()
+                        except PlaywrightError:
+                            pass
+                    context.close()
+        except (PlaywrightError, sqlite3.Error, OSError, RuntimeError, EOFError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        return 0
 
 
 if __name__ == "__main__":

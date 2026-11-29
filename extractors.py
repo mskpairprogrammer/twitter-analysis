@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Callable, Literal, Protocol
+from typing import Any, Callable, Literal, Protocol
 
-from openai import OpenAI
 from pydantic import BaseModel, field_validator
 
 import settings
+
+DEFAULT_TIMEOUT = 60.0
+_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+_RETRYABLE_ERROR_NAMES = ("timeout", "connection", "ratelimit", "internalserver", "serviceunavailable", "overloaded")
 
 SYSTEM_PROMPT = (
     "Identify actionable trading tips in the user's post. "
@@ -40,9 +43,34 @@ class TradeTip(BaseModel):
             return None
         return value
 
+    @field_validator("sentiment", mode="before")
+    @classmethod
+    def _normalize_sentiment(cls, value):
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return None if cleaned in ("null", "none", "") else cleaned
+        return value
+
 
 class ExtractionError(RuntimeError):
     """The LLM call failed or returned nothing usable."""
+
+    def __init__(self, message: str, *, retryable: bool = False, per_post: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+        self.per_post = per_post
+
+
+def _is_retryable_exception(exc: Exception) -> bool:
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "code", None)
+    if isinstance(status, int) and status in _RETRYABLE_STATUS_CODES:
+        return True
+    name = type(exc).__name__.lower()
+    return any(token in name for token in _RETRYABLE_ERROR_NAMES)
 
 
 class Post(Protocol):
@@ -57,8 +85,12 @@ class TipExtractor(Protocol):
 
 
 class OpenAITipExtractor:
-    def __init__(self, model: str, client: OpenAI | None = None) -> None:
-        self.client = client or OpenAI()
+    def __init__(self, model: str, client: Any = None, timeout: float = DEFAULT_TIMEOUT) -> None:
+        if client is None:
+            from openai import OpenAI
+
+            client = OpenAI(timeout=timeout)
+        self.client = client
         self.model = model
         self.label = f"openai:{model}"
 
@@ -73,23 +105,23 @@ class OpenAITipExtractor:
                 response_format=TradeTip,
             )
         except Exception as exc:
-            raise ExtractionError(f"{self.label}: {exc}") from exc
+            raise ExtractionError(f"{self.label}: {exc}", retryable=_is_retryable_exception(exc)) from exc
         if not response.choices:
-            raise ExtractionError(f"LLM returned no choices for post {tweet.id}")
+            raise ExtractionError(f"LLM returned no choices for post {tweet.id}", per_post=True)
         message = response.choices[0].message
         if message.refusal:
-            raise ExtractionError(f"LLM refused post {tweet.id}: {message.refusal}")
+            raise ExtractionError(f"LLM refused post {tweet.id}: {message.refusal}", per_post=True)
         if message.parsed is None:
-            raise ExtractionError(f"LLM returned no structured result for post {tweet.id}")
+            raise ExtractionError(f"LLM returned no structured result for post {tweet.id}", per_post=True)
         return message.parsed
 
 
 class AnthropicTipExtractor:
-    def __init__(self, model: str, client=None) -> None:
+    def __init__(self, model: str, client: Any = None, timeout: float = DEFAULT_TIMEOUT) -> None:
         if client is None:
             import anthropic
 
-            client = anthropic.Anthropic()
+            client = anthropic.Anthropic(timeout=timeout)
         self.client = client
         self.model = model
         self.label = f"anthropic:{model}"
@@ -104,19 +136,25 @@ class AnthropicTipExtractor:
                 output_format=TradeTip,
             )
         except Exception as exc:
-            raise ExtractionError(f"{self.label}: {exc}") from exc
+            raise ExtractionError(f"{self.label}: {exc}", retryable=_is_retryable_exception(exc)) from exc
         if response.parsed_output is None:
             reason = getattr(response, "stop_reason", None)
-            raise ExtractionError(f"LLM returned no structured result for post {tweet.id} ({reason})")
+            raise ExtractionError(
+                f"LLM returned no structured result for post {tweet.id} ({reason})",
+                per_post=True,
+            )
         return response.parsed_output
 
 
 class GeminiTipExtractor:
-    def __init__(self, model: str, client=None) -> None:
+    def __init__(self, model: str, client: Any = None, timeout: float = DEFAULT_TIMEOUT) -> None:
         if client is None:
             from google import genai
+            from google.genai import types
 
-            client = genai.Client()  # reads GEMINI_API_KEY or GOOGLE_API_KEY
+            client = genai.Client(
+                http_options=types.HttpOptions(timeout=int(timeout * 1000))
+            )  # reads GEMINI_API_KEY or GOOGLE_API_KEY
         self.client = client
         self.model = model
         self.label = f"gemini:{model}"
@@ -135,13 +173,16 @@ class GeminiTipExtractor:
                 ),
             )
         except Exception as exc:
-            raise ExtractionError(f"{self.label}: {exc}") from exc
+            raise ExtractionError(f"{self.label}: {exc}", retryable=_is_retryable_exception(exc)) from exc
         if not response.text:
-            raise ExtractionError(f"LLM returned no structured result for post {tweet.id}")
+            raise ExtractionError(f"LLM returned no structured result for post {tweet.id}", per_post=True)
         try:
             return TradeTip.model_validate_json(response.text)
         except ValueError as exc:
-            raise ExtractionError(f"{self.label}: invalid JSON for post {tweet.id}: {exc}") from exc
+            raise ExtractionError(
+                f"{self.label}: invalid JSON for post {tweet.id}: {exc}",
+                per_post=True,
+            ) from exc
 
 
 @dataclass(frozen=True)
@@ -169,9 +210,9 @@ def resolve_settings(provider: str | None = None, model: str | None = None) -> t
     name = (provider or selected).strip().lower()
     if name not in PROVIDERS:
         raise ValueError(f"Unknown LLM provider '{name}'. Choose from: {', '.join(PROVIDERS)}.")
-    chosen = model or os.getenv(PROVIDERS[name].model_env)
+    chosen = (model or "").strip() or os.getenv(PROVIDERS[name].model_env, "").strip()
     if not chosen and name == selected:
-        chosen = os.getenv("LLM_MODEL")
+        chosen = os.getenv("LLM_MODEL", "").strip()
     return name, (chosen or settings.default_model(name)).strip()
 
 

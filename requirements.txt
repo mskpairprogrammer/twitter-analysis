@@ -2,6 +2,7 @@ playwright>=1.45.0
 openai>=1.40.0
 anthropic>=2.14.0
 google-genai>=1.0.0
+pandas>=2.0.0
 pydantic>=2.7.0
 python-dotenv>=1.0.1
 streamlit>=1.50.0

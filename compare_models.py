@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import os
 import random
 import sqlite3
 import sys
@@ -23,14 +22,12 @@ from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path
 
-from dotenv import load_dotenv
-
 import extractors
 import medallion
 import settings
 
-LABELS_PATH = Path("eval/labels.csv")
-PREDICTIONS_PATH = Path("eval/predictions.csv")
+LABELS_PATH = settings.ROOT / "eval" / "labels.csv"
+PREDICTIONS_PATH = settings.ROOT / "eval" / "predictions.csv"
 LABEL_FIELDS = [
     "tweet_id", "url", "text",
     "label_is_tip", "label_ticker", "label_sentiment", "label_level",
@@ -144,7 +141,12 @@ def score_model(labels: list[dict], predictions: dict[str, Prediction]) -> dict:
     scored = tp + fp + fn + tn
     precision = tp / (tp + fp) if tp + fp else None
     recall = tp / (tp + fn) if tp + fn else None
-    f1 = 2 * precision * recall / (precision + recall) if precision and recall else (0.0 if scored else None)
+    if precision and recall:
+        f1 = 2 * precision * recall / (precision + recall)
+    elif tp + fp + fn > 0:
+        f1 = 0.0
+    else:
+        f1 = None
     return {
         "scored": scored,
         "precision": precision,
@@ -198,7 +200,8 @@ def cmd_sample(args: argparse.Namespace) -> int:
     if args.out.exists() and not args.force:
         print(f"{args.out} already exists; refusing to overwrite your labels (use --force).", file=sys.stderr)
         return 1
-    with closing(sqlite3.connect(args.db)) as database:
+    with closing(medallion.connect(args.db)) as database:
+        medallion.init_schema(database)
         rows = sample_rows(database, args.n, args.seed)
     if not rows:
         print("No stored posts with text yet. Run the scraper first.", file=sys.stderr)
@@ -215,17 +218,23 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not args.labels.exists():
         print(f"{args.labels} not found. Run: python compare_models.py sample", file=sys.stderr)
         return 1
-    rows = read_csv(args.labels)[: args.limit] if args.limit else read_csv(args.labels)
-    posts = [Post(row["tweet_id"], row["text"]) for row in rows if row["text"].strip()]
+    rows = read_csv(args.labels)
+    if args.limit is not None:
+        rows = rows[: args.limit]
+    posts = [Post(row["tweet_id"], row["text"]) for row in rows if row.get("text", "").strip()]
     labeled = sum(parse_bool(row.get("label_is_tip")) is not None for row in rows)
 
     results: dict[str, dict[str, Prediction]] = {}
+    seen_specs: set[tuple[str, str]] = set()
     for spec in args.models:
         try:
             provider, model = parse_model_spec(spec)
         except ValueError as exc:
             print(f"Skipping {spec}: {exc}", file=sys.stderr)
             continue
+        if (provider, model) in seen_specs:
+            continue
+        seen_specs.add((provider, model))
         if key := extractors.missing_key(provider):
             print(f"Skipping {provider}:{model}: set {key}.", file=sys.stderr)
             continue
@@ -279,14 +288,27 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
+def _nonnegative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be non-negative")
+    return number
+
+
 def main() -> int:
-    load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", type=Path, default=settings.database_path())
     commands = parser.add_subparsers(dest="command", required=True)
 
     sample = commands.add_parser("sample", help="export a labeling sheet from stored posts")
-    sample.add_argument("--n", type=int, default=50)
+    sample.add_argument("--n", type=_positive_int, default=50)
     sample.add_argument("--seed", type=int, default=1)
     sample.add_argument("--out", type=Path, default=LABELS_PATH)
     sample.add_argument("--force", action="store_true", help="overwrite an existing labels file")
@@ -296,8 +318,8 @@ def main() -> int:
     run.add_argument("--models", nargs="+", required=True, metavar="PROVIDER[:MODEL]")
     run.add_argument("--labels", type=Path, default=LABELS_PATH)
     run.add_argument("--out", type=Path, default=PREDICTIONS_PATH)
-    run.add_argument("--limit", type=int, help="only use the first N rows")
-    run.add_argument("--workers", type=int, default=4)
+    run.add_argument("--limit", type=_nonnegative_int, help="only use the first N rows")
+    run.add_argument("--workers", type=_positive_int, default=4)
     run.set_defaults(handler=cmd_run)
 
     args = parser.parse_args()

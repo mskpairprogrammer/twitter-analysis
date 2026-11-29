@@ -12,13 +12,27 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import settings
 
 MARKET_TZ = ZoneInfo(settings.market_timezone())
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+DEFAULT_DB_TIMEOUT = 30.0
 _EMPTY = {"", "null", "none", "n/a", "na", "not specified", "unknown"}
+
+
+def market_tz() -> ZoneInfo:
+    """Active market timezone from config.toml (tracks config reloads)."""
+    return ZoneInfo(settings.market_timezone())
+
+
+def connect(path: str | Path, timeout: float = DEFAULT_DB_TIMEOUT) -> sqlite3.Connection:
+    """Open a SQLite connection with a busy timeout so concurrent readers/writers wait cleanly."""
+    database = sqlite3.connect(path, timeout=timeout)
+    database.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+    return database
 
 _TABLES = """
 CREATE TABLE IF NOT EXISTS seen_tweets (id TEXT PRIMARY KEY);
@@ -63,6 +77,15 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 """
 
+_INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_bronze_market_date ON bronze_tweets(market_date);
+CREATE INDEX IF NOT EXISTS idx_bronze_scraped_at ON bronze_tweets(scraped_at);
+CREATE INDEX IF NOT EXISTS idx_silver_market_date ON silver_tips(market_date);
+CREATE INDEX IF NOT EXISTS idx_silver_processed_at ON silver_tips(processed_at);
+CREATE INDEX IF NOT EXISTS idx_silver_tip_date ON silver_tips(is_trading_tip, market_date);
+CREATE INDEX IF NOT EXISTS idx_runs_status_started ON runs(status, started_at);
+"""
+
 _VIEWS = """
 DROP VIEW IF EXISTS gold_overview;
 DROP VIEW IF EXISTS gold_ticker_sentiment;
@@ -74,11 +97,16 @@ SELECT
     market_date,
     ticker,
     COUNT(*) AS tips,
-    SUM(sentiment = 'bullish') AS bullish,
-    SUM(sentiment = 'bearish') AS bearish,
-    SUM(sentiment = 'neutral') AS neutral,
-    ROUND(1.0 * (SUM(sentiment = 'bullish') - SUM(sentiment = 'bearish')) / COUNT(*), 2)
-        AS net_sentiment
+    COALESCE(SUM(CASE WHEN sentiment = 'bullish' THEN 1 ELSE 0 END), 0) AS bullish,
+    COALESCE(SUM(CASE WHEN sentiment = 'bearish' THEN 1 ELSE 0 END), 0) AS bearish,
+    COALESCE(SUM(CASE WHEN sentiment = 'neutral' THEN 1 ELSE 0 END), 0) AS neutral,
+    ROUND(
+        1.0 * (
+            COALESCE(SUM(CASE WHEN sentiment = 'bullish' THEN 1 ELSE 0 END), 0)
+            - COALESCE(SUM(CASE WHEN sentiment = 'bearish' THEN 1 ELSE 0 END), 0)
+        ) / COUNT(*),
+        2
+    ) AS net_sentiment
 FROM silver_tips
 WHERE is_trading_tip = 1 AND ticker IS NOT NULL
 GROUP BY market_date, ticker;
@@ -89,9 +117,9 @@ SELECT
     market_date,
     author,
     COUNT(*) AS posts_analyzed,
-    SUM(is_trading_tip) AS tips,
-    SUM(sentiment = 'bullish') AS bullish,
-    SUM(sentiment = 'bearish') AS bearish
+    COALESCE(SUM(is_trading_tip), 0) AS tips,
+    COALESCE(SUM(CASE WHEN is_trading_tip = 1 AND sentiment = 'bullish' THEN 1 ELSE 0 END), 0) AS bullish,
+    COALESCE(SUM(CASE WHEN is_trading_tip = 1 AND sentiment = 'bearish' THEN 1 ELSE 0 END), 0) AS bearish
 FROM silver_tips
 GROUP BY market_date, author;
 
@@ -102,9 +130,9 @@ SELECT
     COUNT(*) AS posts,
     SUM(s.tweet_id IS NOT NULL) AS analyzed,
     COALESCE(SUM(s.is_trading_tip), 0) AS tips,
-    COALESCE(SUM(s.is_trading_tip = 1 AND s.sentiment = 'bullish'), 0) AS bullish,
-    COALESCE(SUM(s.is_trading_tip = 1 AND s.sentiment = 'bearish'), 0) AS bearish,
-    COALESCE(SUM(s.is_trading_tip = 1 AND s.sentiment = 'neutral'), 0) AS neutral
+    COALESCE(SUM(CASE WHEN s.is_trading_tip = 1 AND s.sentiment = 'bullish' THEN 1 ELSE 0 END), 0) AS bullish,
+    COALESCE(SUM(CASE WHEN s.is_trading_tip = 1 AND s.sentiment = 'bearish' THEN 1 ELSE 0 END), 0) AS bearish,
+    COALESCE(SUM(CASE WHEN s.is_trading_tip = 1 AND s.sentiment = 'neutral' THEN 1 ELSE 0 END), 0) AS neutral
 FROM bronze_tweets b
 LEFT JOIN silver_tips s ON s.tweet_id = b.tweet_id
 GROUP BY b.market_date;
@@ -116,7 +144,8 @@ def utc_now() -> str:
 
 
 def market_date(posted_at: str | None, fallback: str) -> str:
-    """US/Eastern calendar date of a post; falls back to a capture timestamp."""
+    """Market-timezone calendar date of a post; falls back to a capture timestamp."""
+    tz = market_tz()
     for stamp in (posted_at, fallback):
         if not stamp:
             continue
@@ -126,7 +155,7 @@ def market_date(posted_at: str | None, fallback: str) -> str:
             continue
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=timezone.utc)
-        return moment.astimezone(MARKET_TZ).date().isoformat()
+        return moment.astimezone(tz).date().isoformat()
     raise ValueError("no valid timestamp to derive a market date from")
 
 
@@ -178,6 +207,7 @@ def init_schema(database: sqlite3.Connection) -> None:
     database.execute("PRAGMA journal_mode = WAL")  # readers never block the scraper's writes
     database.executescript(_TABLES)
     _migrate(database)
+    database.executescript(_INDEXES)
     database.executescript(_VIEWS)
     database.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     database.commit()
@@ -229,6 +259,7 @@ def write_silver(
     model: str,
     posted_at: str | None = None,
     processed_at: str | None = None,
+    commit: bool = True,
 ) -> None:
     processed_at = processed_at or utc_now()
     bronze = database.execute(
@@ -256,7 +287,8 @@ def write_silver(
             day,
         ),
     )
-    database.commit()
+    if commit:
+        database.commit()
 
 
 def start_run(database: sqlite3.Connection, feed_url: str, model: str) -> int:
