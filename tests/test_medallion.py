@@ -211,6 +211,31 @@ class AnalyticsTests(unittest.TestCase):
         )
         self.assertEqual(analytics.resolve_range("Custom", today), ("2026-11-21", "2026-11-27"))
 
+    def test_parse_query_params(self):
+        today = date(2026, 11, 29)
+        earliest = date(2026, 11, 1)
+        self.assertEqual(analytics.parse_query_params({}, today, earliest), ("Last 7 days", None))
+        self.assertEqual(
+            analytics.parse_query_params({"start": "2026-11-27", "end": "2026-11-25"}, today, earliest),
+            ("Custom", (date(2026, 11, 25), date(2026, 11, 27))),
+        )
+        self.assertEqual(
+            analytics.parse_query_params({"start": "2026-11-25"}, today, earliest),
+            ("Custom", (date(2026, 11, 25), today)),
+        )
+        self.assertEqual(
+            analytics.parse_query_params({"end": "2026-11-20"}, today, earliest),
+            ("Custom", (earliest, date(2026, 11, 20))),
+        )
+        self.assertEqual(
+            analytics.parse_query_params({"period": "all time"}, today, earliest),
+            ("All time", None),
+        )
+        self.assertEqual(
+            analytics.parse_query_params({"start": "not-a-date", "period": "unknown"}, today, earliest),
+            ("Last 7 days", None),
+        )
+
     def daily(self):
         return pd.DataFrame(
             [
@@ -355,6 +380,41 @@ class DashboardTests(unittest.TestCase):
         )
         spec = dashboard.build_sentiment_chart(top).to_dict()
         self.assertTrue(any(p.get("name") == "bar" for p in spec.get("params", [])))
+
+    def test_creation_date_inputs_and_url_query_params_filter_dashboard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                add_tip(db, "1", "@a", "AAA", "bullish", "2026-11-20T15:00:00Z")
+                add_tip(db, "2", "@a", "BBB", "bullish", "2026-11-25T15:00:00Z")
+                add_tip(db, "3", "@b", "CCC", "bearish", "2026-11-28T15:00:00Z")
+            os.environ["DB_PATH"] = str(path)
+            try:
+                # Changing the always-visible sidebar creation date inputs switches to Custom and filters.
+                app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+                next(d for d in app.sidebar.date_input if d.label == "Created from").set_value(
+                    date(2026, 11, 20)
+                ).run()
+                next(d for d in app.sidebar.date_input if d.label == "Created to").set_value(
+                    date(2026, 11, 25)
+                ).run()
+                self.assertFalse(app.exception, app.exception)
+                self.assertEqual(app.sidebar.radio[0].value, "Custom")
+                self.assertEqual(app.metric[0].value, "2")
+                self.assertEqual(app.query_params["start"], "2026-11-20")
+                self.assertEqual(app.query_params["end"], "2026-11-25")
+
+                # Opening with ?start=...&end=... pre-populates the creation-date filter.
+                prefilled = AppTest.from_file(str(DASHBOARD), default_timeout=30)
+                prefilled.query_params["start"] = "2026-11-25"
+                prefilled.query_params["end"] = "2026-11-28"
+                prefilled.run()
+                self.assertFalse(prefilled.exception, prefilled.exception)
+                self.assertEqual(prefilled.sidebar.radio[0].value, "Custom")
+                self.assertEqual(prefilled.metric[0].value, "2")
+            finally:
+                del os.environ["DB_PATH"]
 
 
 if __name__ == "__main__":

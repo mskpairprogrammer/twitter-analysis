@@ -115,7 +115,12 @@ def mask_headless_user_agent(context: BrowserContext, page: Page, session=None) 
         )
 
 
-def read_tweets(page: Page) -> list[Tweet]:
+def read_tweets(
+    page: Page,
+    *,
+    skip_reposts: bool = True,
+    skip_reply_parents: bool = True,
+) -> list[Tweet]:
     # Snapshot all visible DOM nodes at once, before virtualization can remove them.
     rows = page.locator(TWEET_SELECTOR).evaluate_all(
         """articles => articles.map(article => {
@@ -129,18 +134,34 @@ def read_tweets(page: Page) -> list[Tweet]:
                     !node.closest('div[data-testid="User-Name"]') &&
                     !node.closest('div[data-testid="tweetText"]') &&
                     !node.closest('[role="link"]'));
+            const social = article.querySelector('[data-testid="socialContext"]');
+            const repost = Boolean(social && /\\b(reposted|retweeted)\\b/i.test(social.textContent));
+            const has_follow_button = Boolean(
+                Array.from(article.querySelectorAll('[data-testid$="-follow"]'))
+                    .some(node => !node.closest('[role="link"]'))
+            );
+            const replyBanner = Array.from(article.querySelectorAll('div'))
+                .find(node => /^Replying to\\b/i.test(node.textContent.trim()) &&
+                    !node.closest('div[data-testid="User-Name"]') &&
+                    !node.closest('div[data-testid="tweetText"]') &&
+                    !node.closest('[role="link"]'));
             return {
                 name: name ? name.innerText : '',
                 href: link ? link.getAttribute('href') : '',
                 posted_at: time ? (time.getAttribute('datetime') || '') : '',
                 text: text ? text.innerText : '',
-                ad
+                ad,
+                repost,
+                has_follow_button,
+                reply_banner: replyBanner ? replyBanner.innerText : ''
             };
         })"""
     )
-    tweets = []
+    parsed: list[tuple[Tweet, str, set[str], bool]] = []
     for row in rows:
         if row["ad"] or not row["href"]:
+            continue
+        if skip_reposts and (row["repost"] or row["has_follow_button"]):
             continue
         url = urlsplit(urljoin("https://x.com", row["href"]))
         match = STATUS_PATH.fullmatch(url.path)
@@ -158,15 +179,27 @@ def read_tweets(page: Page) -> list[Tweet]:
             ),
             handle,
         )
-        tweets.append(
-            Tweet(
-                tweet_id,
-                f"@{author}",
-                f"https://x.com/{handle}/status/{tweet_id}",
-                row["text"].strip(),
-                row["posted_at"] or None,
-            )
+        replying_to = {
+            target.lower()
+            for target in re.findall(r"(?<!\w)@([A-Za-z0-9_]{1,15})\b", row.get("reply_banner", ""))
+        }
+        tweet = Tweet(
+            tweet_id,
+            f"@{author}",
+            f"https://x.com/{handle}/status/{tweet_id}",
+            row["text"].strip(),
+            row["posted_at"] or None,
         )
+        parsed.append((tweet, handle.lower(), replying_to, bool(row["repost"])))
+
+    tweets: list[Tweet] = []
+    for index, (tweet, handle_lower, _replying_to, _is_repost) in enumerate(parsed):
+        if skip_reply_parents and index + 1 < len(parsed):
+            _next_tweet, next_handle, next_replying_to, _next_repost = parsed[index + 1]
+            # Parent tweet shown above a followed account's reply to a different user.
+            if next_handle != handle_lower and handle_lower in next_replying_to:
+                continue
+        tweets.append(tweet)
     return tweets
 
 
@@ -324,7 +357,14 @@ def first_post_url(page: Page) -> str | None:
         return None
 
 
-def scrape(page: Page, processor: FeedProcessor, max_scrolls: int) -> None:
+def scrape(
+    page: Page,
+    processor: FeedProcessor,
+    max_scrolls: int,
+    *,
+    skip_reposts: bool = True,
+    skip_reply_parents: bool = True,
+) -> None:
     try:
         page.locator(TWEET_SELECTOR).first.wait_for(state="attached", timeout=30000)
     except PlaywrightTimeoutError as exc:
@@ -334,10 +374,15 @@ def scrape(page: Page, processor: FeedProcessor, max_scrolls: int) -> None:
             "network, or whether the feed is empty."
         ) from exc
 
+    def _read() -> list[Tweet]:
+        if skip_reposts and skip_reply_parents:
+            return read_tweets(page)
+        return read_tweets(page, skip_reposts=skip_reposts, skip_reply_parents=skip_reply_parents)
+
     limit = "no post limit" if processor.max_posts is None else f"up to {processor.max_posts} new posts"
     print(f"Limits: {limit}, {max_scrolls} scrolls.", flush=True)
     seen_on_page: set[str] = set()
-    initial = read_tweets(page)
+    initial = _read()
     seen_on_page.update(t.id for t in initial)
     if processor.process(initial):
         return
@@ -346,14 +391,14 @@ def scrape(page: Page, processor: FeedProcessor, max_scrolls: int) -> None:
         before = len(seen_on_page)
         page.mouse.wheel(0, random.randint(600, 1200))
         time.sleep(random.uniform(2.5, 6.0))
-        batch = read_tweets(page)
+        batch = _read()
         seen_on_page.update(t.id for t in batch)
         if processor.process(batch):
             return
         if random.random() < 0.2:
             page.mouse.wheel(0, -random.randint(50, 180))
             time.sleep(random.uniform(0.5, 1.5))
-            jitter_batch = read_tweets(page)
+            jitter_batch = _read()
             seen_on_page.update(t.id for t in jitter_batch)
             if processor.process(jitter_batch):
                 return
@@ -429,6 +474,18 @@ def main() -> int:
         default=settings.get("scraper.feed_tab"),
         help="Home-timeline tab to select when scraping x.com/home, e.g. Following or 'For you' "
         "(default from config.toml; pass '' to leave the tab as X shows it)",
+    )
+    parser.add_argument(
+        "--skip-reposts",
+        action=argparse.BooleanOptionalAction,
+        default=settings.get("scraper.skip_reposts"),
+        help="Skip reposted posts and non-followed cards with a Follow button (default from config.toml)",
+    )
+    parser.add_argument(
+        "--skip-reply-parents",
+        action=argparse.BooleanOptionalAction,
+        default=settings.get("scraper.skip_reply_parents"),
+        help="Skip parent posts shown above a followed account's reply to another user (default from config.toml)",
     )
     parser.add_argument(
         "--log-file",
@@ -508,7 +565,13 @@ def main() -> int:
                                 page.goto(args.target_url, wait_until="domcontentloaded")
                                 if args.feed_tab and is_home_url(args.target_url):
                                     select_feed_tab(page, args.feed_tab)
-                                scrape(page, processor, args.max_scrolls)
+                                scrape(
+                                    page,
+                                    processor,
+                                    args.max_scrolls,
+                                    skip_reposts=args.skip_reposts,
+                                    skip_reply_parents=args.skip_reply_parents,
+                                )
                             except BaseException as exc:
                                 medallion.finish_run(
                                     database,

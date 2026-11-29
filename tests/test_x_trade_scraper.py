@@ -304,6 +304,61 @@ class ScraperTests(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_read_tweets_skips_reposts_follow_buttons_and_reply_parents_but_keeps_pinned_and_self_threads(self):
+        html = """
+            <article data-testid="tweet">
+              <span data-testid="socialContext">Alice reposted</span>
+              <div data-testid="User-Name">@stranger</div>
+              <a href="/stranger/status/1"><time datetime="2026-11-29T06:00:00.000Z">now</time></a>
+              <div data-testid="tweetText">Long $NVDA</div>
+            </article>
+            <article data-testid="tweet">
+              <span data-testid="socialContext">Pinned</span>
+              <div data-testid="User-Name">@alice</div>
+              <a href="/alice/status/2"><time datetime="2026-11-29T06:01:00.000Z">now</time></a>
+              <div data-testid="tweetText">Pinned thesis $SPY</div>
+            </article>
+            <article data-testid="tweet">
+              <div data-testid="User-Name">@recommended</div>
+              <button data-testid="999-follow">Follow</button>
+              <a href="/recommended/status/3"><time datetime="2026-11-29T06:02:00.000Z">now</time></a>
+              <div data-testid="tweetText">Recommended post</div>
+            </article>
+            <article data-testid="tweet">
+              <div data-testid="User-Name">@naksterz</div>
+              <a href="/naksterz/status/4"><time datetime="2026-11-29T06:03:00.000Z">now</time></a>
+              <div data-testid="tweetText">Parent by unfollowed user</div>
+            </article>
+            <article data-testid="tweet">
+              <div data-testid="User-Name">@alice</div>
+              <div>Replying to <a href="/naksterz">@naksterz</a></div>
+              <a href="/alice/status/5"><time datetime="2026-11-29T06:04:00.000Z">now</time></a>
+              <div data-testid="tweetText">Alice reply to naksterz</div>
+            </article>
+            <article data-testid="tweet">
+              <div data-testid="User-Name">@bob</div>
+              <a href="/bob/status/6"><time datetime="2026-11-29T06:05:00.000Z">now</time></a>
+              <div data-testid="tweetText">Bob thread part 1</div>
+            </article>
+            <article data-testid="tweet">
+              <div data-testid="User-Name">@bob</div>
+              <div>Replying to <a href="/bob">@bob</a></div>
+              <a href="/bob/status/7"><time datetime="2026-11-29T06:06:00.000Z">now</time></a>
+              <div data-testid="tweetText">Bob thread part 2</div>
+            </article>
+        """
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page()
+                page.set_content(html)
+                filtered = read_tweets(page)
+                self.assertEqual([t.id for t in filtered], ["2", "5", "6", "7"])
+                unfiltered = read_tweets(page, skip_reposts=False, skip_reply_parents=False)
+                self.assertEqual([t.id for t in unfiltered], ["1", "2", "3", "4", "5", "6", "7"])
+            finally:
+                browser.close()
+
     def test_rotate_log_rolls_over_when_over_limit(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "scrape.log"

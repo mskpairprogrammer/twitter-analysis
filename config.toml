@@ -20,6 +20,8 @@ target_url = "https://x.com/home"  # override: TARGET_URL or --target-url
 # Tab to select on x.com/home: "Following" (accounts you follow, newest first), "For you",
 # or "" to leave whatever X is showing. Ignored for List and other URLs.
 feed_tab = "Following"             # override: --feed-tab
+skip_reposts = true                # skip reposted/recommended posts from accounts you may not follow
+skip_reply_parents = true          # skip parent posts pulled in above a followed account's reply
 max_scrolls = 10
 channel = "chrome"                 # installed browser; "" uses bundled Chromium
 headless = false                   # override: --headless / --no-headless

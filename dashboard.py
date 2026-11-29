@@ -6,7 +6,7 @@ Run with: streamlit run dashboard.py
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import date, datetime
 
 import altair as alt
 import pandas as pd
@@ -37,23 +37,82 @@ def prepare_database() -> None:
         medallion.init_schema(database)
 
 
+def _data_date_bounds(today: date) -> tuple[date, date]:
+    bounds = query(
+        "SELECT MIN(market_date) AS first_day, MAX(market_date) AS last_day FROM bronze_tweets"
+    ).iloc[0]
+    first = date.fromisoformat(bounds.first_day) if pd.notna(bounds.first_day) else today
+    last = date.fromisoformat(bounds.last_day) if pd.notna(bounds.last_day) else today
+    return first, last
+
+
+def _preset_dates(period: str, today: date, bounds: tuple[date, date]) -> tuple[date, date]:
+    if period == "All time":
+        return bounds
+    start_s, end_s = analytics.resolve_range(period, today)
+    return date.fromisoformat(start_s), date.fromisoformat(end_s)
+
+
 def choose_period() -> tuple[str, str, str]:
     tz_name = settings.market_timezone()
     today = datetime.now(medallion.market_tz()).date()
-    period = st.sidebar.radio("Period", analytics.PERIODS, index=1)
-    custom = None
-    if period == "Custom":
-        picked = st.sidebar.date_input("Dates", value=(today - timedelta(days=6), today))
-        if len(picked) == 2:
-            custom = picked
-        elif len(picked) == 1:
-            custom = (picked[0], picked[0])
-    start, end = analytics.resolve_range(period, today, custom)
-    st.sidebar.caption(
-        f"Days are {tz_name} market days, based on each post's own timestamp "
-        f"(today is {today.isoformat()})."
+    bounds = _data_date_bounds(today)
+
+    if "period_preset" not in st.session_state:
+        params = {k: str(v) for k, v in st.query_params.items()}
+        initial_period, initial_custom = analytics.parse_query_params(params, today, earliest=bounds[0])
+        st.session_state.period_preset = initial_period
+        if initial_custom is not None:
+            st.session_state.created_from, st.session_state.created_to = initial_custom
+        else:
+            st.session_state.created_from, st.session_state.created_to = _preset_dates(
+                initial_period, today, bounds
+            )
+
+    def _on_preset_change() -> None:
+        chosen = st.session_state.period_preset
+        if chosen != "Custom":
+            st.session_state.created_from, st.session_state.created_to = _preset_dates(
+                chosen, today, bounds
+            )
+
+    def _on_date_change() -> None:
+        st.session_state.period_preset = "Custom"
+
+    period = st.sidebar.radio(
+        "Period",
+        analytics.PERIODS,
+        key="period_preset",
+        on_change=_on_preset_change,
     )
-    label = period if period != "Custom" else f"{start} → {end}"
+    created_from = st.sidebar.date_input("Created from", key="created_from", on_change=_on_date_change)
+    created_to = st.sidebar.date_input("Created to", key="created_to", on_change=_on_date_change)
+
+    custom = (created_from, created_to) if period == "Custom" else None
+    start, end = analytics.resolve_range(period, today, custom)
+
+    if period == "Custom":
+        st.query_params["start"] = start
+        st.query_params["end"] = end
+        if "period" in st.query_params:
+            del st.query_params["period"]
+    else:
+        for key in ("start", "end"):
+            if key in st.query_params:
+                del st.query_params[key]
+        if period != "Last 7 days" or "period" in st.query_params:
+            st.query_params["period"] = period
+
+    st.sidebar.caption(
+        f"Filters by post creation date in {tz_name} (today is {today.isoformat()}). "
+        "Bookmarkable via `?start=YYYY-MM-DD&end=YYYY-MM-DD`."
+    )
+    if period == "All time":
+        label = "All time"
+    elif period == "Custom":
+        label = f"{start} → {end}"
+    else:
+        label = f"{period} ({start} → {end})"
     return start, end, label
 
 

@@ -31,7 +31,10 @@ class SettingsTests(unittest.TestCase):
         for provider in extractors.PROVIDERS:
             self.assertTrue(settings.default_model(provider), provider)
         self.assertIn(settings.get("llm.provider"), extractors.PROVIDERS)
-        for key in ("target_url", "max_scrolls", "channel", "headless", "feed_tab", "profile_dir", "database"):
+        for key in (
+            "target_url", "max_scrolls", "channel", "headless", "feed_tab",
+            "skip_reposts", "skip_reply_parents", "profile_dir", "database",
+        ):
             settings.get(f"scraper.{key}")
         for key in ("max_posts", "max_scrolls", "headless", "stale_run_minutes"):
             settings.get(f"adhoc.{key}")

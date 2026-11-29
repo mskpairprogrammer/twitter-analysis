@@ -2,12 +2,47 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import date, timedelta
 
 import pandas as pd
 
 PERIODS = ["Today", "Last 7 days", "Last 30 days", "All time", "Custom"]
+_PERIOD_LOOKUP = {name.lower(): name for name in PERIODS}
 _MOVER_ORDER = {"flipped": 0, "new": 1, "shifted": 2}
+
+
+def _parse_iso_date(value: str | None) -> date | None:
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value.strip())
+    except ValueError:
+        return None
+
+
+def parse_query_params(
+    params: Mapping[str, str],
+    today: date,
+    earliest: date | None = None,
+) -> tuple[str, tuple[date, date] | None]:
+    """Read ?start=YYYY-MM-DD&end=YYYY-MM-DD (or ?period=...) from URL query params."""
+    start = _parse_iso_date(params.get("start"))
+    end = _parse_iso_date(params.get("end"))
+    if start is not None or end is not None:
+        if start is not None and end is not None:
+            low, high = sorted((start, end))
+            return "Custom", (low, high)
+        if start is not None:
+            return "Custom", (start, max(start, today))
+        # Only end provided: start from earliest available post (or end itself).
+        low = min(earliest, end) if earliest is not None else end
+        return "Custom", (low, end)
+
+    raw_period = (params.get("period") or "").strip().lower()
+    if raw_period in _PERIOD_LOOKUP:
+        return _PERIOD_LOOKUP[raw_period], None
+    return "Last 7 days", None
 
 
 def resolve_range(
