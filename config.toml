@@ -6,7 +6,7 @@
 
 [llm]
 # Provider used when --provider / LLM_PROVIDER isn't given: openai | anthropic | gemini
-provider = "openai"
+provider = "gemini"
 
 # Default model per provider. Override one with OPENAI_MODEL / ANTHROPIC_MODEL / GEMINI_MODEL,
 # or with --model. Model names change often; update them here when one is retired.

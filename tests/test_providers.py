@@ -34,7 +34,7 @@ class ProviderTests(unittest.TestCase):
 
     def test_settings_precedence_flag_then_provider_var_then_generic_then_default(self):
         with patch.dict(os.environ, self.CLEAN):
-            self.assertEqual(extractors.resolve_settings(), ("openai", settings.default_model("openai")))
+            self.assertEqual(extractors.resolve_settings(), ("gemini", settings.default_model("gemini")))
             self.assertEqual(extractors.resolve_settings("Anthropic")[0], "anthropic")
         with patch.dict(os.environ, {**self.CLEAN, "LLM_PROVIDER": "gemini", "LLM_MODEL": "generic"}):
             self.assertEqual(extractors.resolve_settings(), ("gemini", "generic"))

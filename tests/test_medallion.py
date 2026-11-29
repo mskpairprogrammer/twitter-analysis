@@ -306,6 +306,56 @@ class DashboardTests(unittest.TestCase):
             finally:
                 del os.environ["DB_PATH"]
 
+    def test_top_n_tickers_slider_handles_single_and_many_tickers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            single_db = Path(directory) / "single.db"
+            with contextlib.closing(medallion.connect(single_db)) as db:
+                medallion.init_schema(db)
+                add_tip(db, "1", "@a", "NVDA", "bullish", "2026-11-27T15:00:00Z")
+            os.environ["DB_PATH"] = str(single_db)
+            try:
+                app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+                app.sidebar.radio[0].set_value("All time").run()
+                self.assertFalse(app.exception, app.exception)
+                self.assertEqual(len(app.slider), 0)
+            finally:
+                del os.environ["DB_PATH"]
+
+            many_db = Path(directory) / "many.db"
+            with contextlib.closing(medallion.connect(many_db)) as db:
+                medallion.init_schema(db)
+                for i in range(20):
+                    add_tip(db, str(i), "@a", f"T{i:02d}", "bullish", "2026-11-27T15:00:00Z")
+            os.environ["DB_PATH"] = str(many_db)
+            try:
+                app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+                app.sidebar.radio[0].set_value("All time").run()
+                self.assertFalse(app.exception, app.exception)
+                slider = next(s for s in app.slider if s.label == "Top N tickers")
+                self.assertEqual((slider.min, slider.max, slider.value), (1, 20, 15))
+                slider.set_value(20).run()
+                self.assertFalse(app.exception, app.exception)
+            finally:
+                del os.environ["DB_PATH"]
+
+    def test_parse_bar_selection_and_chart_spec(self):
+        from types import SimpleNamespace
+        import dashboard
+
+        self.assertEqual(dashboard.parse_bar_selection(None), [])
+        self.assertEqual(dashboard.parse_bar_selection(SimpleNamespace(selection={})), [])
+        event = SimpleNamespace(
+            selection={"bar": [{"ticker": "NVDA", "sentiment": "bullish"}, {"ticker": "BTC", "sentiment": "bearish"}]}
+        )
+        self.assertEqual(dashboard.parse_bar_selection(event), [("NVDA", "bullish"), ("BTC", "bearish")])
+
+        top = pd.DataFrame(
+            [("NVDA", 5, 4, 1, 0, 0.6), ("BTC", 3, 1, 2, 0, -0.33)],
+            columns=["ticker", "tips", "bullish", "bearish", "neutral", "net_sentiment"],
+        )
+        spec = dashboard.build_sentiment_chart(top).to_dict()
+        self.assertTrue(any(p.get("name") == "bar" for p in spec.get("params", [])))
+
 
 if __name__ == "__main__":
     unittest.main()
