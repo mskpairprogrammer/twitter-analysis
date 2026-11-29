@@ -172,19 +172,29 @@ def launch(
     # independent app window that exits cleanly when closed instead of handing off to an
     # already-open browser session.
     APP_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    popen_kwargs: dict[str, object] = {
+        "cwd": PROJECT_DIR,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        # Always force a visible window even when launched from a hidden parent (pythonw / background task).
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = 1  # SW_SHOWNORMAL
+        popen_kwargs["startupinfo"] = startupinfo
     launched_at = time.monotonic()
     app_proc = subprocess.Popen(
         [
             str(browser),
             f"--app={url}",
             f"--user-data-dir={APP_PROFILE_DIR}",
+            "--new-window",
             "--no-first-run",
             "--no-default-browser-check",
         ],
-        cwd=PROJECT_DIR,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        **popen_kwargs,
     )
     if server is not None and not keep_running:
         handed_off = False
