@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import closing
 from datetime import datetime, timedelta
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -72,6 +73,102 @@ def kpis(start: str, end: str, label: str) -> None:
     columns[4].metric("Bearish", int(totals.bearish))
 
 
+def build_sentiment_chart(top: pd.DataFrame) -> alt.Chart:
+    """Horizontal stacked sentiment bar chart with click-to-select bars."""
+    sentiment_order = list(SENTIMENT_COLORS)
+    order_map = {name: idx for idx, name in enumerate(sentiment_order)}
+    melted = top.melt(
+        id_vars=["ticker", "tips"],
+        value_vars=sentiment_order,
+        var_name="sentiment",
+        value_name="count",
+    )
+    nonzero = melted[melted["count"] > 0]
+    if not nonzero.empty:
+        melted = nonzero
+    melted = melted.assign(sentiment_order=melted["sentiment"].map(order_map))
+
+    pick = alt.selection_point(name="bar", fields=["ticker", "sentiment"])
+    return (
+        alt.Chart(melted)
+        .mark_bar(cursor="pointer")
+        .encode(
+            x=alt.X("count:Q", title="Tips", axis=alt.Axis(tickMinStep=1)),
+            y=alt.Y("ticker:N", sort=top["ticker"].tolist(), title=None),
+            color=alt.Color(
+                "sentiment:N",
+                scale=alt.Scale(domain=sentiment_order, range=list(SENTIMENT_COLORS.values())),
+                legend=alt.Legend(orient="bottom", title=None),
+            ),
+            order=alt.Order("sentiment_order:Q"),
+            opacity=alt.condition(pick, alt.value(1.0), alt.value(0.35)),
+            tooltip=[
+                alt.Tooltip("ticker:N", title="Ticker"),
+                alt.Tooltip("sentiment:N", title="Sentiment"),
+                alt.Tooltip("count:Q", title="Tips"),
+                alt.Tooltip("tips:Q", title="Total ticker tips"),
+            ],
+        )
+        .add_params(pick)
+        .properties(height=max(300, len(top) * 26 + 60))
+    )
+
+
+def parse_bar_selection(event: object) -> list[tuple[str, str | None]]:
+    """Extract clicked (ticker, sentiment) pairs from a Streamlit Altair selection event."""
+    if not event or not hasattr(event, "selection"):
+        return []
+    raw = event.selection.get("bar") or []
+    picked: list[tuple[str, str | None]] = []
+    for item in raw:
+        if isinstance(item, dict) and item.get("ticker"):
+            picked.append((str(item["ticker"]), item.get("sentiment")))
+    return picked
+
+
+def show_bar_details(picked: list[tuple[str, str | None]], start: str, end: str) -> None:
+    """Display underlying trading tips for the clicked bar segment(s)."""
+    selected_tickers = sorted({ticker for ticker, _ in picked})
+    placeholders = ", ".join("?" for _ in selected_tickers)
+    details = query(
+        "SELECT market_date, author, ticker, sentiment, entry_or_level, thesis, text, url, model "
+        "FROM silver_tips "
+        f"WHERE is_trading_tip = 1 AND {BETWEEN} AND ticker IN ({placeholders}) "
+        "ORDER BY COALESCE(posted_at, processed_at) DESC",
+        (start, end, *selected_tickers),
+    )
+
+    if len(picked) == 1:
+        ticker, sentiment = picked[0]
+        heading = f"Details · {ticker}" + (f" ({sentiment})" if sentiment else "")
+        toggle_label = f"Show all sentiments for {ticker}"
+    else:
+        heading = f"Details · {', '.join(selected_tickers)}"
+        toggle_label = "Show all sentiments for selected tickers"
+
+    left, right = st.columns([3, 2])
+    left.markdown(f"#### {heading}")
+    show_all = right.checkbox(toggle_label, value=False, key="bar_details_all_sentiments")
+
+    if not show_all:
+        allowed = {(ticker, sentiment) for ticker, sentiment in picked if sentiment is not None}
+        if allowed:
+            mask = details.apply(lambda row: (row["ticker"], row["sentiment"]) in allowed, axis=1)
+            details = details[mask]
+
+    st.caption(f"{len(details)} matching trading tip{'s' if len(details) != 1 else ''} · click empty chart space to clear")
+    st.dataframe(
+        details,
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "url": LINK_COLUMN,
+            "thesis": st.column_config.TextColumn(width="large"),
+            "text": st.column_config.TextColumn("post text", width="large"),
+        },
+    )
+
+
 def gold_tab(start: str, end: str) -> None:
     tickers = analytics.ticker_summary(
         query(f"SELECT * FROM gold_ticker_daily WHERE {BETWEEN}", (start, end))
@@ -81,8 +178,23 @@ def gold_tab(start: str, end: str) -> None:
         return
 
     st.subheader("Sentiment by ticker")
-    top = tickers.head(15).set_index("ticker")[["bullish", "bearish", "neutral"]]
-    st.bar_chart(top, color=list(SENTIMENT_COLORS.values()), horizontal=True)
+    total = len(tickers)
+    if total > 1:
+        top_n = st.slider("Top N tickers", min_value=1, max_value=total, value=min(15, total))
+    else:
+        top_n = total
+    top = tickers.head(top_n)
+    event = st.altair_chart(
+        build_sentiment_chart(top),
+        width="stretch",
+        on_select="rerun",
+        key="sentiment_by_ticker",
+    )
+    picked = parse_bar_selection(event)
+    if picked:
+        show_bar_details(picked, start, end)
+    else:
+        st.caption("Click any bar segment to see the underlying trading tips (Shift+click for multiple).")
 
     left, right = st.columns(2)
     with left:
@@ -249,4 +361,5 @@ def main() -> None:
         runs_tab()
 
 
-main()
+if __name__ == "__main__":
+    main()

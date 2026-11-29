@@ -32,7 +32,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 playwright install chromium
-copy .env.example .env          # then add at least OPENAI_API_KEY to .env
+copy .env.example .env          # then add at least GEMINI_API_KEY to .env
 python x_trade_scraper.py --login               # one time: log in by hand
 python x_trade_scraper.py --max-posts 50 --headless   # scrape in the background
 streamlit run dashboard.py                      # open http://localhost:8501
