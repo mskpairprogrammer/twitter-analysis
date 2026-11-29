@@ -172,6 +172,7 @@ def launch(
     # independent app window that exits cleanly when closed instead of handing off to an
     # already-open browser session.
     APP_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    launched_at = time.monotonic()
     app_proc = subprocess.Popen(
         [
             str(browser),
@@ -186,10 +187,15 @@ def launch(
         stderr=subprocess.DEVNULL,
     )
     if server is not None and not keep_running:
+        handed_off = False
         try:
             app_proc.wait()
+            # If Chrome/Edge exits almost immediately, it handed the window off to an
+            # already-open browser process using APP_PROFILE_DIR; keep Streamlit alive.
+            handed_off = (time.monotonic() - launched_at) < 3.0
         finally:
-            stop_process(server)
+            if not handed_off:
+                stop_process(server)
     return 0
 
 
