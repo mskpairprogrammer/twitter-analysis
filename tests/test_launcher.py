@@ -1,0 +1,96 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import launch_app
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        root = Path(self.directory.name)
+        patches = [
+            patch.object(launch_app, "LOG_DIR", root / "logs"),
+            patch.object(launch_app, "DASHBOARD_LOG", root / "logs" / "dashboard.log"),
+            patch.object(launch_app, "APP_PROFILE_DIR", root / "logs" / "app_window_profile"),
+        ]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+        self.addCleanup(self.directory.cleanup)
+
+    def test_launch_starts_streamlit_opens_app_window_and_stops_on_close(self):
+        server = Mock(pid=111)
+        server.poll.return_value = None
+        browser_proc = Mock(pid=222)
+        browser = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
+
+        with patch.object(launch_app, "server_healthy", side_effect=[False, True]), patch.object(
+            launch_app, "start_streamlit", return_value=server
+        ) as start_st, patch.object(launch_app, "stop_process") as stop_st, patch.object(
+            launch_app.subprocess, "Popen", return_value=browser_proc
+        ) as popen:
+            rc = launch_app.launch(port=8502, browser_path=browser)
+
+        self.assertEqual(rc, 0)
+        start_st.assert_called_once_with("127.0.0.1", 8502)
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[0], str(browser))
+        self.assertIn("--app=http://127.0.0.1:8502", cmd)
+        self.assertIn(f"--user-data-dir={launch_app.APP_PROFILE_DIR}", cmd)
+        browser_proc.wait.assert_called_once()
+        stop_st.assert_called_once_with(server)
+
+    def test_launch_reuses_existing_server_without_stopping_it(self):
+        browser_proc = Mock(pid=222)
+        browser = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
+
+        with patch.object(launch_app, "server_healthy", return_value=True), patch.object(
+            launch_app, "start_streamlit"
+        ) as start_st, patch.object(launch_app, "stop_process") as stop_st, patch.object(
+            launch_app.subprocess, "Popen", return_value=browser_proc
+        ):
+            rc = launch_app.launch(browser_path=browser)
+
+        self.assertEqual(rc, 0)
+        start_st.assert_not_called()
+        browser_proc.wait.assert_not_called()
+        stop_st.assert_not_called()
+
+    def test_keep_running_leaves_started_server_alive(self):
+        server = Mock(pid=111)
+        server.poll.return_value = None
+        browser_proc = Mock(pid=222)
+        browser = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
+
+        with patch.object(launch_app, "server_healthy", side_effect=[False, True]), patch.object(
+            launch_app, "start_streamlit", return_value=server
+        ), patch.object(launch_app, "stop_process") as stop_st, patch.object(
+            launch_app.subprocess, "Popen", return_value=browser_proc
+        ):
+            launch_app.launch(keep_running=True, browser_path=browser)
+
+        browser_proc.wait.assert_not_called()
+        stop_st.assert_not_called()
+
+    def test_wait_for_server_raises_with_log_tail_when_streamlit_exits(self):
+        launch_app.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        launch_app.DASHBOARD_LOG.write_text("line 1\nModuleNotFoundError: boom\n", encoding="utf-8")
+        process = Mock(returncode=1)
+        process.poll.return_value = 1
+        with self.assertRaisesRegex(RuntimeError, "ModuleNotFoundError: boom"):
+            launch_app.wait_for_server(process, timeout_s=1.0)
+
+    def test_launch_falls_back_to_default_webbrowser_when_no_app_browser_found(self):
+        with patch.object(launch_app, "server_healthy", return_value=True), patch.object(
+            launch_app, "find_app_browser", return_value=None
+        ), patch.object(launch_app.webbrowser, "open") as open_browser:
+            rc = launch_app.launch(port=8505)
+
+        self.assertEqual(rc, 0)
+        open_browser.assert_called_once_with("http://127.0.0.1:8505")
+
+
+if __name__ == "__main__":
+    unittest.main()
