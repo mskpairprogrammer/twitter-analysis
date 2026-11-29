@@ -26,11 +26,13 @@ class LauncherTests(unittest.TestCase):
         browser_proc = Mock(pid=222)
         browser = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
 
-        with patch.object(launch_app, "server_healthy", side_effect=[False, True]), patch.object(
+        with patch.object(launch_app, "server_healthy", return_value=False), patch.object(
             launch_app, "start_streamlit", return_value=server
-        ) as start_st, patch.object(launch_app, "stop_process") as stop_st, patch.object(
+        ) as start_st, patch.object(launch_app, "wait_for_server"), patch.object(
+            launch_app, "stop_process"
+        ) as stop_st, patch.object(
             launch_app.subprocess, "Popen", return_value=browser_proc
-        ) as popen:
+        ) as popen, patch.object(launch_app.time, "monotonic", side_effect=[0.0, 10.0]):
             rc = launch_app.launch(port=8502, browser_path=browser)
 
         self.assertEqual(rc, 0)
@@ -41,6 +43,25 @@ class LauncherTests(unittest.TestCase):
         self.assertIn(f"--user-data-dir={launch_app.APP_PROFILE_DIR}", cmd)
         browser_proc.wait.assert_called_once()
         stop_st.assert_called_once_with(server)
+
+    def test_launch_keeps_server_alive_on_fast_browser_handoff(self):
+        server = Mock(pid=111)
+        server.poll.return_value = None
+        browser_proc = Mock(pid=222)
+        browser = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
+
+        with patch.object(launch_app, "server_healthy", return_value=False), patch.object(
+            launch_app, "start_streamlit", return_value=server
+        ), patch.object(launch_app, "wait_for_server"), patch.object(
+            launch_app, "stop_process"
+        ) as stop_st, patch.object(
+            launch_app.subprocess, "Popen", return_value=browser_proc
+        ), patch.object(launch_app.time, "monotonic", side_effect=[0.0, 0.4]):
+            rc = launch_app.launch(browser_path=browser)
+
+        self.assertEqual(rc, 0)
+        browser_proc.wait.assert_called_once()
+        stop_st.assert_not_called()
 
     def test_launch_reuses_existing_server_without_stopping_it(self):
         browser_proc = Mock(pid=222)

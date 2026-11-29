@@ -13,7 +13,7 @@ provider = "gemini"
 [llm.models]
 openai = "gpt-4o-mini"
 anthropic = "claude-sonnet-5-5"
-gemini = "gemini-4-hydrogen"
+gemini = "gemini-3.5-flash-lite"
 
 [scraper]
 target_url = "https://x.com/home"  # override: TARGET_URL or --target-url
