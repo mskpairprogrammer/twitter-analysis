@@ -17,7 +17,22 @@ import settings
 
 DEFAULT_TIMEOUT = 60.0
 _RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
-_RETRYABLE_ERROR_NAMES = ("timeout", "connection", "ratelimit", "internalserver", "serviceunavailable", "overloaded")
+_RETRYABLE_WINERRORS = {10053, 10054, 10060}
+_RETRYABLE_ERROR_NAMES = (
+    "timeout",
+    "connection",
+    "connecterror",
+    "readerror",
+    "writeerror",
+    "networkerror",
+    "remoteprotocol",
+    "protocolerror",
+    "ratelimit",
+    "internalserver",
+    "serviceunavailable",
+    "overloaded",
+    "sslerror",
+)
 
 SYSTEM_PROMPT = (
     "Identify actionable trading tips in the user's post. "
@@ -61,16 +76,25 @@ class ExtractionError(RuntimeError):
         self.per_post = per_post
 
 
-def _is_retryable_exception(exc: Exception) -> bool:
-    if isinstance(exc, (TimeoutError, ConnectionError)):
-        return True
-    status = getattr(exc, "status_code", None)
-    if status is None:
-        status = getattr(exc, "code", None)
-    if isinstance(status, int) and status in _RETRYABLE_STATUS_CODES:
-        return True
-    name = type(exc).__name__.lower()
-    return any(token in name for token in _RETRYABLE_ERROR_NAMES)
+def _is_retryable_exception(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (TimeoutError, ConnectionError)):
+            return True
+        if getattr(current, "winerror", None) in _RETRYABLE_WINERRORS:
+            return True
+        status = getattr(current, "status_code", None)
+        if status is None:
+            status = getattr(current, "code", None)
+        if isinstance(status, int) and status in _RETRYABLE_STATUS_CODES:
+            return True
+        name = type(current).__name__.lower()
+        if any(token in name for token in _RETRYABLE_ERROR_NAMES):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 class Post(Protocol):
