@@ -103,6 +103,20 @@ class ProviderTests(unittest.TestCase):
         self.assertTrue(ctx.exception.retryable)
         self.assertFalse(ctx.exception.per_post)
 
+        # Wrapped transport / WinError 10054 reset exceptions must also be classified as retryable.
+        class ReadError(Exception):
+            pass
+
+        wrapped = ReadError("[WinError 10054] An existing connection was forcibly closed by the remote host")
+        wrapped.__cause__ = ConnectionResetError(10054, "forcibly closed")
+        gemini_client = Mock()
+        gemini_client.models.generate_content.side_effect = wrapped
+        gemini_ext = GeminiTipExtractor("gemini-test", client=gemini_client)
+        with self.assertRaises(ExtractionError) as ctx2:
+            gemini_ext.extract(POST)
+        self.assertTrue(ctx2.exception.retryable)
+        self.assertFalse(ctx2.exception.per_post)
+
     def test_anthropic_uses_structured_parse(self):
         client = Mock()
         client.messages.parse.return_value = SimpleNamespace(parsed_output=TIP, stop_reason="end_turn")

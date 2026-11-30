@@ -211,7 +211,7 @@ class FeedProcessor:
         max_posts: int | None = None,
         feed_url: str = "",
         model_name: str = "unknown",
-        max_retries: int = 2,
+        max_retries: int = 3,
         retry_delay: float = 1.0,
     ) -> None:
         self.database = database
@@ -235,7 +235,14 @@ class FeedProcessor:
             except ExtractionError as exc:
                 if not exc.retryable or attempt >= self.max_retries:
                     raise
-                time.sleep(self.retry_delay * (2**attempt))
+                delay = self.retry_delay * (2**attempt)
+                print(
+                    f"Transient LLM error on post {tweet.id} ({exc}); "
+                    f"retrying ({attempt + 1}/{self.max_retries}) in {delay:.1f}s...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                time.sleep(delay)
         raise AssertionError("unreachable")
 
     def process(self, tweets: list[Tweet]) -> bool:
