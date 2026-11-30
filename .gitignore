@@ -3,6 +3,7 @@
 __pycache__/
 x_browser_profile/
 seen_tweets.db*
+dashboard_prefs.json
 logs/
 *.log
 eval/

@@ -31,6 +31,8 @@ database = "seen_tweets.db"        # override: DB_PATH
 [market]
 # Posts are bucketed into calendar days in this timezone.
 timezone = "America/New_York"
+# Timestamps in dashboard and Admin tables are displayed in this timezone (CST/CDT).
+display_timezone = "America/Chicago"
 
 # Defaults for the Admin page's "Run now" form.
 [adhoc]

@@ -12,6 +12,7 @@ import pandas as pd
 import streamlit as st
 
 import admin_ops
+import analytics
 import medallion
 import settings
 
@@ -109,7 +110,10 @@ def live_run_panel() -> None:
         with st.expander(f"Latest ad hoc log · {log.name}", expanded=pid is not None):
             st.code(admin_ops.tail(log) or "(empty)", language=None)
     st.caption("Recent runs")
-    st.dataframe(runs, hide_index=True, width="stretch")
+    display_runs = analytics.format_timestamps(
+        runs, ("started_at", "finished_at"), settings.display_timezone()
+    )
+    st.dataframe(display_runs, hide_index=True, width="stretch")
 
 
 def show_flash(key: str = "run_flash", success_icon: str = "▶️") -> None:

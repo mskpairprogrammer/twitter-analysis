@@ -41,6 +41,7 @@ class SettingsTests(unittest.TestCase):
         for key in ("task_name", "weekday_times", "weekend_times", "max_posts", "max_scrolls", "headless"):
             settings.get(f"schedule.{key}")
         self.assertTrue(settings.market_timezone())
+        self.assertTrue(settings.display_timezone())
 
     def test_dotted_lookup_and_clear_error_for_missing_keys(self):
         self.use_config('[llm.models]\nopenai = "m1"\n')
