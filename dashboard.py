@@ -5,8 +5,11 @@ Run with: streamlit run dashboard.py
 
 from __future__ import annotations
 
+import json
+import os
 from contextlib import closing
 from datetime import date, datetime
+from pathlib import Path
 
 import altair as alt
 import pandas as pd
@@ -17,9 +20,131 @@ import medallion
 import settings
 
 DB_PATH = settings.database_path()
+PREFS_PATH = settings.resolve_path(os.getenv("DASHBOARD_PREFS", "").strip() or "dashboard_prefs.json")
 SENTIMENT_COLORS = {"bullish": "#2ca02c", "bearish": "#d62728", "neutral": "#7f7f7f"}
 LINK_COLUMN = st.column_config.LinkColumn("post", display_text="open")
 BETWEEN = "market_date BETWEEN ? AND ?"
+
+
+def load_column_prefs(path: Path | None = None) -> dict[str, list[str]]:
+    target = path or PREFS_PATH
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    tables = data.get("column_order") if isinstance(data, dict) else None
+    if not isinstance(tables, dict):
+        return {}
+    return {
+        str(table): [str(col) for col in cols]
+        for table, cols in tables.items()
+        if isinstance(cols, list)
+    }
+
+
+def save_column_order(table_id: str, order: list[str] | None, path: Path | None = None) -> None:
+    """Persist (or clear, when `order` is None) a table's column order in dashboard_prefs.json."""
+    target = path or PREFS_PATH
+    prefs = load_column_prefs(target)
+    if order is None:
+        prefs.pop(table_id, None)
+    else:
+        prefs[table_id] = list(order)
+    payload = {"column_order": prefs}
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.replace(target)
+
+
+def _column_label(name: str, column_config: dict | None) -> str:
+    if name == "url" and column_config and "url" in column_config:
+        return "post (url)"
+    return name
+
+
+def render_table(
+    table_id: str,
+    frame: pd.DataFrame,
+    *,
+    column_config: dict | None = None,
+    caption: str | None = None,
+) -> None:
+    """Render a dataframe with a popover to reorder/hide columns and save the sequence."""
+    available = list(frame.columns)
+    state_key = f"col_order_{table_id}"
+    multi_key = f"col_multi_{table_id}"
+    pick_key = f"col_pick_{table_id}"
+
+    if state_key not in st.session_state:
+        saved = load_column_prefs().get(table_id)
+        initial = analytics.normalize_column_order(saved, available)
+        st.session_state[state_key] = initial
+        st.session_state[multi_key] = list(initial)
+    else:
+        normalized = analytics.normalize_column_order(st.session_state[state_key], available)
+        st.session_state[state_key] = normalized
+        if multi_key not in st.session_state:
+            st.session_state[multi_key] = list(normalized)
+
+    def _on_multi_change() -> None:
+        chosen_cols = st.session_state.get(multi_key) or []
+        if chosen_cols:
+            st.session_state[state_key] = analytics.normalize_column_order(chosen_cols, available)
+        else:
+            st.session_state[multi_key] = list(st.session_state[state_key])
+
+    def _move(delta: int) -> None:
+        target = st.session_state.get(pick_key)
+        if target:
+            updated = analytics.move_column(st.session_state[state_key], target, delta)
+            st.session_state[state_key] = updated
+            st.session_state[multi_key] = list(updated)
+
+    def _reset() -> None:
+        save_column_order(table_id, None)
+        st.session_state[state_key] = list(available)
+        st.session_state[multi_key] = list(available)
+
+    order: list[str] = st.session_state[state_key]
+
+    header_left, header_right = st.columns([4, 1])
+    if caption:
+        header_left.caption(caption)
+    with header_right.popover("⚙️ Columns"):
+        st.multiselect(
+            "Visible columns (in order)",
+            options=available,
+            format_func=lambda col: _column_label(col, column_config),
+            key=multi_key,
+            on_change=_on_multi_change,
+        )
+
+        if len(order) > 1:
+            st.selectbox(
+                "Reorder column",
+                options=order,
+                format_func=lambda col: _column_label(col, column_config),
+                key=pick_key,
+            )
+            c1, c2, c3 = st.columns(3)
+            c1.button("⏮ First", key=f"col_first_{table_id}", on_click=_move, args=(-len(order),))
+            c2.button("⬅️ Left", key=f"col_left_{table_id}", on_click=_move, args=(-1,))
+            c3.button("➡️ Right", key=f"col_right_{table_id}", on_click=_move, args=(1,))
+
+        save_col, reset_col = st.columns(2)
+        if save_col.button("💾 Save order", type="primary", key=f"col_save_{table_id}"):
+            save_column_order(table_id, st.session_state[state_key])
+            st.toast("Column order saved.", icon="💾")
+            st.success("Saved.")
+        reset_col.button("↩️ Reset", key=f"col_reset_{table_id}", on_click=_reset)
+
+    st.dataframe(
+        frame,
+        hide_index=True,
+        width="stretch",
+        column_order=st.session_state[state_key],
+        column_config=column_config,
+    )
 
 
 @st.cache_data(ttl=10)
@@ -215,11 +340,13 @@ def show_bar_details(picked: list[tuple[str, str | None]], start: str, end: str)
             mask = details.apply(lambda row: (row["ticker"], row["sentiment"]) in allowed, axis=1)
             details = details[mask]
 
-    st.caption(f"{len(details)} matching trading tip{'s' if len(details) != 1 else ''} · click empty chart space to clear")
-    st.dataframe(
+    render_table(
+        "bar_details",
         details,
-        hide_index=True,
-        width="stretch",
+        caption=(
+            f"{len(details)} matching trading tip{'s' if len(details) != 1 else ''} · "
+            "click empty chart space to clear"
+        ),
         column_config={
             "url": LINK_COLUMN,
             "thesis": st.column_config.TextColumn(width="large"),
@@ -258,11 +385,10 @@ def gold_tab(start: str, end: str) -> None:
     left, right = st.columns(2)
     with left:
         st.subheader("Ticker consensus")
-        st.caption("net sentiment = (bullish − bearish) / tips, from −1 to +1")
-        st.dataframe(
+        render_table(
+            "ticker_consensus",
             tickers,
-            hide_index=True,
-            width="stretch",
+            caption="net sentiment = (bullish − bearish) / tips, from −1 to +1",
             column_config={
                 "net_sentiment": st.column_config.ProgressColumn(
                     "net sentiment", min_value=-1.0, max_value=1.0, format="%.2f"
@@ -274,10 +400,9 @@ def gold_tab(start: str, end: str) -> None:
         authors = analytics.author_summary(
             query(f"SELECT * FROM gold_author_daily WHERE {BETWEEN}", (start, end))
         )
-        st.dataframe(
+        render_table(
+            "author_activity",
             authors,
-            hide_index=True,
-            width="stretch",
             column_config={
                 "tip_rate": st.column_config.ProgressColumn(
                     "tip rate", min_value=0.0, max_value=1.0, format="%.2f"
@@ -350,11 +475,10 @@ def silver_tab(start: str, end: str) -> None:
     if tickers:
         view = view[view.ticker.isin(tickers)]
 
-    st.caption(f"{len(view)} of {len(silver)} analyzed posts")
-    st.dataframe(
+    render_table(
+        "silver_tips",
         view.drop(columns=["is_trading_tip"]),
-        hide_index=True,
-        width="stretch",
+        caption=f"{len(view)} of {len(silver)} analyzed posts",
         column_config={"url": LINK_COLUMN, "thesis": st.column_config.TextColumn(width="large")},
     )
 
@@ -375,11 +499,13 @@ def bronze_tab(start: str, end: str) -> None:
             search, case=False, regex=False
         )
         bronze = bronze[mask]
-    st.caption(f"{len(bronze)} raw posts")
-    st.dataframe(
-        bronze,
-        hide_index=True,
-        width="stretch",
+    display = analytics.format_timestamps(
+        bronze, ("posted_at", "scraped_at"), settings.display_timezone()
+    )
+    render_table(
+        "bronze_tweets",
+        display,
+        caption=f"{len(bronze)} raw posts",
         column_config={"url": LINK_COLUMN, "text": st.column_config.TextColumn(width="large")},
     )
 
@@ -392,7 +518,10 @@ def runs_tab() -> None:
     failed = runs[runs.status == "error"]
     if not failed.empty:
         st.warning(f"{len(failed)} of the last {len(runs)} runs failed. Latest: {failed.iloc[0].error}")
-    st.dataframe(runs, hide_index=True, width="stretch")
+    display = analytics.format_timestamps(
+        runs, ("started_at", "finished_at"), settings.display_timezone()
+    )
+    render_table("runs", display)
 
 
 def main() -> None:

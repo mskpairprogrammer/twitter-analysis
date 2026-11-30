@@ -95,6 +95,13 @@ def market_timezone() -> str:
     return get("market.timezone")
 
 
+def display_timezone() -> str:
+    try:
+        return get("market.display_timezone")
+    except KeyError:
+        return "America/Chicago"
+
+
 if __name__ == "__main__":
     data = config() if len(sys.argv) < 2 else section(sys.argv[1])
     if len(sys.argv) > 1 and sys.argv[1] == "schedule":

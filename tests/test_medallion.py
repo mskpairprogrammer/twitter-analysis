@@ -278,6 +278,39 @@ class AnalyticsTests(unittest.TestCase):
         self.assertTrue(moved.empty)
         self.assertIsNone(previous)
 
+    def test_format_timestamps_converts_utc_to_cst(self):
+        frame = pd.DataFrame(
+            [
+                ("2026-11-29T08:41:34.000Z", "2026-11-29T10:01:27+00:00"),
+                (None, ""),
+            ],
+            columns=["posted_at", "scraped_at"],
+        )
+        converted = analytics.format_timestamps(frame, ("posted_at", "scraped_at"), "America/Chicago")
+        self.assertEqual(converted.loc[0, "posted_at"], "2026-11-29 02:41:34 CST")
+        self.assertEqual(converted.loc[0, "scraped_at"], "2026-11-29 04:01:27 CST")
+        self.assertTrue(pd.isna(converted.loc[1, "posted_at"]))
+        self.assertTrue(pd.isna(converted.loc[1, "scraped_at"]))
+        self.assertIsNone(analytics.format_timestamp(None))
+
+    def test_column_order_normalization_and_move(self):
+        avail = ["market_date", "author", "ticker", "sentiment", "url"]
+        self.assertEqual(analytics.normalize_column_order(None, avail), avail)
+        self.assertEqual(
+            analytics.normalize_column_order(["ticker", "url", "bogus", "ticker"], avail),
+            ["ticker", "url"],
+        )
+        self.assertEqual(analytics.normalize_column_order(["bogus"], avail), avail)
+        self.assertEqual(
+            analytics.move_column(avail, "url", -1),
+            ["market_date", "author", "ticker", "url", "sentiment"],
+        )
+        self.assertEqual(
+            analytics.move_column(avail, "url", -10),
+            ["url", "market_date", "author", "ticker", "sentiment"],
+        )
+        self.assertEqual(analytics.move_column(avail, "market_date", -1), avail)
+
 
 class DashboardTests(unittest.TestCase):
     def run_dashboard(self, populate, period=None):
@@ -415,6 +448,50 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(prefilled.metric[0].value, "2")
             finally:
                 del os.environ["DB_PATH"]
+
+    def test_column_order_preferences_persist_and_reset(self):
+        import dashboard
+
+        with tempfile.TemporaryDirectory() as directory:
+            prefs_file = Path(directory) / "prefs.json"
+            self.assertEqual(dashboard.load_column_prefs(prefs_file), {})
+            dashboard.save_column_order("bar_details", ["market_date", "author", "ticker", "url"], prefs_file)
+            self.assertEqual(
+                dashboard.load_column_prefs(prefs_file)["bar_details"],
+                ["market_date", "author", "ticker", "url"],
+            )
+            dashboard.save_column_order("bar_details", None, prefs_file)
+            self.assertNotIn("bar_details", dashboard.load_column_prefs(prefs_file))
+
+    def test_column_reorder_buttons_work_in_dashboard_ui(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            prefs = Path(directory) / "prefs.json"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                add_tip(db, "1", "@a", "NVDA", "bullish", "2026-11-27T15:00:00Z")
+            os.environ["DB_PATH"] = str(path)
+            os.environ["DASHBOARD_PREFS"] = str(prefs)
+            try:
+                app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+                app.sidebar.radio[0].set_value("All time").run()
+                # Move the first column of silver_tips right, save, and verify reload persists it.
+                next(b for b in app.button if b.key == "col_right_silver_tips").click().run()
+                self.assertFalse(app.exception, app.exception)
+                self.assertEqual(app.session_state["col_order_silver_tips"][1], "market_date")
+                next(b for b in app.button if b.key == "col_save_silver_tips").click().run()
+                self.assertFalse(app.exception, app.exception)
+
+                reloaded = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
+                reloaded.sidebar.radio[0].set_value("All time").run()
+                self.assertEqual(reloaded.session_state["col_order_silver_tips"][1], "market_date")
+
+                next(b for b in reloaded.button if b.key == "col_reset_silver_tips").click().run()
+                self.assertFalse(reloaded.exception, reloaded.exception)
+                self.assertEqual(reloaded.session_state["col_order_silver_tips"][0], "market_date")
+            finally:
+                del os.environ["DB_PATH"]
+                del os.environ["DASHBOARD_PREFS"]
 
 
 if __name__ == "__main__":
