@@ -127,7 +127,7 @@ def movers(daily: pd.DataFrame, latest: str) -> tuple[pd.DataFrame, str | None]:
 
 
 def format_timestamp(value: object, tz_name: str = "America/Chicago") -> str | None:
-    """Convert an ISO-8601 timestamp string to a readable local string (e.g. '2026-11-29 02:41:34 CST')."""
+    """Convert an ISO-8601 timestamp string to a readable 12-hour local string (e.g. '2026-11-29 02:41:34 AM CST')."""
     if value is None or pd.isna(value):
         return None
     text = str(value).strip()
@@ -139,7 +139,7 @@ def format_timestamp(value: object, tz_name: str = "America/Chicago") -> str | N
         return text
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d %H:%M:%S %Z")
+    return moment.astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d %I:%M:%S %p %Z")
 
 
 def format_timestamps(

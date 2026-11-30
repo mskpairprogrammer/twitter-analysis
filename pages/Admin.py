@@ -173,6 +173,15 @@ def cached_schedule() -> dict:
     return admin_ops.get_schedule()
 
 
+def _format_local_stamp(value: str | None, empty: str) -> str:
+    if not value:
+        return empty
+    try:
+        return datetime.fromisoformat(value).strftime("%Y-%m-%d %I:%M:%S %p")
+    except ValueError:
+        return value.replace("T", " ")
+
+
 def schedule_tab() -> None:
     if os.name != "nt":
         st.info("Schedule management uses Windows Task Scheduler and is only available on Windows.")
@@ -195,8 +204,8 @@ def schedule_tab() -> None:
         )
         columns = st.columns(4)
         columns[0].metric("Status", "Enabled" if schedule["enabled"] else "Disabled")
-        columns[1].metric("Next run", (schedule["next_run"] or "—").replace("T", " "))
-        columns[2].metric("Last run", (schedule["last_run"] or "never").replace("T", " "))
+        columns[1].metric("Next run", _format_local_stamp(schedule["next_run"], "—"))
+        columns[2].metric("Last run", _format_local_stamp(schedule["last_run"], "never"))
         columns[3].metric("Last result", last_result)
 
     defaults = settings.section("schedule")

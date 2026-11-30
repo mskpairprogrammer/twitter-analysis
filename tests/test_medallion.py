@@ -281,14 +281,14 @@ class AnalyticsTests(unittest.TestCase):
     def test_format_timestamps_converts_utc_to_cst(self):
         frame = pd.DataFrame(
             [
-                ("2026-11-29T08:41:34.000Z", "2026-11-29T10:01:27+00:00"),
+                ("2026-11-29T08:41:34.000Z", "2026-11-29T21:09:42+00:00"),
                 (None, ""),
             ],
             columns=["posted_at", "scraped_at"],
         )
         converted = analytics.format_timestamps(frame, ("posted_at", "scraped_at"), "America/Chicago")
-        self.assertEqual(converted.loc[0, "posted_at"], "2026-11-29 02:41:34 CST")
-        self.assertEqual(converted.loc[0, "scraped_at"], "2026-11-29 04:01:27 CST")
+        self.assertEqual(converted.loc[0, "posted_at"], "2026-11-29 02:41:34 AM CST")
+        self.assertEqual(converted.loc[0, "scraped_at"], "2026-11-29 03:09:42 PM CST")
         self.assertTrue(pd.isna(converted.loc[1, "posted_at"]))
         self.assertTrue(pd.isna(converted.loc[1, "scraped_at"]))
         self.assertIsNone(analytics.format_timestamp(None))
