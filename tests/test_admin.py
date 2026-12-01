@@ -57,6 +57,8 @@ class OpsTests(unittest.TestCase):
              "--target-url", "https://x.com/home", "--headless"],
         )
         self.assertEqual(popen.call_args.kwargs["cwd"], admin_ops.PROJECT_DIR)
+        self.assertEqual(popen.call_args.kwargs["env"]["PYTHONUTF8"], "1")
+        self.assertEqual(popen.call_args.kwargs["env"]["PYTHONIOENCODING"], "utf-8")
         self.assertEqual(json.loads(admin_ops.LOCK_FILE.read_text())["pid"], 4321)
         self.assertTrue(log.parent.exists())
 

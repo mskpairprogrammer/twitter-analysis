@@ -7,11 +7,12 @@ directly comparable.
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Protocol
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ValidationError, field_validator
 
 import settings
 
@@ -108,6 +109,15 @@ class TipExtractor(Protocol):
     def extract(self, tweet: Post) -> TradeTip: ...
 
 
+def _openai_finish_reason_errors() -> tuple[type[BaseException], ...]:
+    try:
+        from openai import ContentFilterFinishReasonError, LengthFinishReasonError
+
+        return (ContentFilterFinishReasonError, LengthFinishReasonError)
+    except ImportError:
+        return ()
+
+
 class OpenAITipExtractor:
     def __init__(self, model: str, client: Any = None, timeout: float = DEFAULT_TIMEOUT) -> None:
         if client is None:
@@ -128,6 +138,11 @@ class OpenAITipExtractor:
                 ],
                 response_format=TradeTip,
             )
+        except (ValidationError, json.JSONDecodeError, *_openai_finish_reason_errors()) as exc:
+            raise ExtractionError(
+                f"{self.label}: invalid output for post {tweet.id}: {exc}",
+                per_post=True,
+            ) from exc
         except Exception as exc:
             raise ExtractionError(f"{self.label}: {exc}", retryable=_is_retryable_exception(exc)) from exc
         if not response.choices:
@@ -159,6 +174,11 @@ class AnthropicTipExtractor:
                 messages=[{"role": "user", "content": tweet.text}],
                 output_format=TradeTip,
             )
+        except (ValidationError, json.JSONDecodeError) as exc:
+            raise ExtractionError(
+                f"{self.label}: invalid output for post {tweet.id}: {exc}",
+                per_post=True,
+            ) from exc
         except Exception as exc:
             raise ExtractionError(f"{self.label}: {exc}", retryable=_is_retryable_exception(exc)) from exc
         if response.parsed_output is None:

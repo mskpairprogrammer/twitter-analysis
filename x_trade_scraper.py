@@ -454,7 +454,18 @@ def positive_int(value: str) -> int:
     return number
 
 
+def _configure_utf8_streams() -> None:
+    """Ensure stdout/stderr never fail with cp1252 UnicodeEncodeError when printing tips on Windows."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> int:
+    _configure_utf8_streams()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--login", action="store_true", help="Log in manually using a visible browser")
     parser.add_argument("--target-url", default=settings.target_url())
@@ -510,7 +521,9 @@ def main() -> int:
             log_path.parent.mkdir(parents=True, exist_ok=True)
             _rotate_log(log_path)
             orig_stdout, orig_stderr = sys.stdout, sys.stderr
-            log_handle = stack.enter_context(log_path.open("a", encoding="utf-8", buffering=1))
+            log_handle = stack.enter_context(
+                log_path.open("a", encoding="utf-8", errors="replace", buffering=1)
+            )
             sys.stdout = sys.stderr = log_handle
 
             def _restore_streams() -> None:
