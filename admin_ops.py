@@ -212,6 +212,7 @@ def launch_scrape(
         process = subprocess.Popen(
             command,
             cwd=PROJECT_DIR,
+            env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
             stdout=log,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,

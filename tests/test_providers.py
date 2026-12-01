@@ -134,6 +134,39 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaisesRegex(ExtractionError, "anthropic:claude-test: slow"):
             extractor.extract(POST)
 
+    def test_openai_and_anthropic_parse_and_finish_reason_errors_are_per_post(self):
+        import json
+        from openai import ContentFilterFinishReasonError, LengthFinishReasonError
+        from pydantic import ValidationError
+
+        try:
+            TradeTip.model_validate_json('{"is_trading_tip": true, "sentiment": "sideways"}')
+        except ValidationError as exc:
+            validation_err = exc
+
+        openai_client = Mock()
+        openai_ext = OpenAITipExtractor("m", client=openai_client)
+        for bad_output_err in (
+            validation_err,
+            json.JSONDecodeError("bad", "{", 1),
+            LengthFinishReasonError(completion=SimpleNamespace(usage=None)),
+            ContentFilterFinishReasonError(),
+        ):
+            openai_client.chat.completions.parse.side_effect = bad_output_err
+            with self.assertRaises(ExtractionError) as ctx:
+                openai_ext.extract(POST)
+            self.assertTrue(ctx.exception.per_post, type(bad_output_err).__name__)
+            self.assertFalse(ctx.exception.retryable, type(bad_output_err).__name__)
+
+        anthropic_client = Mock()
+        anthropic_ext = AnthropicTipExtractor("claude-test", client=anthropic_client)
+        for bad_output_err in (validation_err, json.JSONDecodeError("bad", "{", 1)):
+            anthropic_client.messages.parse.side_effect = bad_output_err
+            with self.assertRaises(ExtractionError) as ctx:
+                anthropic_ext.extract(POST)
+            self.assertTrue(ctx.exception.per_post, type(bad_output_err).__name__)
+            self.assertFalse(ctx.exception.retryable, type(bad_output_err).__name__)
+
     def test_gemini_requests_json_schema_and_validates_text(self):
         client = Mock()
         client.models.generate_content.return_value = SimpleNamespace(text=TIP_JSON)

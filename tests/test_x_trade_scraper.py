@@ -367,6 +367,25 @@ class ScraperTests(unittest.TestCase):
             self.assertFalse(log.exists())
             self.assertTrue((Path(directory) / "scrape.log.1").exists())
 
+    def test_unicode_tip_prints_cleanly_after_utf8_stream_reconfigure(self):
+        from x_trade_scraper import _configure_utf8_streams
+
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="cp1252")
+        self.extractor.extract.return_value = TradeTip(
+            is_trading_tip=True,
+            ticker="NVDA",
+            sentiment="bullish",
+            entry_or_level="150 \u2192 165",
+            thesis="Breakout \u2192 target 165 \U0001f680",
+        )
+        with contextlib.redirect_stdout(stream):
+            _configure_utf8_streams()
+            self.processor.process([tweet("1")])
+        decoded = raw.getvalue().decode("utf-8")
+        self.assertIn("150 \u2192 165", decoded)
+        self.assertIn("\U0001f680", decoded)
+
 
 if __name__ == "__main__":
     unittest.main()
