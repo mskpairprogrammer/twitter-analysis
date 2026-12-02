@@ -23,6 +23,9 @@ Alerts are model interpretations of social media posts, not financial advice.
 - **Bronze / silver / gold data model**, daily aggregates, and a run log.
 - **Dashboard** with period filters, trends and "what changed", and an
   **Admin page** to start runs and manage the schedule.
+- **Stocktwits source (no Playwright).** Your Stocktwits following feed is pulled over
+  MCP into the same gold/silver layout, with live symbol pulse and a one-click switch
+  between X and Stocktwits (see [Stocktwits](#stocktwits-mcp)).
 - **Background runs.** Headless by default so you can keep using the computer.
 
 ## Quick start (Windows PowerShell)
@@ -35,8 +38,10 @@ playwright install chromium
 copy .env.example .env          # then add at least GEMINI_API_KEY to .env
 python x_trade_scraper.py --login               # one time: log in by hand
 python x_trade_scraper.py --max-posts 50 --headless   # scrape in the background
-streamlit run dashboard.py                      # open http://localhost:8501
+streamlit run app.py                            # open http://localhost:8501
 ```
+
+`streamlit run dashboard.py` still opens the X dashboard on its own.
 
 `playwright install chromium` is needed by the test suite. The scraper itself
 uses your installed Google Chrome (see below).
@@ -50,7 +55,8 @@ uses your installed Google Chrome (see below).
 | `medallion.py` | SQLite schema: bronze, silver, gold views, run log |
 | `config.toml`, `settings.py` | Non-secret settings and the loader |
 | `analytics.py` | Period and aggregation helpers for the dashboard |
-| `dashboard.py`, `pages/Admin.py`, `admin_ops.py` | Streamlit UI and the operations behind the Admin page |
+| `app.py`, `dashboard.py`, `pages/Admin.py`, `admin_ops.py` | Streamlit UI (`app.py` is the entrypoint with the X / Stocktwits switch) and the operations behind the Admin page |
+| `stocktwits_client.py`, `stocktwits_store.py`, `stocktwits_ui.py`, `stocktwits_pages/` | Stocktwits over MCP: OAuth client, storage and sync, shared UI helpers, and the Feed / Symbol pulse / Connection pages |
 | `launch_app.py`, `install_shortcut.ps1` | Standalone desktop-app launcher (Chrome/Edge `--app` mode) and Windows shortcut installer |
 | `compare_models.py` | Score LLMs against your own hand labels |
 | `schedule_task.ps1` | Windows Task Scheduler setup |
@@ -279,6 +285,32 @@ saved X login is tied to your Windows account. Output goes to
 `logs\scrape.log`. Each run stops at 3 consecutive already-seen posts, so
 repeated runs are cheap.
 
+## Stocktwits (MCP)
+
+The Stocktwits side uses [Stocktwits' MCP server](https://ai.stocktwits.com/) directly (no
+Playwright, no LLM). In the app, use the **X scraper / Stocktwits** switch at the top of the sidebar.
+
+```powershell
+python stocktwits_client.py login      # one time: authorize in your browser (or use the Connection page)
+python stocktwits_client.py status     # shows the connected account
+streamlit run app.py
+```
+
+- **Feed** pulls your *following* feed into `st_messages` (same SQLite database) and shows it in
+  the familiar gold / trends / silver layout. **Sync new** fetches what is new; **Load older**
+  continues backwards. Posts that mention a `$SYMBOL` count toward symbol sentiment.
+- **Symbol pulse** shows live price, sentiment, volume and message volume for any ticker, then
+  posts about it from **people you follow** (from your synced feed) and the **most-engaged public
+  posts** (ranked by likes + replies + reshares; not limited to people you follow).
+- **Connection** shows the signed-in account and lets you connect or disconnect.
+- Each sync also snapshots prices (`st_prices`), because MCP only exposes current prices;
+  these accumulate so past calls can be scored later.
+- Tokens live in `stocktwits_oauth.json` (git-ignored). Settings are in `config.toml` `[stocktwits]`.
+- **Rate limit:** Stocktwits allows a burst of about 25 calls, then roughly one every 5 seconds. A
+  feed page holds about 30 messages, so a sync stops after `time_budget_s` (default 90 s, about a
+  day and a half of your feed) and says so. Sync regularly so catching up stays cheap.
+- `.vscode/mcp.json` also registers the same server for Copilot/VS Code chat.
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -288,11 +320,13 @@ repeated runs are cheap.
 | "set ANTHROPIC_API_KEY ..." | Add the named key to `.env`, or pick another `--provider`. |
 | A run seems stuck or the Admin page says one is running | Use **Stop run** on the Admin page; stale locks clear themselves after `adhoc.stale_run_minutes`. |
 | Few new posts per run | Scrape a chronological feed (a List or "Following") so early stopping works. |
+| Stocktwits says it isn't connected or the sign-in expired | Use the Stocktwits **Connection** page, or run `python stocktwits_client.py login`. |
+| Stocktwits sync stops early ("time budget") | Normal for a first sync or a long gap; click **Load older** for history, and sync more often to avoid skipped posts. |
 
 ## Privacy, security and terms
 
-- `.env`, `x_browser_profile/` (your logged-in session), `seen_tweets.db`,
-  `logs/` and `eval/` are git-ignored. Never commit them.
+- `.env`, `x_browser_profile/` (your logged-in session), `stocktwits_oauth.json` (Stocktwits
+  tokens), `seen_tweets.db`, `logs/` and `eval/` are git-ignored. Never commit them.
 - Posts you scrape are sent to your chosen LLM provider; don't use the tool if
   you can't share that content with them.
 - Automated scraping may be restricted by X's terms of service. You are

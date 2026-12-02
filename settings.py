@@ -95,6 +95,23 @@ def market_timezone() -> str:
     return get("market.timezone")
 
 
+def stocktwits() -> dict[str, Any]:
+    """Stocktwits settings with defaults, so older config.toml files keep working."""
+    defaults: dict[str, Any] = {
+        "url": "https://mcp.stocktwits.com/mcp",
+        "token_file": "stocktwits_oauth.json",
+        "callback_port": 8765,
+        "lookback_days": 7,
+        "max_pages": 100,
+        "time_budget_s": 90,
+        "max_price_symbols": 5,
+    }
+    try:
+        return {**defaults, **section("stocktwits")}
+    except KeyError:
+        return defaults
+
+
 def display_timezone() -> str:
     try:
         return get("market.display_timezone")

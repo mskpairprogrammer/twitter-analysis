@@ -1,4 +1,5 @@
 .env
+stocktwits_oauth.json
 .venv/
 __pycache__/
 x_browser_profile/

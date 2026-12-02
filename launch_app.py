@@ -1,4 +1,4 @@
-"""Standalone desktop-app launcher for the X Trading Tips dashboard.
+"""Standalone desktop-app launcher for the X Trading Tips / Stocktwits app (app.py).
 
 Starts Streamlit silently in the background (if not already running), opens it in
 a chromeless Chrome/Edge app window (--app=...), and stops Streamlit cleanly when
@@ -107,7 +107,7 @@ def start_streamlit(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> subpr
         "-m",
         "streamlit",
         "run",
-        str(PROJECT_DIR / "dashboard.py"),
+        str(PROJECT_DIR / "app.py"),
         "--server.address",
         host,
         "--server.port",

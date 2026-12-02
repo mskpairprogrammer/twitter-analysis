@@ -34,6 +34,17 @@ timezone = "America/New_York"
 # Timestamps in dashboard and Admin tables are displayed in this timezone (CST/CDT).
 display_timezone = "America/Chicago"
 
+# Stocktwits source (MCP over HTTP, no browser automation). Sign in once with
+# `python stocktwits_client.py login` or the Connection page.
+[stocktwits]
+url = "https://mcp.stocktwits.com/mcp"
+token_file = "stocktwits_oauth.json"  # OAuth tokens (sensitive, git-ignored)
+callback_port = 8765                  # loopback port used for the sign-in redirect
+lookback_days = 7                     # how far back a sync reaches into your following feed
+max_pages = 100                       # hard cap on feed pages (~30 messages each) per sync
+time_budget_s = 90                    # a sync stops fetching after this long; "Sync new"/"Load older" continues
+max_price_symbols = 5                 # extra per-symbol quotes per sync, beyond the one-call trending list
+
 # Defaults for the Admin page's "Run now" form.
 [adhoc]
 max_posts = 100
