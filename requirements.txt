@@ -7,4 +7,5 @@ pandas>=2.0.0
 pydantic>=2.7.0
 python-dotenv>=1.0.1
 streamlit>=1.50.0
+mcp>=2.3.0
 tzdata>=2024.1; sys_platform == "win32"
