@@ -55,6 +55,7 @@ def _elapsed(started_at: str) -> str:
 @st.fragment(run_every=3)
 def live_run_panel() -> None:
     """Single polling fragment for the run banner, counters, log tail, and recent runs."""
+    admin_ops.reap_stale_runs()
     pid = admin_ops.active_pid()
     lock = admin_ops.active_lock() if pid is not None else None
     runs = recent_runs()
@@ -74,7 +75,13 @@ def live_run_panel() -> None:
         )
         if pid is not None and st.button("⏹ Stop run"):
             admin_ops.stop_run()
-            st.rerun(scope="fragment")
+            st.rerun()
+        elif pid is None and live and st.button("🧹 Clear stale run"):
+            try:
+                admin_ops.clear_stale_run()
+                st.rerun()
+            except RuntimeError as error:
+                st.error(str(error))
     elif last is None:
         st.caption("No runs yet. Use Start run below.")
     elif last.status == "ok":
@@ -316,7 +323,8 @@ def reset_tab() -> None:
 
 
 def main() -> None:
-    st.set_page_config(page_title="Admin · X Trading Tips", page_icon="⚙️", layout="wide")
+    if not st.session_state.get("_app_shell"):
+        st.set_page_config(page_title="Admin · X Trading Tips", page_icon="⚙️", layout="wide")
     st.title("⚙️ Admin")
     require_login()
     run_tab, schedule, reset = st.tabs(["▶️ Run now", "🗓️ Schedule", "🧹 Reset data"])

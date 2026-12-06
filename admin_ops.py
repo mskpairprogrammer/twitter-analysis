@@ -270,6 +270,51 @@ def stop_run() -> bool:
     return True
 
 
+def reap_stale_runs(path: Path | None = None) -> int:
+    """Mark orphaned 'running' rows older than STALE_AFTER as error so the UI never stays stuck."""
+    if active_pid() is not None:
+        return 0
+    cutoff = (datetime.now(timezone.utc) - STALE_AFTER).isoformat(timespec="seconds")
+    with closing(medallion.connect(path or db_path())) as database:
+        medallion.init_schema(database)
+        stale = database.execute(
+            "SELECT COUNT(*) FROM runs WHERE status = 'running' AND started_at < ?", (cutoff,)
+        ).fetchone()[0]
+        if not stale:
+            return 0
+        cursor = database.execute(
+            "UPDATE runs SET status = 'error', finished_at = ?, error = 'run timed out or exited unexpectedly' "
+            "WHERE status = 'running' AND started_at < ?",
+            (medallion.utc_now(), cutoff),
+        )
+        database.commit()
+        return cursor.rowcount
+
+
+def clear_stale_run(path: Path | None = None) -> bool:
+    """Clear orphaned 'running' rows manually after verifying no scraper process holds the profile lock."""
+    if active_pid() is not None:
+        raise RuntimeError("An ad hoc run is still active; use Stop run instead.")
+    try:
+        lock_ctx = _scraper_profile_lock()
+        lock_ctx.__enter__()
+    except RuntimeError as exc:
+        raise RuntimeError("A scraper process is still actively running.") from exc
+    try:
+        with closing(medallion.connect(path or db_path())) as database:
+            medallion.init_schema(database)
+            cursor = database.execute(
+                "UPDATE runs SET status = 'cancelled', finished_at = ?, "
+                "error = 'cleared stale run from admin page' "
+                "WHERE status = 'running'",
+                (medallion.utc_now(),),
+            )
+            database.commit()
+            return cursor.rowcount > 0
+    finally:
+        lock_ctx.__exit__(None, None, None)
+
+
 def _run_in_progress(database: sqlite3.Connection) -> bool:
     """True if an ad hoc run is alive or any run row (e.g. a scheduled one) is still fresh."""
     if active_pid() is not None:

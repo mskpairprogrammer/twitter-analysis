@@ -29,57 +29,81 @@ def fetch_top_posts(symbol: str) -> list[dict]:
     return result.get("messages") or []
 
 
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _post_url(post: dict) -> str | None:
+    username = (post.get("user") or {}).get("username")
+    post_id = post.get("id")
+    if not username or not post_id:
+        return None
+    return f"https://stocktwits.com/{username}/message/{post_id}"
+
+
 def show_pulse(pulse: dict) -> None:
     sentiment = pulse.get("sentiment") or {}
     volume = pulse.get("message_volume") or {}
     watchers = (pulse.get("watchers") or {}).get("count")
+    price = pulse.get("price")
     change = pulse.get("change")
+    delta = sentiment.get("delta")
+    bull_pct = sentiment.get("bull_pct")
 
     st.subheader(f"${pulse.get('symbol')} · {pulse.get('title', '')}")
     quoted = analytics.format_timestamp(pulse.get("price_time"), settings.display_timezone())
     st.caption(f"{pulse.get('exchange', '')} · quote as of {quoted or 'unknown'}")
     columns = st.columns(5)
-    columns[0].metric("Price", f"{pulse['price']:,.2f}" if pulse.get("price") is not None else "n/a",
-                      f"{change:+.2f}%" if isinstance(change, (int, float)) else None)
-    columns[1].metric("Watchers", f"{watchers:,}" if isinstance(watchers, int) else "n/a")
-    delta = sentiment.get("delta")
+    columns[0].metric(
+        "Price",
+        f"{price:,.2f}" if _is_number(price) else "n/a",
+        f"{change:+.2f}%" if _is_number(change) else None,
+    )
+    columns[1].metric(
+        "Watchers",
+        f"{watchers:,}" if isinstance(watchers, int) and not isinstance(watchers, bool) else "n/a",
+    )
     columns[2].metric(
         "Sentiment",
-        str(sentiment.get("label", "n/a")).title(),
-        delta=round(delta, 1) if isinstance(delta, (int, float)) else None,
+        str(sentiment.get("label") or "n/a").title(),
+        delta=round(delta, 1) if _is_number(delta) else None,
     )
-    columns[3].metric("Bullish", f"{sentiment['bull_pct']:.0f}%" if "bull_pct" in sentiment else "n/a")
-    columns[4].metric("Message volume", str(volume.get("label", "n/a")).title(), help=f"score {volume.get('score')}")
+    columns[3].metric("Bullish", f"{bull_pct:.0f}%" if _is_number(bull_pct) else "n/a")
+    columns[4].metric(
+        "Message volume",
+        str(volume.get("label") or "n/a").title(),
+        help=f"score {volume.get('score')}",
+    )
 
     series = pd.DataFrame(pulse.get("volume") or [])
-    if not series.empty:
+    if not series.empty and "timeframe" in series.columns:
         series["order"] = series.timeframe.map({name: idx for idx, name in enumerate(VOLUME_ORDER)})
         series = series.sort_values("order")
         left, right = st.columns(2)
         with left:
-            st.markdown("#### Message volume by timeframe")
-            chart = (
-                alt.Chart(series)
-                .mark_bar()
-                .encode(
-                    x=alt.X("timeframe:N", sort=VOLUME_ORDER, title=None, axis=alt.Axis(labelAngle=0)),
-                    y=alt.Y("normalized_value:Q", title="score (0-100)"),
-                    tooltip=["timeframe", "normalized_label", "normalized_value", "value"],
+            if {"timeframe", "normalized_value", "normalized_label", "value"}.issubset(series.columns):
+                st.markdown("#### Message volume by timeframe")
+                chart = (
+                    alt.Chart(series)
+                    .mark_bar()
+                    .encode(
+                        x=alt.X("timeframe:N", sort=VOLUME_ORDER, title=None, axis=alt.Axis(labelAngle=0)),
+                        y=alt.Y("normalized_value:Q", title="score (0-100)"),
+                        tooltip=["timeframe", "normalized_label", "normalized_value", "value"],
+                    )
+                    .properties(height=240)
                 )
-                .properties(height=240)
-            )
-            st.altair_chart(chart, width="stretch")
+                st.altair_chart(chart, width="stretch")
         with right:
-            st.markdown("#### Volume detail")
-            st.dataframe(
-                series[["timeframe", "value", "change", "normalized_label"]],
-                hide_index=True,
-                width="stretch",
-            )
+            detail_cols = [c for c in ("timeframe", "value", "change", "normalized_label") if c in series.columns]
+            if detail_cols:
+                st.markdown("#### Volume detail")
+                st.dataframe(series[detail_cols], hide_index=True, width="stretch")
 
     st.markdown("#### From people you follow")
     ui.prepare_database()
-    followed = ui.messages_for("0001-01-01", "9999-12-31", [pulse.get("symbol") or ""]).head(50)
+    symbol_name = str(pulse.get("symbol") or "").strip().upper()
+    followed = ui.messages_for("0001-01-01", "9999-12-31", [symbol_name] if symbol_name else [], limit=50)
     if followed.empty:
         st.info(
             f"None of the posts synced from your following feed mention ${pulse.get('symbol')}. "
@@ -112,9 +136,7 @@ def show_pulse(pulse: dict) -> None:
             "likes": [p.get("likes") for p in posts],
             "replies": [p.get("replies") for p in posts],
             "reshares": [p.get("reshares") for p in posts],
-            "url": [
-                f"https://stocktwits.com/{(p.get('user') or {}).get('username')}/message/{p.get('id')}" for p in posts
-            ],
+            "url": [_post_url(p) for p in posts],
         }
     )
     st.dataframe(table, hide_index=True, width="stretch", column_config=ui.MESSAGE_COLUMNS)

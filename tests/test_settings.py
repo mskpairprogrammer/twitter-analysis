@@ -40,6 +40,11 @@ class SettingsTests(unittest.TestCase):
             settings.get(f"adhoc.{key}")
         for key in ("task_name", "weekday_times", "weekend_times", "max_posts", "max_scrolls", "headless"):
             settings.get(f"schedule.{key}")
+        for key in (
+            "url", "token_file", "callback_port", "lookback_days",
+            "max_pages", "time_budget_s", "max_price_symbols",
+        ):
+            settings.get(f"stocktwits.{key}")
         self.assertTrue(settings.market_timezone())
         self.assertTrue(settings.display_timezone())
 

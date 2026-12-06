@@ -46,7 +46,7 @@ def sync_bar() -> None:
         return
     with st.spinner("Syncing your Stocktwits following feed…"):
         try:
-            with closing(medallion.connect(ui.DB_PATH)) as database:
+            with closing(medallion.connect(ui.db_path())) as database:
                 result = stocktwits_store.sync_following(database, direction=direction)
         except stocktwits_client.StocktwitsError as error:
             st.error(str(error))
@@ -79,6 +79,50 @@ def kpis(start: str, end: str, label: str) -> None:
     columns[4].metric("Bearish", int(totals.bearish))
 
 
+def _sentiment_bucket(value: object) -> str:
+    if value == "Bullish":
+        return "bullish"
+    if value == "Bearish":
+        return "bearish"
+    return "neutral"
+
+
+def show_bar_details(picked: list[tuple[str, str | None]], start: str, end: str) -> None:
+    chosen = sorted({ticker for ticker, _ in picked})
+    details = messages_for(start, end, chosen)
+    if len(picked) == 1:
+        ticker, sentiment = picked[0]
+        heading = f"Details · ${ticker}" + (f" ({sentiment})" if sentiment else "")
+        toggle_label = f"Show all sentiments for ${ticker}"
+    else:
+        heading = f"Details · {', '.join('$' + s for s in chosen)}"
+        toggle_label = "Show all sentiments for selected symbols"
+
+    left, right = st.columns([3, 2])
+    left.markdown(f"#### {heading}")
+    show_all = right.checkbox(toggle_label, value=False, key="st_bar_details_all_sentiments")
+
+    if not show_all:
+        allowed = {(ticker.upper(), sentiment) for ticker, sentiment in picked if sentiment is not None}
+        if allowed and not details.empty:
+            def _matches(row: pd.Series) -> bool:
+                bucket = _sentiment_bucket(row["sentiment"])
+                row_symbols = {token.lstrip("$").upper() for token in str(row["symbols"]).split() if token}
+                return any((sym, bucket) in allowed for sym in row_symbols)
+
+            details = details[details.apply(_matches, axis=1)]
+
+    dashboard.render_table(
+        "st_bar_details",
+        details,
+        caption=(
+            f"{len(details)} matching message{'s' if len(details) != 1 else ''} · "
+            "click empty chart space to clear"
+        ),
+        column_config=MESSAGE_COLUMNS,
+    )
+
+
 def gold_tab(start: str, end: str) -> None:
     tickers = analytics.ticker_summary(
         query(f"SELECT * FROM gold_st_symbol_daily WHERE {BETWEEN}", (start, end))
@@ -96,12 +140,7 @@ def gold_tab(start: str, end: str) -> None:
     )
     picked = dashboard.parse_bar_selection(event)
     if picked:
-        chosen = sorted({ticker for ticker, _ in picked})
-        details = messages_for(start, end, chosen)
-        st.markdown(f"#### Details · {', '.join('$' + s for s in chosen)}")
-        dashboard.render_table(
-            "st_bar_details", details, caption=f"{len(details)} matching messages", column_config=MESSAGE_COLUMNS
-        )
+        show_bar_details(picked, start, end)
     else:
         st.caption("Click any bar segment to see the underlying messages (Shift+click for multiple).")
 

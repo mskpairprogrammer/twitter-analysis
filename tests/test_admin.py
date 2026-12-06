@@ -315,6 +315,29 @@ class OpsTests(unittest.TestCase):
         self.assertTrue(first["backup"].exists())
         self.assertTrue(second["backup"].exists())
 
+    def test_reap_stale_runs_marks_old_running_rows_as_error(self):
+        with contextlib.closing(medallion.connect(admin_ops.db_path())) as db:
+            medallion.init_schema(db)
+            old_id = medallion.start_run(db, "feed", "m")
+            db.execute("UPDATE runs SET started_at = '2000-01-01T00:00:00+00:00' WHERE run_id = ?", (old_id,))
+            fresh_id = medallion.start_run(db, "feed", "m")
+            db.commit()
+        self.assertEqual(admin_ops.reap_stale_runs(), 1)
+        with contextlib.closing(medallion.connect(admin_ops.db_path())) as db:
+            statuses = dict(db.execute("SELECT run_id, status FROM runs ORDER BY run_id").fetchall())
+        self.assertEqual(statuses, {old_id: "error", fresh_id: "running"})
+
+    def test_clear_stale_run_clears_orphaned_run_and_refuses_when_locked(self):
+        with contextlib.closing(medallion.connect(admin_ops.db_path())) as db:
+            medallion.init_schema(db)
+            medallion.start_run(db, "feed", "m")
+        with admin_ops._scraper_profile_lock():
+            with self.assertRaisesRegex(RuntimeError, "still actively running"):
+                admin_ops.clear_stale_run()
+        self.assertTrue(admin_ops.clear_stale_run())
+        with contextlib.closing(medallion.connect(admin_ops.db_path())) as db:
+            self.assertEqual(db.execute("SELECT status FROM runs").fetchone(), ("cancelled",))
+
 
 class AdminPageTests(unittest.TestCase):
     SCHEDULE = {
@@ -486,6 +509,25 @@ class AdminPageTests(unittest.TestCase):
         self.assertEqual(self.metrics(app)["Last result"].value, "—")
         save_mock.assert_called_once_with(["07:00"], [], 100, 0, True)
         self.assertTrue(any("Schedule saved." in item.value for item in app.success))
+
+    def test_banner_offers_clear_stale_run_for_external_running_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "t.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                medallion.start_run(db, "feed", "m")
+            env = {"DB_PATH": str(path), "TARGET_URL": "", "ADMIN_PASSWORD": ""}
+            with patch.dict(os.environ, env), patch.object(
+                admin_ops, "get_schedule", return_value=self.SCHEDULE
+            ), patch.object(admin_ops, "active_pid", return_value=None), patch.object(
+                admin_ops, "LOG_DIR", Path(directory) / "logs"
+            ):
+                app = AppTest.from_file(str(ADMIN_PAGE), default_timeout=30).run()
+                self.assertTrue(any("Clear stale run" in b.label for b in app.button))
+                self.button(app, "Clear stale run").click().run()
+                self.assertFalse(app.exception, app.exception)
+                with contextlib.closing(medallion.connect(path)) as db:
+                    self.assertEqual(db.execute("SELECT status FROM runs").fetchone(), ("cancelled",))
 
 
 if __name__ == "__main__":

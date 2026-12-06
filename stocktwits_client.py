@@ -13,7 +13,10 @@ import argparse
 import asyncio
 import http.server
 import json
+import os
 import sys
+import tempfile
+import time
 import webbrowser
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -50,6 +53,10 @@ class NotConnectedError(StocktwitsError):
     """No usable Stocktwits sign-in; run `python stocktwits_client.py login`."""
 
 
+class BudgetExceededError(StocktwitsError):
+    """Raised when retrying a call would exceed the session's time budget."""
+
+
 def token_path() -> Path:
     return settings.resolve_path(settings.stocktwits()["token_file"])
 
@@ -70,9 +77,18 @@ class FileTokenStorage:
     def _save(self, key: str, value: dict[str, Any]) -> None:
         data = self.load()
         data[key] = value
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.stem}.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2)
+            if os.name != "nt":
+                os.chmod(tmp_path, 0o600)
+            tmp_path.replace(self.path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     async def get_tokens(self) -> OAuthToken | None:
         raw = self.load().get("tokens")
@@ -103,11 +119,17 @@ class _Loopback:
 
     def __init__(self, port: int) -> None:
         self.params: dict[str, str] = {}
+        self._closed = False
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 (http.server API)
-                query = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                parsed = urlparse(self.path)
+                if parsed.path != "/callback":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
                 if "code" in query or "error" in query:
                     outer.params = query
                 title = "Stocktwits connected" if "code" in query else "Waiting for sign-in"
@@ -131,19 +153,25 @@ class _Loopback:
                 "Change [stocktwits] callback_port in config.toml."
             ) from exc
 
-    def wait(self, timeout_s: float) -> dict[str, str]:
-        self.server.timeout = 1.0
-        remaining = timeout_s
-        try:
-            while not self.params and remaining > 0:
-                self.server.handle_request()
-                remaining -= 1.0
-        finally:
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
             self.server.server_close()
+
+    def wait(self, timeout_s: float) -> dict[str, str]:
+        self.server.timeout = 0.5
+        deadline = time.monotonic() + timeout_s
+        try:
+            while not self.params and time.monotonic() < deadline:
+                self.server.handle_request()
+        finally:
+            self.close()
         return self.params
 
 
-def _provider(storage: FileTokenStorage, *, interactive: bool) -> OAuthClientProvider:
+def _provider(
+    storage: FileTokenStorage, *, interactive: bool, cleanup: list[_Loopback]
+) -> OAuthClientProvider:
     cfg = settings.stocktwits()
     port = int(cfg["callback_port"])
     metadata = OAuthClientMetadata(
@@ -163,6 +191,7 @@ def _provider(storage: FileTokenStorage, *, interactive: bool) -> OAuthClientPro
                 "or run `python stocktwits_client.py login`."
             )
         loopback = _Loopback(port)
+        cleanup.append(loopback)
         if not webbrowser.open(url):
             print(f"Open this URL to sign in to Stocktwits:\n{url}", file=sys.stderr)
 
@@ -185,6 +214,34 @@ def _provider(storage: FileTokenStorage, *, interactive: bool) -> OAuthClientPro
     )
 
 
+_TRANSIENT_ERROR_NAMES = (
+    "timeout",
+    "connection",
+    "connecterror",
+    "readerror",
+    "writeerror",
+    "networkerror",
+    "remoteprotocol",
+    "protocolerror",
+    "sslerror",
+)
+
+
+def _is_transient(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (TimeoutError, ConnectionError)):
+            return True
+        if getattr(current, "winerror", None) in {10053, 10054, 10060}:
+            return True
+        if any(token in type(current).__name__.lower() for token in _TRANSIENT_ERROR_NAMES):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def _decode(result: Any) -> Any:
     """Return a tool result as parsed JSON (structured content, else JSON text, else text)."""
     text = "\n".join(
@@ -203,23 +260,43 @@ def _decode(result: Any) -> Any:
 class Session:
     """An open MCP connection; reuse it for several calls instead of reconnecting."""
 
-    def __init__(self, client: Client) -> None:
+    def __init__(self, client: Client, *, deadline: float | None = None) -> None:
         self._client = client
+        self.deadline = deadline
+
+    async def _sleep_for_retry(self, delay: float) -> None:
+        if self.deadline is not None and time.monotonic() + delay > self.deadline:
+            raise BudgetExceededError("Stocktwits time budget reached while waiting to retry.")
+        await asyncio.sleep(delay)
 
     async def call(self, tool: str, **arguments: Any) -> Any:
-        """Call a tool, waiting out Stocktwits' rate limit (a burst of ~25 calls, then about one per 5 seconds)."""
+        """Call a tool, waiting out Stocktwits' rate limit and transient socket resets."""
         args = {key: value for key, value in arguments.items() if value is not None}
         delay = 2.0
         for attempt in range(RATE_LIMIT_RETRIES + 1):
+            if self.deadline is not None and time.monotonic() >= self.deadline:
+                raise BudgetExceededError("Stocktwits time budget reached.")
             try:
                 result = await self._client.call_tool(tool, args)
+                return _decode(result)
             except MCPError as exc:
                 if "rate limit" in exc.message.lower() and attempt < RATE_LIMIT_RETRIES:
-                    await asyncio.sleep(delay)
+                    await self._sleep_for_retry(delay)
                     delay = min(delay * 1.5, 8.0)
                     continue
                 raise StocktwitsError(f"Stocktwits {tool} failed: {exc.message}") from exc
-            return _decode(result)
+            except StocktwitsError as exc:
+                if "rate limit" in str(exc).lower() and attempt < RATE_LIMIT_RETRIES:
+                    await self._sleep_for_retry(delay)
+                    delay = min(delay * 1.5, 8.0)
+                    continue
+                raise
+            except Exception as exc:
+                if _is_transient(exc) and attempt < RATE_LIMIT_RETRIES:
+                    await self._sleep_for_retry(delay)
+                    delay = min(delay * 1.5, 8.0)
+                    continue
+                raise StocktwitsError(f"Stocktwits {tool} failed: {exc}") from exc
         raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -231,10 +308,15 @@ async def open_session(*, interactive: bool = False):
             "or run `python stocktwits_client.py login`."
         )
     storage = FileTokenStorage(token_path())
-    http = create_mcp_http_client(auth=_provider(storage, interactive=interactive))
-    async with http:
-        async with Client(streamable_http_client(settings.stocktwits()["url"], http_client=http)) as client:
-            yield Session(client)
+    cleanup: list[_Loopback] = []
+    http = create_mcp_http_client(auth=_provider(storage, interactive=interactive, cleanup=cleanup))
+    try:
+        async with http:
+            async with Client(streamable_http_client(settings.stocktwits()["url"], http_client=http)) as client:
+                yield Session(client)
+    finally:
+        for listener in cleanup:
+            listener.close()
 
 
 def _unwrap(exc: BaseException) -> BaseException:
@@ -257,6 +339,10 @@ def run(work: Callable[[Session], Awaitable[Any]], *, interactive: bool = False)
         if isinstance(error, StocktwitsError):
             raise error from None
         raise StocktwitsError(f"Stocktwits request failed: {error}") from error
+    except StocktwitsError:
+        raise
+    except Exception as exc:
+        raise StocktwitsError(f"Stocktwits request failed: {exc}") from exc
 
 
 def call(tool: str, **arguments: Any) -> Any:
@@ -273,6 +359,9 @@ def login() -> dict[str, Any]:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("command", choices=["login", "status", "logout"])
     args = parser.parse_args()
