@@ -147,6 +147,10 @@ def render_table(
     )
 
 
+def db_path() -> Path:
+    return settings.database_path()
+
+
 @st.cache_data(ttl=10)
 def load(path: str, query: str, params: tuple = ()) -> pd.DataFrame:
     with closing(medallion.connect(path)) as database:
@@ -154,11 +158,11 @@ def load(path: str, query: str, params: tuple = ()) -> pd.DataFrame:
 
 
 def query(sql: str, params: tuple = ()) -> pd.DataFrame:
-    return load(str(DB_PATH), sql, params)
+    return load(str(db_path()), sql, params)
 
 
 def prepare_database() -> None:
-    with closing(medallion.connect(DB_PATH)) as database:
+    with closing(medallion.connect(db_path())) as database:
         medallion.init_schema(database)
 
 
@@ -525,7 +529,8 @@ def runs_tab() -> None:
 
 
 def main() -> None:
-    st.set_page_config(page_title="X Trading Tips", page_icon="📈", layout="wide")
+    if not st.session_state.get("_app_shell"):
+        st.set_page_config(page_title="X Trading Tips", page_icon="📈", layout="wide")
     st.title("📈 X trading tips")
     st.caption(
         "Medallion pipeline: 🥉 bronze (raw posts) → 🥈 silver (LLM-parsed tips) → 🥇 gold (daily aggregates). "

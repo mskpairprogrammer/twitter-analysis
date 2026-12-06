@@ -8,6 +8,11 @@ import settings
 import stocktwits_client
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_profile() -> dict:
+    return stocktwits_client.whoami()
+
+
 def main() -> None:
     st.title("🔌 Stocktwits connection")
     st.caption(
@@ -19,7 +24,7 @@ def main() -> None:
 
     if stocktwits_client.is_connected():
         try:
-            profile = stocktwits_client.whoami()
+            profile = fetch_profile()
         except stocktwits_client.StocktwitsError as error:
             st.warning(f"Saved sign-in no longer works: {error}")
         else:
@@ -29,6 +34,7 @@ def main() -> None:
             columns[1].metric("Followers", profile.get("followers", "n/a"))
         if st.button("Disconnect", help="Delete the saved sign-in from this computer"):
             stocktwits_client.disconnect()
+            fetch_profile.clear()
             st.rerun()
     else:
         st.info("Not connected yet.")
@@ -45,6 +51,7 @@ def main() -> None:
             except stocktwits_client.StocktwitsError as error:
                 st.error(str(error))
             else:
+                fetch_profile.clear()
                 st.rerun()
     st.caption(
         f"Tokens are saved to `{cfg['token_file']}` (git-ignored). The same sign-in is available from a terminal: "

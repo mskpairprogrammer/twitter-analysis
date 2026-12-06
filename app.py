@@ -55,9 +55,11 @@ def render_switcher(current: st.Page) -> None:
 
 def main() -> None:
     st.set_page_config(page_title="Trading Tips", page_icon="📈", layout="wide")
+    st.session_state["_app_shell"] = True
     current = st.navigation([page for pages in SOURCES.values() for page in pages], position="hidden")
     render_switcher(current)
     current.run()
 
 
-main()
+if __name__ == "__main__":
+    main()
