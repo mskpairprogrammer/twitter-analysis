@@ -1,6 +1,7 @@
 """Local storage and sync for Stocktwits messages (the MCP counterpart of medallion.py).
 
 st_messages: your following feed, one row per message (raw JSON kept alongside parsed fields).
+st_message_analysis: separate actionable-tip classification results, used to derive Stocktwits gold.
 st_prices:   price snapshots taken at sync time. The MCP only exposes current prices, so
              snapshotting is how past calls can be scored later.
 st_syncs:    run log, like `runs` for the X scraper.
@@ -22,11 +23,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import extractors
 import medallion
 import settings
 import stocktwits_client
 
-ST_SCHEMA_VERSION = 2
+ST_SCHEMA_VERSION = 8
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS st_meta (
@@ -56,6 +58,76 @@ CREATE TABLE IF NOT EXISTS st_messages (
 CREATE INDEX IF NOT EXISTS idx_st_messages_date ON st_messages(market_date);
 CREATE INDEX IF NOT EXISTS idx_st_messages_user ON st_messages(username, created_at);
 
+CREATE TABLE IF NOT EXISTS st_message_analysis (
+    message_id     INTEGER PRIMARY KEY REFERENCES st_messages(message_id) ON DELETE CASCADE,
+    status         TEXT NOT NULL CHECK (status IN ('classified', 'error')),
+    is_trading_tip INTEGER CHECK (is_trading_tip IN (0, 1) OR is_trading_tip IS NULL),
+    model          TEXT NOT NULL,
+    error          TEXT,
+    analyzed_at    TEXT,
+    inferred_ticker TEXT,
+    inferred_sentiment TEXT CHECK (inferred_sentiment IN ('Bullish', 'Bearish') OR inferred_sentiment IS NULL)
+);
+CREATE INDEX IF NOT EXISTS idx_st_message_analysis_tip ON st_message_analysis(is_trading_tip);
+
+CREATE TABLE IF NOT EXISTS st_analysis_jobs (
+    job_id       TEXT PRIMARY KEY,
+    status       TEXT NOT NULL CHECK (status IN ('running', 'completed', 'error')),
+    started_at   REAL NOT NULL,
+    heartbeat_at REAL NOT NULL,
+    finished_at  REAL,
+    error        TEXT
+);
+CREATE TABLE IF NOT EXISTS st_analysis_queue (
+    job_id     TEXT NOT NULL REFERENCES st_analysis_jobs(job_id),
+    message_id INTEGER NOT NULL REFERENCES st_messages(message_id),
+    status     TEXT NOT NULL CHECK (status IN ('pending', 'classified', 'error')),
+    actionable INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (job_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS st_ranking_jobs (
+    job_id       TEXT PRIMARY KEY,
+    start_date   TEXT NOT NULL,
+    end_date     TEXT NOT NULL,
+    model        TEXT NOT NULL,
+    review_version TEXT,
+    status       TEXT NOT NULL CHECK (status IN ('running', 'completed', 'error')),
+    started_at   REAL NOT NULL,
+    heartbeat_at REAL NOT NULL,
+    finished_at  REAL,
+    error        TEXT
+);
+CREATE TABLE IF NOT EXISTS st_ranking_queue (
+    job_id          TEXT NOT NULL REFERENCES st_ranking_jobs(job_id),
+    message_id      INTEGER NOT NULL REFERENCES st_messages(message_id),
+    status          TEXT NOT NULL CHECK (status IN ('pending', 'scored', 'error')),
+    score           INTEGER,
+    ticker_quote    TEXT,
+    direction_quote TEXT,
+    entry_quote     TEXT,
+    target_quote    TEXT,
+    stop_quote      TEXT,
+    thesis_quote    TEXT,
+    error           TEXT,
+    reused          INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (job_id, message_id)
+);
+CREATE TABLE IF NOT EXISTS st_ranking_cache (
+    message_id      INTEGER NOT NULL,
+    text_hash       TEXT NOT NULL,
+    model           TEXT NOT NULL,
+    review_version  TEXT NOT NULL,
+    score           INTEGER NOT NULL,
+    ticker_quote    TEXT,
+    direction_quote TEXT,
+    entry_quote     TEXT,
+    target_quote    TEXT,
+    stop_quote      TEXT,
+    thesis_quote    TEXT,
+    PRIMARY KEY (message_id, text_hash, model, review_version)
+);
+
 CREATE TABLE IF NOT EXISTS st_prices (
     symbol      TEXT NOT NULL,
     captured_at TEXT NOT NULL,
@@ -78,6 +150,20 @@ CREATE TABLE IF NOT EXISTS st_syncs (
 );
 
 DROP VIEW IF EXISTS gold_st_symbol_daily;
+DROP VIEW IF EXISTS gold_st_author_daily;
+DROP VIEW IF EXISTS silver_st_messages;
+CREATE VIEW silver_st_messages AS
+SELECT m.*, a.status AS analysis_status, a.is_trading_tip,
+       a.model AS analysis_model, a.error AS analysis_error, a.analyzed_at,
+       a.inferred_ticker, a.inferred_sentiment,
+       CASE WHEN m.sentiment IN ('Bullish', 'Bearish') THEN m.sentiment
+            WHEN m.sentiment IS NULL THEN a.inferred_sentiment END AS effective_sentiment,
+       CASE WHEN m.sentiment IN ('Bullish', 'Bearish') THEN 'Stocktwits'
+            WHEN m.sentiment IS NULL AND a.inferred_sentiment IS NOT NULL THEN 'Ollama' END AS sentiment_source
+FROM st_messages m
+LEFT JOIN st_message_analysis a ON a.message_id = m.message_id
+WHERE a.status IS NULL OR a.status != 'classified' OR a.is_trading_tip = 1;
+
 CREATE VIEW gold_st_symbol_daily AS
 SELECT
     market_date,
@@ -90,34 +176,49 @@ SELECT
     ROUND(1.0 * (bullish - bearish) / tips, 2) AS net_sentiment
 FROM (
     SELECT
-        m.market_date AS market_date,
-        UPPER(j.value) AS ticker,
+        market_date,
+        ticker,
         COUNT(*) AS tips,
-        COUNT(DISTINCT m.username) AS authors,
-        COALESCE(SUM(CASE WHEN m.sentiment = 'Bullish' THEN 1 ELSE 0 END), 0) AS bullish,
-        COALESCE(SUM(CASE WHEN m.sentiment = 'Bearish' THEN 1 ELSE 0 END), 0) AS bearish,
-        COALESCE(SUM(CASE WHEN m.sentiment IS NULL OR m.sentiment NOT IN ('Bullish', 'Bearish') THEN 1 ELSE 0 END), 0) AS neutral
-    FROM st_messages m, json_each(m.symbols) j
-    GROUP BY m.market_date, UPPER(j.value)
+        COUNT(DISTINCT username) AS authors,
+        COALESCE(SUM(CASE WHEN effective_sentiment = 'Bullish' THEN 1 ELSE 0 END), 0) AS bullish,
+        COALESCE(SUM(CASE WHEN effective_sentiment = 'Bearish' THEN 1 ELSE 0 END), 0) AS bearish,
+        COALESCE(SUM(CASE WHEN effective_sentiment IS NULL THEN 1 ELSE 0 END), 0) AS neutral
+    FROM (
+        SELECT s.market_date, s.username, UPPER(j.value) AS ticker,
+               CASE WHEN s.sentiment IN ('Bullish', 'Bearish') THEN s.sentiment
+                    WHEN s.sentiment IS NULL AND s.inferred_ticker = UPPER(j.value)
+                    THEN s.inferred_sentiment END AS effective_sentiment
+        FROM silver_st_messages s
+        JOIN json_each(s.symbols) j
+        WHERE s.analysis_status = 'classified' AND s.is_trading_tip = 1
+    )
+    GROUP BY market_date, ticker
 );
 
-DROP VIEW IF EXISTS gold_st_author_daily;
 CREATE VIEW gold_st_author_daily AS
 SELECT
     market_date,
     username AS author,
     COUNT(*) AS posts_analyzed,
     COALESCE(SUM(CASE WHEN symbols <> '[]' THEN 1 ELSE 0 END), 0) AS tips,
-    COALESCE(SUM(CASE WHEN symbols <> '[]' AND sentiment = 'Bullish' THEN 1 ELSE 0 END), 0) AS bullish,
-    COALESCE(SUM(CASE WHEN symbols <> '[]' AND sentiment = 'Bearish' THEN 1 ELSE 0 END), 0) AS bearish
-FROM st_messages
+    COALESCE(SUM(CASE WHEN symbols <> '[]' AND effective_sentiment = 'Bullish' THEN 1 ELSE 0 END), 0) AS bullish,
+    COALESCE(SUM(CASE WHEN symbols <> '[]' AND effective_sentiment = 'Bearish' THEN 1 ELSE 0 END), 0) AS bearish
+FROM silver_st_messages
+WHERE analysis_status = 'classified' AND is_trading_tip = 1
 GROUP BY market_date, username;
 """
 _SCHEMA_MARKERS = (
     "st_meta",
     "st_messages",
+    "st_message_analysis",
+    "st_analysis_jobs",
+    "st_analysis_queue",
+    "st_ranking_jobs",
+    "st_ranking_queue",
+    "st_ranking_cache",
     "st_prices",
     "st_syncs",
+    "silver_st_messages",
     "gold_st_symbol_daily",
     "gold_st_author_daily",
 )
@@ -143,6 +244,25 @@ def ensure_schema(database: sqlite3.Connection) -> None:
             except ValueError:
                 pass
     database.execute("PRAGMA journal_mode = WAL")
+    if "st_message_analysis" in found:
+        columns = {row[1] for row in database.execute("PRAGMA table_info(st_message_analysis)")}
+        if "analyzed_at" not in columns:
+            database.execute("ALTER TABLE st_message_analysis ADD COLUMN analyzed_at TEXT")
+        if "inferred_ticker" not in columns:
+            database.execute("ALTER TABLE st_message_analysis ADD COLUMN inferred_ticker TEXT")
+        if "inferred_sentiment" not in columns:
+            database.execute(
+                "ALTER TABLE st_message_analysis ADD COLUMN inferred_sentiment TEXT "
+                "CHECK (inferred_sentiment IN ('Bullish', 'Bearish') OR inferred_sentiment IS NULL)"
+            )
+    for table, column, definition in (
+        ("st_ranking_jobs", "review_version", "TEXT"),
+        ("st_ranking_queue", "reused", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if table in found:
+            columns = {row[1] for row in database.execute(f"PRAGMA table_info({table})")}
+            if column not in columns:
+                database.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
     database.executescript(_SCHEMA)
     database.execute(
         "INSERT OR REPLACE INTO st_meta (key, value) VALUES ('schema_version', ?)",
@@ -208,6 +328,94 @@ def save_messages(database: sqlite3.Connection, rows: list[dict[str, Any]]) -> i
     database.executemany(_INSERT_MESSAGE, rows)
     database.commit()
     return database.total_changes - before
+
+
+@dataclass(frozen=True)
+class StocktwitsPost:
+    id: str
+    text: str
+
+
+@dataclass
+class AnalysisResult:
+    analyzed: int = 0
+    actionable: int = 0
+    failed: int = 0
+
+
+def inferred_direction(
+    tip: extractors.TradeTip, source_sentiment: str | None, raw_symbols: str
+) -> tuple[str | None, str | None]:
+    """Keep only directional estimates tied to a symbol actually tagged on the post."""
+    ticker = medallion.clean_ticker(tip.ticker)
+    if not tip.is_trading_tip or source_sentiment is not None or tip.sentiment not in ("bullish", "bearish"):
+        return None, None
+    if ticker is None or ticker not in json.loads(raw_symbols):
+        return None, None
+    return ticker, tip.sentiment.title()
+
+
+def pending_analysis_count(database: sqlite3.Connection) -> int:
+    """Number of messages that have not been classified or need a retry."""
+    return database.execute(
+        "SELECT COUNT(*) FROM st_messages m LEFT JOIN st_message_analysis a "
+        "ON a.message_id = m.message_id WHERE a.message_id IS NULL OR a.status = 'error'"
+    ).fetchone()[0]
+
+
+def analyze_pending_messages(
+    database: sqlite3.Connection,
+    *,
+    limit: int | None = 10,
+    extractor: extractors.TipExtractor | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> AnalysisResult:
+    """Classify pending messages using Ollama by default; `limit=None` processes the full queue."""
+    if limit is not None and limit < 1:
+        raise ValueError("limit must be at least 1 or None")
+    ensure_schema(database)
+    if extractor is None:
+        extractor = extractors.build_extractor("ollama")
+    query = (
+        "SELECT m.message_id, m.body, m.sentiment, m.symbols FROM st_messages m LEFT JOIN st_message_analysis a "
+        "ON a.message_id = m.message_id WHERE a.message_id IS NULL OR a.status = 'error' "
+        "ORDER BY m.message_id DESC"
+    )
+    params: tuple[int, ...] = ()
+    if limit is not None:
+        query += " LIMIT ?"
+        params = (limit,)
+    pending = database.execute(query, params).fetchall()
+    result = AnalysisResult()
+    total = len(pending)
+    for completed, (message_id, body, source_sentiment, symbols) in enumerate(pending, start=1):
+        try:
+            tip = extractor.extract(StocktwitsPost(str(message_id), body))
+        except extractors.ExtractionError as error:
+            if not error.per_post:
+                raise
+            database.execute(
+                "INSERT OR REPLACE INTO st_message_analysis "
+                "(message_id, status, is_trading_tip, model, error, analyzed_at) "
+                "VALUES (?, 'error', NULL, ?, ?, CURRENT_TIMESTAMP)",
+                (message_id, extractor.label, str(error)),
+            )
+            database.commit()
+            result.failed += 1
+        else:
+            inferred_ticker, inferred_sentiment = inferred_direction(tip, source_sentiment, symbols)
+            database.execute(
+                "INSERT OR REPLACE INTO st_message_analysis "
+                "(message_id, status, is_trading_tip, model, error, analyzed_at, inferred_ticker, inferred_sentiment) "
+                "VALUES (?, 'classified', ?, ?, NULL, CURRENT_TIMESTAMP, ?, ?)",
+                (message_id, int(tip.is_trading_tip), extractor.label, inferred_ticker, inferred_sentiment),
+            )
+            database.commit()
+            result.analyzed += 1
+            result.actionable += int(tip.is_trading_tip)
+        if on_progress is not None:
+            on_progress(completed, total)
+    return result
 
 
 def _finite_number(value: Any) -> float | None:

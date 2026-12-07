@@ -143,13 +143,18 @@ resolve from the project folder.
 | OpenAI (`openai`) | `OPENAI_MODEL` | `OPENAI_API_KEY` |
 | Anthropic Claude (`anthropic`) | `ANTHROPIC_MODEL` | `ANTHROPIC_API_KEY` |
 | Google Gemini (`gemini`) | `GEMINI_MODEL` | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) |
+| Ollama (`ollama`, local) | `OLLAMA_MODEL` | None; Ollama must be running locally |
 
+The default provider is local Ollama (`llama3.2:latest`); Ollama must be running.
 The default provider and each provider's default model are in `config.toml`
 (`[llm]` and `[llm.models]`). Model precedence is: `--model` flag, then the
 provider's own variable above, then `LLM_MODEL` (which applies only to the
 provider chosen by `LLM_PROVIDER`), then `config.toml`. Because each provider has
 its own variable, comparisons across providers never send one provider's model
 name to another.
+Explicit provider flags, environment variables, and model-comparison commands can
+still select a remote provider; existing processes must be restarted to pick up
+changes to `.env`.
 
 ```powershell
 python x_trade_scraper.py --provider anthropic --model claude-haiku-5-5
@@ -159,6 +164,19 @@ All providers share one prompt and the same `TradeTip` schema, so output is
 comparable (`extractors.py`; add a provider there). Silver records which model
 produced each row, as `provider:model`. Model names change often; when a default
 is retired, update `[llm.models]` in `config.toml`.
+
+The Stocktwits feed uses Ollama locally by default for on-demand actionable-tip
+classification (`llama3.2:latest` in `config.toml`). If needed, download the configured
+model with `ollama pull llama3.2:latest` and start the local service. By default, message
+text is sent only to the local Ollama endpoint, not to a hosted LLM. The same classification
+call can infer bullish or bearish direction for a tagged ticker when the source has no sentiment;
+unclear, mixed, unrecognized, or unmatched tickers remain unknown. The original source label
+takes precedence. Existing classifications are not automatically reprocessed. **Classify all**
+processes a persistent snapshot of pending posts in a separate background process, which
+continues if Streamlit is closed. Results are saved as they arrive. If the worker or computer
+stops, click **Classify all** to resume; an unresponsive worker is detected after about 45 seconds.
+Posts added after a run starts are included in the next run. Message text will go to another configured
+endpoint if you set `OLLAMA_BASE_URL` to one.
 
 ### Comparing models on your own posts
 
@@ -188,9 +206,12 @@ Everything lives in one SQLite file (`seen_tweets.db`, WAL mode), defined in
 | 🥉 Bronze (X) | `bronze_tweets` | Raw scraped posts (author, link, text, feed URL, the post's own `posted_at`, scrape time). Written before the LLM call, so raw data survives LLM failures. |
 | 🥈 Silver (X) | `silver_tips` | One row per analyzed post: LLM-parsed `is_trading_tip`, `ticker` (uppercased, `$` stripped), `sentiment`, `entry_or_level`, `thesis`, model, timestamps. Placeholder values like "not specified" become NULL. |
 | 🥇 Gold (X) | `gold_ticker_daily`, `gold_author_daily`, `gold_daily_overview` | Daily SQL views per ticker, per author, and headline totals. The dashboard sums days to answer any period. |
-| ⚙️ Ops (X) | `runs`, `seen_tweets` | One row per scraper run (start/end, counts, status, error), plus `seen_tweets` for deduplication and early stopping. |
-| 💬 Stocktwits | `st_messages`, `st_prices`, `st_syncs`, `st_meta` | Following-feed messages (with deduplicated `$SYMBOL` lists and raw JSON), point-in-time price snapshots keyed by `(symbol, captured_at)`, sync run logs, and schema version metadata. |
-| 🥇 Gold (Stocktwits) | `gold_st_symbol_daily`, `gold_st_author_daily` | Daily per-symbol and per-author views shaped identically to the X gold views so charts and analytics helpers work on both sources. |
+| ⚙️ Ops (X) | `runs`, `seen_tweets`, `x_ranking_jobs`, `x_ranking_queue`, `x_ranking_cache` | Scraper runs, deduplication, persistent trade-idea review jobs, and reusable per-post reviews. |
+| 🥉 Bronze (Stocktwits) | `st_messages` | Original payload and normalized message fields, retained even for rejected posts. |
+| 🥈 Silver (Stocktwits) | `silver_st_messages`, `st_message_analysis` | Messages joined to classification results, model metadata, and separately recorded inferred ticker and sentiment. Rejected posts are excluded from the view; unclassified posts and errors remain visible. Legacy classifications have no recorded analysis timestamp. |
+| 🥇 Gold (Stocktwits) | `gold_st_symbol_daily`, `gold_st_author_daily` | Daily per-symbol and per-author views derived only from Silver messages classified as actionable tips. |
+| Stocktwits operations | `st_analysis_jobs`, `st_analysis_queue`, `st_ranking_jobs`, `st_ranking_queue`, `st_ranking_cache`, `st_prices`, `st_syncs`, `st_meta` | Persistent classification and trade-idea review jobs and cache, price snapshots, sync logs, and schema version. |
+| Combined ops | `combined_ranking_jobs`, `combined_ranking_items` | The latest Gemini-consolidated ranking across X and Stocktwits, created by `combined_ideas.py`. |
 
 Every post has a `market_date`: the calendar day of its own timestamp in the
 configured timezone (US/Eastern by default), falling back to when it was
@@ -203,8 +224,8 @@ captured. Both schemas upgrade automatically (`PRAGMA user_version` for X,
 streamlit run app.py
 ```
 
-Opens at http://localhost:8501 (with the **X scraper / Stocktwits** switch at
-the top of the sidebar; `streamlit run dashboard.py` still opens the X
+Opens at http://localhost:8501 (with the **X scraper / Stocktwits / Combined**
+switch at the top of the sidebar; `streamlit run dashboard.py` still opens the X
 dashboard on its own). The sidebar **Period** presets (Today, Last 7 days, Last
 30 days, All time, Custom) and **Created from / Created to** date pickers
 filter all analytics views by post creation date and stay synced with URL query
@@ -216,6 +237,18 @@ table has a **⚙️ Columns** menu to reorder or hide columns persistently in
 - **Gold:** clickable stacked sentiment bar chart (click or Shift+click bar
   segments to inspect matching tips with a **Show all sentiments** toggle), Top
   N slider, consensus table, and author leaderboard.
+- **Top ideas:** explicitly start a background review of actionable X
+  Silver posts in the selected date range. Compatible saved reviews are reused;
+  only new or changed posts require Ollama calls. **Review all again** forces a
+  fresh review. Local Ollama scores stated entry (30),
+  stop (25), target (20), direction (15), and thesis (10) details, not expected
+  profit. Results are unverified verbatim excerpts, with no live-price check;
+  verify the original posts. Partial results may change, and failed or interrupted
+  reviews can be resumed. Choose 1–50 displayed ideas (default 10) without rerunning
+  the review. New reviews require one call per post and may slow other Ollama work.
+  Cache entries depend on post text, model name, prompt, and scoring version.
+  Existing unversioned results remain visible but are not reusable. If an Ollama
+  model tag is updated in place, use **Review all again** to refresh its results.
 - **Trends:** net sentiment over time, plus "what changed" (new, flipped and
   shifted tickers versus the previous active day).
 - **Silver:** parsed tips, filterable, with post links.
@@ -302,7 +335,8 @@ repeated runs are cheap.
 ## Stocktwits (MCP)
 
 The Stocktwits side uses [Stocktwits' MCP server](https://ai.stocktwits.com/) directly (no
-Playwright, no LLM). In the app, use the **X scraper / Stocktwits** switch at the top of the sidebar.
+Playwright); actionable-tip classification is an optional local Ollama step. In the app, use
+the **X scraper / Stocktwits** switch at the top of the sidebar.
 
 ```powershell
 python stocktwits_client.py login      # one time: authorize in your browser (or use the Connection page)
@@ -316,7 +350,27 @@ streamlit run app.py
   column ordering, plus global **Prices** and **Syncs** tabs. **Sync new** fetches everything newer
   than what is stored (or `lookback_days` on first sync); **Load older** backfills backwards past
   `lookback_days` within `max_pages` and `time_budget_s`. Each page is saved incrementally as it
-  arrives, and posts that mention a `$SYMBOL` count toward symbol sentiment.
+  arrives. Gold aggregates only messages classified in Silver as actionable tips, so unclassified
+  and non-actionable posts do not affect its symbol sentiment. Gold uses a source sentiment label
+  when present, otherwise the Ollama-inferred direction only for its matched ticker; uncertain
+  direction is shown as unknown. The Silver messages tab defaults to
+  actionable tips only; turn that filter off to also see unclassified posts and errors, or use **Classify all** to process
+  the pending queue locally. Actionable technical setups, options ideas, and other specific trade
+  theses qualify; generic sentiment and vague predictions do not. In **Bronze · messages**, choose
+  **Rejected** (the default) to review excluded posts or **All messages** to inspect the full feed;
+  the sidebar date range applies to both.
+- **Top ideas** reviews actionable Silver posts in the selected date range using local
+  Ollama in a background process. Compatible per-post reviews are reused across date ranges;
+  new or changed posts require one call each. **Review all again** bypasses the cache.
+  Older unversioned results remain visible but cannot be reused or resumed. Start a review explicitly; it can take a
+  long time and may slow other Ollama work. Choose 1–50 displayed ideas (default 10) without
+  rerunning the review. The ranking measures stated detail, not expected return:
+  entry (30 points), stop (25), target (20), direction (15), and thesis (10). Fields are
+  model-selected verbatim quotes, not independently verified facts. Posts with model errors are
+  counted and can be retried; partial rankings can change until the review finishes. Results are
+  tied to the review's date-range snapshot and may be stale; no current prices are checked.
+  Treat them as ideas for independent review, not personalized investment advice. To prevent
+  sending feed text to a remote service, this feature requires a loopback Ollama endpoint.
 - **Symbol pulse** (cached 60 s) shows live price, sentiment, watchers and message volume for any
   ticker, then up to 50 recent posts about it from **people you follow** (from your synced feed)
   and the **most-engaged public posts** (ranked by likes + replies + reshares; zero-engagement
@@ -330,6 +384,18 @@ streamlit run app.py
   enforced across both paging and price snapshots), only one sync runs at a time, and stale `running`
   syncs are reaped automatically.
 - `.vscode/mcp.json` also registers the same server for Copilot/VS Code chat.
+
+## Combined ideas (X + Stocktwits)
+
+The **Combined** switcher entry (`combined_ideas.py`) takes whatever is already scored on
+the X and Stocktwits **Top ideas** tabs and sends Google Gemini the top N from each (ticker,
+direction, entry, target, stop, and thesis quotes, plus the local setup-detail score) to pick
+and rank a single blended list of up to 50 ideas, each with a short rationale. Unlike the
+per-source reviews, this is one on-demand call, not a background worker, and only the latest
+result is kept (`combined_ranking_jobs`, `combined_ranking_items`). It requires
+`GEMINI_API_KEY` (or `GOOGLE_API_KEY`) and review posts on the X or Stocktwits tab first;
+Gemini may pick fewer ideas than requested if it finds duplicates or invalid picks. This is
+not personalized financial advice.
 
 ## Troubleshooting
 

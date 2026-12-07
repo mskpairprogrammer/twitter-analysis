@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 import settings
 
 MARKET_TZ = ZoneInfo(settings.market_timezone())
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 DEFAULT_DB_TIMEOUT = 30.0
 _EMPTY = {"", "null", "none", "n/a", "na", "not specified", "unknown"}
 
@@ -74,6 +74,48 @@ CREATE TABLE IF NOT EXISTS runs (
     tips_found     INTEGER,
     status         TEXT NOT NULL,
     error          TEXT
+);
+
+CREATE TABLE IF NOT EXISTS x_ranking_jobs (
+    job_id       TEXT PRIMARY KEY,
+    start_date   TEXT NOT NULL,
+    end_date     TEXT NOT NULL,
+    model        TEXT NOT NULL,
+    review_version TEXT,
+    status       TEXT NOT NULL CHECK (status IN ('running', 'completed', 'error')),
+    started_at   REAL NOT NULL,
+    heartbeat_at REAL NOT NULL,
+    finished_at  REAL,
+    error        TEXT
+);
+CREATE TABLE IF NOT EXISTS x_ranking_queue (
+    job_id          TEXT NOT NULL REFERENCES x_ranking_jobs(job_id),
+    message_id      TEXT NOT NULL REFERENCES silver_tips(tweet_id),
+    status          TEXT NOT NULL CHECK (status IN ('pending', 'scored', 'error')),
+    score           INTEGER,
+    ticker_quote    TEXT,
+    direction_quote TEXT,
+    entry_quote     TEXT,
+    target_quote    TEXT,
+    stop_quote      TEXT,
+    thesis_quote    TEXT,
+    error           TEXT,
+    reused          INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (job_id, message_id)
+);
+CREATE TABLE IF NOT EXISTS x_ranking_cache (
+    message_id      TEXT NOT NULL,
+    text_hash       TEXT NOT NULL,
+    model           TEXT NOT NULL,
+    review_version  TEXT NOT NULL,
+    score           INTEGER NOT NULL,
+    ticker_quote    TEXT,
+    direction_quote TEXT,
+    entry_quote     TEXT,
+    target_quote    TEXT,
+    stop_quote      TEXT,
+    thesis_quote    TEXT,
+    PRIMARY KEY (message_id, text_hash, model, review_version)
 );
 """
 
@@ -193,6 +235,13 @@ def _migrate(database: sqlite3.Connection) -> None:
             f"UPDATE {table} SET market_date = ? WHERE tweet_id = ?",
             [(market_date(posted, scraped), tweet_id) for tweet_id, posted, scraped in rows],
         )
+    for table, column, definition in (
+        ("x_ranking_jobs", "review_version", "TEXT"),
+        ("x_ranking_queue", "reused", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        existing = {row[1] for row in database.execute(f"PRAGMA table_info({table})")}
+        if column not in existing:
+            database.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
 def init_schema(database: sqlite3.Connection) -> None:

@@ -2,17 +2,24 @@ import contextlib
 import io
 import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from datetime import date
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 import analytics
+import combined_rankings
 import medallion
+import stocktwits_analysis
+import stocktwits_rankings
+import stocktwits_store
 from x_trade_scraper import FeedProcessor, TradeTip, Tweet
 
 DASHBOARD = Path(__file__).resolve().parent.parent / "dashboard.py"
@@ -107,6 +114,30 @@ class MedallionTests(unittest.TestCase):
         self.assertEqual(old.execute("SELECT market_date FROM silver_tips").fetchone(), ("2026-11-27",))
         old.close()
 
+    def test_version_three_database_gains_x_review_tables(self):
+        medallion.init_schema(self.db)
+        add_tip(self.db, "1", "@a", "ABC", "bullish", "2026-11-28T15:00:00Z")
+        self.db.executescript(
+            "DROP TABLE x_ranking_queue; DROP TABLE x_ranking_jobs; PRAGMA user_version=3;"
+        )
+        medallion.init_schema(self.db)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM x_ranking_jobs").fetchone(), (0,))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM silver_tips").fetchone(), (1,))
+
+    def test_version_four_database_gains_review_cache(self):
+        medallion.init_schema(self.db)
+        self.db.executescript(
+            "DROP TABLE x_ranking_cache; DROP TABLE x_ranking_queue; DROP TABLE x_ranking_jobs;"
+            "CREATE TABLE x_ranking_jobs (job_id TEXT PRIMARY KEY, model TEXT);"
+            "CREATE TABLE x_ranking_queue (job_id TEXT, message_id TEXT, status TEXT);"
+            "INSERT INTO x_ranking_jobs VALUES ('old','m'); PRAGMA user_version=4;"
+        )
+        medallion.init_schema(self.db)
+        self.assertIn("review_version", {r[1] for r in self.db.execute("PRAGMA table_info(x_ranking_jobs)")})
+        self.assertIn("reused", {r[1] for r in self.db.execute("PRAGMA table_info(x_ranking_queue)")})
+        self.assertEqual(self.db.execute("SELECT review_version FROM x_ranking_jobs").fetchone(), (None,))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM x_ranking_cache").fetchone(), (0,))
+
     def test_gold_views_are_daily_and_count_tips_only(self):
         add_tip(self.db, "1", "@a", "abc", "bullish", "2026-11-27T15:00:00Z")
         add_tip(self.db, "2", "@b", "$ABC", "bearish", "2026-11-27T16:00:00Z")
@@ -196,6 +227,238 @@ class MedallionTests(unittest.TestCase):
             ).fetchall(),
             [("ok", 5, 2, None), ("error", 0, 0, "expired")],
         )
+
+
+class XRankingTests(unittest.TestCase):
+    def test_x_review_snapshots_actionable_posts_and_resumes_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                for i in range(1, 15):
+                    stamp = "2026-11-27T15:00:00Z" if i != 14 else "2026-11-28T15:00:00Z"
+                    add_tip(db, str(i), "@a", "ABC", "bullish", stamp, is_tip=i != 13)
+                    db.execute("UPDATE silver_tips SET text=? WHERE tweet_id=?", (f"trade {i}", str(i)))
+                db.commit()
+            calls = []
+            failures = {"5"}
+
+            class Reviewer:
+                def __init__(self, _model):
+                    pass
+
+                def review(self, text):
+                    number = text.split()[-1]
+                    calls.append(number)
+                    if number in failures:
+                        raise stocktwits_rankings.extractors.ExtractionError("bad output", per_post=True)
+                    return stocktwits_rankings.Review(int(number), None, None, None, None, None, None)
+
+            def run_worker(db_path, job_id, **kwargs):
+                self.assertEqual(kwargs["script"].name, "x_rankings.py")
+                stocktwits_rankings._run(db_path, job_id, source="x")
+
+            with patch.object(stocktwits_rankings, "LocalReviewer", Reviewer), patch.object(
+                stocktwits_analysis, "_spawn", side_effect=run_worker
+            ):
+                self.assertTrue(stocktwits_rankings.start(path, "2026-11-27", "2026-11-27", source="x"))
+                first = stocktwits_rankings.status(path, source="x")
+                self.assertEqual((first.state, first.total, first.failed), ("completed", 12, 1))
+                self.assertEqual(set(calls), {str(i) for i in range(1, 13)})
+                failures.clear()
+                self.assertTrue(stocktwits_rankings.start(path, "2026-11-27", "2026-11-27", source="x", resume=True))
+                final = stocktwits_rankings.status(path, source="x")
+                self.assertEqual((final.state, final.total, final.failed), ("completed", 12, 0))
+                self.assertNotEqual(first.job_id, final.job_id)
+                self.assertEqual(calls.count("5"), 2)
+                self.assertEqual(len(calls), 13)
+
+    def test_x_detached_worker_completes_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                add_tip(db, "1", "@a", "ABC", "bullish", "2026-11-27T15:00:00Z")
+            (root / "sitecustomize.py").write_text(
+                "from types import SimpleNamespace as N\n"
+                "import extractors\n"
+                "class FakeExtractor:\n"
+                "    def __init__(self, model, client=None):\n"
+                "        self.client = N(chat=N(completions=N(parse=self.parse)))\n"
+                "    def parse(self, **kwargs):\n"
+                "        parsed = N(ticker_quote=None, direction_quote=None, entry_quote=None, "
+                "target_quote=None, stop_quote=None, thesis_quote=None)\n"
+                "        return N(choices=[N(message=N(refusal=None, parsed=parsed))])\n"
+                "extractors.OllamaTipExtractor = FakeExtractor\n", encoding="utf-8"
+            )
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(root) + os.pathsep + str(DASHBOARD.parent)
+            env["OLLAMA_BASE_URL"] = "http://localhost:11434/v1"
+            result = subprocess.run(
+                [sys.executable, "-c",
+                 "import sys; from pathlib import Path; import stocktwits_rankings; "
+                 "assert stocktwits_rankings.start(Path(sys.argv[1]), '2026-11-27', '2026-11-27', source='x')",
+                 str(path)],
+                cwd=DASHBOARD.parent, env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            deadline = time.monotonic() + 30
+            while stocktwits_rankings.status(path, source="x").state == "running" and time.monotonic() < deadline:
+                time.sleep(0.05)
+            status = stocktwits_rankings.status(path, source="x")
+            self.assertEqual((status.state, status.completed, status.failed), ("completed", 1, 0), status)
+
+
+def raw_message(message_id, username="alice", body="$SPY up", created_at="2026-12-01T15:00:00Z", **extra):
+    return {
+        "id": message_id,
+        "body": body,
+        "created_at": created_at,
+        "user": {"id": 1, "name": username.title(), "username": username},
+        "symbols": ["spy"],
+        **extra,
+    }
+
+
+class CombinedRankingTests(unittest.TestCase):
+    def _seed_x(self, db, job_id="xjob"):
+        for i in range(1, 4):
+            add_tip(db, str(i), "@a", "ABC", "bullish", "2026-11-27T15:00:00Z")
+            db.execute("UPDATE silver_tips SET text=? WHERE tweet_id=?", (f"x tip {i}", str(i)))
+        db.execute(
+            "INSERT INTO x_ranking_jobs (job_id,start_date,end_date,model,status,started_at,heartbeat_at) "
+            "VALUES (?,'2026-11-27','2026-11-27','m','completed',?,?)", (job_id, time.time(), time.time())
+        )
+        db.executemany(
+            "INSERT INTO x_ranking_queue (job_id,message_id,status,score,ticker_quote,direction_quote) "
+            "VALUES (?,?,'scored',?,?,?)",
+            [(job_id, str(i), 100 - i, f"TICK{i}", "long") for i in range(1, 4)],
+        )
+        db.commit()
+
+    def _seed_st(self, db, job_id="stjob"):
+        stocktwits_store.ensure_schema(db)
+        stocktwits_store.save_messages(
+            db, [stocktwits_store.parse_message(raw_message(i, body=f"st tip {i}"), "2026-12-01T16:00:00+00:00")
+                 for i in range(1, 4)]
+        )
+        db.executemany(
+            "INSERT INTO st_message_analysis (message_id,status,is_trading_tip,model) "
+            "VALUES (?,'classified',1,'m')", [(i,) for i in range(1, 4)]
+        )
+        db.execute(
+            "INSERT INTO st_ranking_jobs (job_id,start_date,end_date,model,status,started_at,heartbeat_at) "
+            "VALUES (?,'2026-12-01','2026-12-01','m','completed',?,?)", (job_id, time.time(), time.time())
+        )
+        db.executemany(
+            "INSERT INTO st_ranking_queue (job_id,message_id,status,score,ticker_quote,direction_quote) "
+            "VALUES (?,?,'scored',?,?,?)",
+            [(job_id, i, 80 - i, f"STICK{i}", "short") for i in range(1, 4)],
+        )
+        db.commit()
+
+    def test_consolidate_persists_gemini_picks_mapped_back_to_the_original_posts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                self._seed_x(db)
+                self._seed_st(db)
+
+            class FakeConsolidator:
+                def __init__(self, model, client=None):
+                    self.model = model
+
+                def rank(self, x_ideas, st_ideas, limit):
+                    return [
+                        combined_rankings.CombinedPick(source="stocktwits", index=1, rationale="best stop"),
+                        combined_rankings.CombinedPick(source="x", index=2, rationale="clear entry"),
+                    ]
+
+            with patch.object(combined_rankings, "GeminiConsolidator", FakeConsolidator), patch.object(
+                combined_rankings.extractors, "missing_key", return_value=None
+            ), patch.object(
+                combined_rankings.extractors, "resolve_settings", return_value=("gemini", "gemini-test")
+            ):
+                job_id = combined_rankings.consolidate(path, x_limit=10, st_limit=10, combined_limit=10)
+            status = combined_rankings.latest(path)
+            self.assertEqual((status.job_id, status.status, status.model), (job_id, "completed", "gemini-test"))
+            self.assertEqual((status.x_count, status.st_count), (3, 3))
+            with contextlib.closing(medallion.connect(path)) as db:
+                rows = db.execute(
+                    "SELECT rank,source,message_id,ticker,rationale FROM combined_ranking_items "
+                    "WHERE job_id=? ORDER BY rank", (job_id,)
+                ).fetchall()
+            self.assertEqual(
+                rows,
+                [(1, "stocktwits", "1", "STICK1", "best stop"), (2, "x", "2", "TICK2", "clear entry")],
+            )
+
+    def test_consolidate_ignores_duplicate_and_out_of_range_picks_and_caps_at_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                self._seed_x(db)
+
+            class FakeConsolidator:
+                def __init__(self, model, client=None):
+                    pass
+
+                def rank(self, x_ideas, st_ideas, limit):
+                    return [
+                        combined_rankings.CombinedPick(source="x", index=1, rationale="a"),
+                        combined_rankings.CombinedPick(source="x", index=1, rationale="duplicate"),
+                        combined_rankings.CombinedPick(source="x", index=99, rationale="out of range"),
+                        combined_rankings.CombinedPick(source="x", index=2, rationale="b"),
+                        combined_rankings.CombinedPick(source="x", index=3, rationale="c"),
+                    ]
+
+            with patch.object(combined_rankings, "GeminiConsolidator", FakeConsolidator), patch.object(
+                combined_rankings.extractors, "missing_key", return_value=None
+            ):
+                job_id = combined_rankings.consolidate(path, x_limit=10, st_limit=10, combined_limit=2)
+            with contextlib.closing(medallion.connect(path)) as db:
+                ranks = db.execute(
+                    "SELECT rank,message_id FROM combined_ranking_items WHERE job_id=? ORDER BY rank", (job_id,)
+                ).fetchall()
+            self.assertEqual(ranks, [(1, "1"), (2, "2")])
+
+    def test_consolidate_requires_gemini_key_and_at_least_one_reviewed_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+            with patch.object(combined_rankings.extractors, "missing_key", return_value="GEMINI_API_KEY"):
+                with self.assertRaisesRegex(ValueError, "GEMINI_API_KEY"):
+                    combined_rankings.consolidate(path, x_limit=10, st_limit=10, combined_limit=10)
+            with patch.object(combined_rankings.extractors, "missing_key", return_value=None):
+                with self.assertRaisesRegex(ValueError, "No reviewed ideas"):
+                    combined_rankings.consolidate(path, x_limit=10, st_limit=10, combined_limit=10)
+
+    def test_consolidate_records_error_job_when_gemini_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                self._seed_x(db)
+
+            class FailingConsolidator:
+                def __init__(self, model, client=None):
+                    pass
+
+                def rank(self, x_ideas, st_ideas, limit):
+                    raise RuntimeError("gemini down")
+
+            with patch.object(combined_rankings, "GeminiConsolidator", FailingConsolidator), patch.object(
+                combined_rankings.extractors, "missing_key", return_value=None
+            ):
+                with self.assertRaisesRegex(RuntimeError, "gemini down"):
+                    combined_rankings.consolidate(path, x_limit=10, st_limit=10, combined_limit=10)
+            status = combined_rankings.latest(path)
+            self.assertEqual(status.status, "error")
+            self.assertIn("gemini down", status.error)
 
 
 class AnalyticsTests(unittest.TestCase):
@@ -313,6 +576,44 @@ class AnalyticsTests(unittest.TestCase):
 
 
 class DashboardTests(unittest.TestCase):
+    def test_x_top_ideas_limit_is_adjustable_without_starting_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                for i in range(1, 56):
+                    add_tip(db, str(i), "@a", "ABC", "bullish", "2026-11-27T15:00:00Z")
+                db.execute(
+                    "INSERT INTO x_ranking_jobs (job_id,start_date,end_date,model,status,started_at,heartbeat_at) "
+                    "VALUES ('test','2026-11-27','2026-11-27','local','completed',?,?)",
+                    (time.time(), time.time()),
+                )
+                db.executemany(
+                    "INSERT INTO x_ranking_queue (job_id,message_id,status,score) VALUES ('test',?,'scored',?)",
+                    [(str(i), i) for i in range(1, 56)],
+                )
+                db.commit()
+            with patch.dict(os.environ, {"DB_PATH": str(path)}), patch.object(stocktwits_analysis, "_spawn") as spawn:
+                app = AppTest.from_file(str(DASHBOARD), default_timeout=30)
+                app.query_params["start"] = "2026-11-27"
+                app.query_params["end"] = "2026-11-27"
+                app.run()
+                self.assertFalse(app.exception, app.exception)
+                ranked = next(table.value for table in app.dataframe if "score" in table.value.columns)
+                self.assertEqual(ranked.score.tolist(), list(range(55, 45, -1)))
+                self.assertTrue((ranked.entry == "Not extracted").all())
+                self.assertTrue(any("Review new or changed posts (55 eligible)" == button.label for button in app.button))
+                slider = next(s for s in app.slider if s.label == "Number of ideas")
+                self.assertEqual((slider.min, slider.max, slider.value), (1, 50, 10))
+                slider.set_value(50).run()
+                self.assertFalse(app.exception, app.exception)
+                ranked = next(table.value for table in app.dataframe if "score" in table.value.columns)
+                self.assertEqual(ranked.score.tolist(), list(range(55, 5, -1)))
+                next(s for s in app.slider if s.label == "Number of ideas").set_value(1).run()
+                ranked = next(table.value for table in app.dataframe if "score" in table.value.columns)
+                self.assertEqual(ranked.score.tolist(), [55])
+                spawn.assert_not_called()
+
     def run_dashboard(self, populate, period=None):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "test.db"
@@ -338,7 +639,7 @@ class DashboardTests(unittest.TestCase):
         for period in analytics.PERIODS:
             app = self.run_dashboard(True, period)
             self.assertFalse(app.exception, f"{period}: {app.exception}")
-            self.assertEqual(len(app.tabs), 5)
+            self.assertEqual(len(app.tabs), 6)
             self.assertEqual(len(app.metric), 5)
 
     def test_all_time_period_counts_every_day(self):

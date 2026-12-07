@@ -5,15 +5,16 @@
 # Relative paths are resolved from the project folder.
 
 [llm]
-# Provider used when --provider / LLM_PROVIDER isn't given: openai | anthropic | gemini
-provider = "gemini"
+# Provider used when --provider / LLM_PROVIDER isn't given: ollama | openai | anthropic | gemini
+provider = "ollama"
 
-# Default model per provider. Override one with OPENAI_MODEL / ANTHROPIC_MODEL / GEMINI_MODEL,
+# Default model per provider. Override one with OLLAMA_MODEL / OPENAI_MODEL / ANTHROPIC_MODEL / GEMINI_MODEL,
 # or with --model. Model names change often; update them here when one is retired.
 [llm.models]
 openai = "gpt-4o-mini"
 anthropic = "claude-sonnet-5-5"
 gemini = "gemini-3.5-flash-lite"
+ollama = "llama3.2:latest"
 
 [scraper]
 target_url = "https://x.com/home"  # override: TARGET_URL or --target-url

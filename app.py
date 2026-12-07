@@ -17,8 +17,11 @@ SOURCES: dict[str, list[st.Page]] = {
         st.Page("stocktwits_pages/pulse.py", title="Symbol pulse", icon="💓", url_path="stocktwits-pulse"),
         st.Page("stocktwits_pages/connection.py", title="Connection", icon="🔌", url_path="stocktwits-connection"),
     ],
+    "Combined": [
+        st.Page("combined_ideas.py", title="Combined ideas", icon="🧭", url_path="combined"),
+    ],
 }
-SOURCE_LABELS = {"X": "𝕏  X scraper", "Stocktwits": "💬  Stocktwits"}
+SOURCE_LABELS = {"X": "𝕏  X scraper", "Stocktwits": "💬  Stocktwits", "Combined": "🧭  Combined"}
 
 
 def source_of(page: st.Page) -> str:
