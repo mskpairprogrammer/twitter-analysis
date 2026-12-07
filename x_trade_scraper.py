@@ -511,7 +511,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--provider",
-        help="LLM provider: openai, anthropic or gemini (default: LLM_PROVIDER or config.toml)",
+        help="LLM provider: ollama, openai, anthropic or gemini (default: LLM_PROVIDER or config.toml)",
     )
     parser.add_argument("--model", help="LLM model name (default: LLM_MODEL or the provider's default)")
     args = parser.parse_args()

@@ -18,6 +18,7 @@ from extractors import (
     ExtractionError,
     GeminiTipExtractor,
     OpenAITipExtractor,
+    OllamaTipExtractor,
     TradeTip,
 )
 
@@ -29,12 +30,12 @@ TIP = TradeTip.model_validate_json(TIP_JSON)
 class ProviderTests(unittest.TestCase):
     CLEAN = {
         "LLM_PROVIDER": "", "LLM_MODEL": "",
-        "OPENAI_MODEL": "", "ANTHROPIC_MODEL": "", "GEMINI_MODEL": "",
+        "OPENAI_MODEL": "", "ANTHROPIC_MODEL": "", "GEMINI_MODEL": "", "OLLAMA_MODEL": "",
     }
 
     def test_settings_precedence_flag_then_provider_var_then_generic_then_default(self):
         with patch.dict(os.environ, self.CLEAN):
-            self.assertEqual(extractors.resolve_settings(), ("gemini", settings.default_model("gemini")))
+            self.assertEqual(extractors.resolve_settings(), ("ollama", settings.default_model("ollama")))
             self.assertEqual(extractors.resolve_settings("Anthropic")[0], "anthropic")
         with patch.dict(os.environ, {**self.CLEAN, "LLM_PROVIDER": "gemini", "LLM_MODEL": "generic"}):
             self.assertEqual(extractors.resolve_settings(), ("gemini", "generic"))
@@ -56,6 +57,29 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(extractors.resolve_settings("anthropic")[1], settings.default_model("anthropic"))
         with self.assertRaisesRegex(ValueError, "Unknown LLM provider"):
             extractors.resolve_settings("llama")
+
+    def test_ollama_uses_local_openai_compatible_structured_parse_without_api_key(self):
+        client = Mock()
+        client.chat.completions.parse.return_value.choices = [
+            Mock(message=Mock(refusal=None, parsed=TIP))
+        ]
+        with patch.dict(os.environ, {"OLLAMA_BASE_URL": "http://localhost:11434/v1"}):
+            extractor = OllamaTipExtractor("llama3.2:latest", client=client)
+        self.assertEqual(extractor.label, "ollama:llama3.2:latest")
+        self.assertEqual(extractor.extract(POST), TIP)
+        self.assertIsNone(extractors.missing_key("ollama"))
+        self.assertEqual(extractors.resolve_settings("ollama"), ("ollama", settings.default_model("ollama")))
+        arguments = client.chat.completions.parse.call_args.kwargs
+        self.assertIs(arguments["response_format"], TradeTip)
+        self.assertEqual(arguments["messages"][0]["content"], extractors.SYSTEM_PROMPT)
+        self.assertEqual(arguments["messages"][1]["content"], POST.text)
+        with patch("openai.OpenAI") as client_factory, patch.dict(
+            os.environ, {"OLLAMA_BASE_URL": "http://localhost:11434/v1"}
+        ):
+            OllamaTipExtractor("llama3.2:latest")
+        client_factory.assert_called_once_with(
+            base_url="http://localhost:11434/v1", api_key="ollama", timeout=extractors.DEFAULT_TIMEOUT
+        )
 
     def test_missing_key_reports_the_variables_to_set(self):
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "", "GEMINI_API_KEY": "", "GOOGLE_API_KEY": "k"}):

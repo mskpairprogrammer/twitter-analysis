@@ -18,6 +18,7 @@ import streamlit as st
 import analytics
 import medallion
 import settings
+import trade_ideas_ui
 
 DB_PATH = settings.database_path()
 PREFS_PATH = settings.resolve_path(os.getenv("DASHBOARD_PREFS", "").strip() or "dashboard_prefs.json")
@@ -261,16 +262,17 @@ def kpis(start: str, end: str, label: str) -> None:
     columns[4].metric("Bearish", int(totals.bearish))
 
 
-def build_sentiment_chart(top: pd.DataFrame) -> alt.Chart:
+def build_sentiment_chart(top: pd.DataFrame, *, neutral_label: str = "neutral") -> alt.Chart:
     """Horizontal stacked sentiment bar chart with click-to-select bars."""
-    sentiment_order = list(SENTIMENT_COLORS)
+    sentiment_order = ["bullish", "bearish", neutral_label]
     order_map = {name: idx for idx, name in enumerate(sentiment_order)}
     melted = top.melt(
         id_vars=["ticker", "tips"],
-        value_vars=sentiment_order,
+        value_vars=list(SENTIMENT_COLORS),
         var_name="sentiment",
         value_name="count",
     )
+    melted["sentiment"] = melted["sentiment"].replace({"neutral": neutral_label})
     nonzero = melted[melted["count"] > 0]
     if not nonzero.empty:
         melted = nonzero
@@ -539,11 +541,13 @@ def main() -> None:
     prepare_database()
     start, end, label = choose_period()
     kpis(start, end, label)
-    gold, trends, silver, bronze, runs = st.tabs(
-        ["🥇 Gold · insights", "📊 Trends", "🥈 Silver · parsed tips", "🥉 Bronze · raw posts", "⚙️ Runs"]
+    gold, ideas, trends, silver, bronze, runs = st.tabs(
+        ["🥇 Gold · insights", "💡 Top ideas", "📊 Trends", "🥈 Silver · parsed tips", "🥉 Bronze · raw posts", "⚙️ Runs"]
     )
     with gold:
         gold_tab(start, end)
+    with ideas:
+        trade_ideas_ui.trade_ideas_tab(start, end, source="x", path=db_path(), render_table=render_table)
     with trends:
         trends_tab(start, end)
     with silver:

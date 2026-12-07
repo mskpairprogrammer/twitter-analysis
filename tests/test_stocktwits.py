@@ -2,8 +2,11 @@ import asyncio
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -16,11 +19,15 @@ import pandas as pd
 from mcp import MCPError
 from streamlit.testing.v1 import AppTest
 
+import combined_rankings
 import dashboard
 import medallion
+import stocktwits_analysis
 import stocktwits_client
+import stocktwits_rankings
 import stocktwits_store
 import stocktwits_ui
+from extractors import ExtractionError, TradeTip
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -65,6 +72,12 @@ def patched_run(session):
     return patch.object(stocktwits_client, "run", lambda work, **kw: asyncio.run(work(session)))
 
 
+def threaded_worker_process(path, job_id):
+    worker = threading.Thread(target=stocktwits_analysis._run, args=(path, job_id), daemon=True)
+    worker.start()
+    return worker
+
+
 class StoreTests(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(":memory:")
@@ -88,6 +101,107 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(stocktwits_store.save_messages(self.db, rows), 1)
         self.assertEqual(stocktwits_store.save_messages(self.db, rows), 0)
 
+    def test_analyze_pending_messages_persists_results_and_retries_per_post_errors(self):
+        fetched = "2026-12-01T16:00:00+00:00"
+        stocktwits_store.save_messages(
+            self.db,
+            [
+                stocktwits_store.parse_message(raw_message(1, body="Bullish setup"), fetched),
+                stocktwits_store.parse_message(raw_message(2, body="Bad model output"), fetched),
+            ],
+        )
+
+        class FakeExtractor:
+            label = "ollama:test"
+
+            def extract(self, post):
+                if post.id == "2":
+                    raise ExtractionError("invalid output", per_post=True)
+                return TradeTip(
+                    is_trading_tip=True,
+                    ticker="$spy",
+                    sentiment="bullish",
+                    entry_or_level="above 600",
+                    thesis="breakout setup",
+                )
+
+        result = stocktwits_store.analyze_pending_messages(self.db, extractor=FakeExtractor())
+        self.assertEqual((result.analyzed, result.actionable, result.failed), (1, 1, 1))
+        saved = self.db.execute(
+            "SELECT is_trading_tip, model FROM st_message_analysis WHERE message_id = 1"
+        ).fetchone()
+        self.assertEqual(saved, (1, "ollama:test"))
+        self.assertEqual(stocktwits_store.pending_analysis_count(self.db), 1)
+
+        class OfflineExtractor:
+            label = "ollama:test"
+
+            def extract(self, _):
+                raise ExtractionError("Ollama is unavailable", retryable=True)
+
+        with self.assertRaisesRegex(ExtractionError, "unavailable"):
+            stocktwits_store.analyze_pending_messages(self.db, extractor=OfflineExtractor())
+        self.assertEqual(stocktwits_store.pending_analysis_count(self.db), 1)
+
+        class MissingModelExtractor:
+            label = "ollama:test"
+
+            def extract(self, _):
+                raise ExtractionError("model not found")
+
+        with self.assertRaisesRegex(ExtractionError, "model not found"):
+            stocktwits_store.analyze_pending_messages(self.db, extractor=MissingModelExtractor())
+        self.assertEqual(stocktwits_store.pending_analysis_count(self.db), 1)
+
+        class RetryExtractor:
+            label = "ollama:test"
+
+            def extract(self, _):
+                return TradeTip(
+                    is_trading_tip=False,
+                    ticker=None,
+                    sentiment=None,
+                    entry_or_level=None,
+                    thesis=None,
+                )
+
+        retry = stocktwits_store.analyze_pending_messages(self.db, extractor=RetryExtractor())
+        self.assertEqual((retry.analyzed, retry.actionable, retry.failed), (1, 0, 0))
+        self.assertEqual(stocktwits_store.pending_analysis_count(self.db), 0)
+
+    def test_analyze_pending_messages_can_process_all_and_report_progress(self):
+        fetched = "2026-12-01T16:00:00+00:00"
+        stocktwits_store.save_messages(
+            self.db,
+            [
+                stocktwits_store.parse_message(raw_message(i), fetched)
+                for i in range(1, 13)
+            ],
+        )
+
+        class FakeExtractor:
+            label = "ollama:test"
+
+            def extract(self, _):
+                return TradeTip(
+                    is_trading_tip=False,
+                    ticker=None,
+                    sentiment=None,
+                    entry_or_level=None,
+                    thesis=None,
+                )
+
+        progress = []
+        result = stocktwits_store.analyze_pending_messages(
+            self.db,
+            limit=None,
+            extractor=FakeExtractor(),
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual((result.analyzed, result.actionable), (12, 0))
+        self.assertEqual(progress[0], (1, 12))
+        self.assertEqual(progress[-1], (12, 12))
+
     def test_gold_views_match_the_x_scraper_shape(self):
         fetched = "2026-12-01T16:00:00+00:00"
         rows = [
@@ -95,8 +209,15 @@ class StoreTests(unittest.TestCase):
             stocktwits_store.parse_message(raw_message(2, "bob", sentiment="Bearish"), fetched),
             stocktwits_store.parse_message(raw_message(3, "bob", sentiment="Bullish"), fetched),
             stocktwits_store.parse_message(raw_message(4, "bob", body="hello", symbols=[]), fetched),
+            stocktwits_store.parse_message(raw_message(5, "carol", "$SPY hype", sentiment="Bullish"), fetched),
         ]
         stocktwits_store.save_messages(self.db, rows)
+        self.db.executemany(
+            "INSERT INTO st_message_analysis (message_id, status, is_trading_tip, model) "
+            "VALUES (?, 'classified', ?, 'ollama:test')",
+            [(1, 1), (2, 1), (3, 1), (4, 0)],
+        )
+        self.db.commit()
         symbol = self.db.execute(
             "SELECT ticker, tips, authors, bullish, bearish, net_sentiment FROM gold_st_symbol_daily"
         ).fetchall()
@@ -104,7 +225,72 @@ class StoreTests(unittest.TestCase):
         author = self.db.execute(
             "SELECT author, posts_analyzed, tips, bullish, bearish FROM gold_st_author_daily ORDER BY author"
         ).fetchall()
-        self.assertEqual(author, [("alice", 1, 1, 1, 0), ("bob", 3, 2, 1, 1)])
+        self.assertEqual(author, [("alice", 1, 1, 1, 0), ("bob", 2, 2, 1, 1)])
+
+    def test_inferred_direction_is_source_preserving_and_symbol_specific(self):
+        fetched = "2026-12-01T16:00:00+00:00"
+        rows = [
+            raw_message(1),
+            raw_message(2, sentiment="Bearish"),
+            raw_message(3, symbols=["SPY", "NVDA"]),
+            raw_message(4),
+            raw_message(5),
+            raw_message(6),
+        ]
+        stocktwits_store.save_messages(self.db, [stocktwits_store.parse_message(row, fetched) for row in rows])
+
+        class FakeExtractor:
+            label = "ollama:test"
+
+            def extract(self, post):
+                return TradeTip(
+                    is_trading_tip=post.id != "6",
+                    ticker="OTHER" if post.id == "5" else "$spy",
+                    sentiment="neutral" if post.id == "4" else "bullish",
+                    entry_or_level=None,
+                    thesis=None,
+                )
+
+        stocktwits_store.analyze_pending_messages(self.db, limit=None, extractor=FakeExtractor())
+        self.assertEqual(
+            self.db.execute(
+                "SELECT message_id, inferred_ticker, inferred_sentiment FROM st_message_analysis ORDER BY message_id"
+            ).fetchall(),
+            [(1, "SPY", "Bullish"), (2, None, None), (3, "SPY", "Bullish"),
+             (4, None, None), (5, None, None), (6, None, None)],
+        )
+        self.assertEqual(self.db.execute("SELECT sentiment FROM st_messages WHERE message_id=2").fetchone(), ("Bearish",))
+        self.assertEqual(
+            self.db.execute(
+                "SELECT ticker, tips, bullish, bearish, neutral FROM gold_st_symbol_daily ORDER BY ticker"
+            ).fetchall(),
+            [("NVDA", 1, 0, 0, 1), ("SPY", 5, 2, 1, 2)],
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT message_id, effective_sentiment, sentiment_source FROM silver_st_messages "
+                "WHERE message_id IN (1, 2, 4) ORDER BY message_id"
+            ).fetchall(),
+            [(1, "Bullish", "Ollama"), (2, "Bearish", "Stocktwits"), (4, None, None)],
+        )
+
+    def test_silver_excludes_rejections_but_bronze_keeps_them(self):
+        fetched = "2026-12-01T16:00:00+00:00"
+        stocktwits_store.save_messages(
+            self.db, [stocktwits_store.parse_message(raw_message(i), fetched) for i in range(1, 5)]
+        )
+        self.db.executemany(
+            "INSERT INTO st_message_analysis (message_id, status, is_trading_tip, model) VALUES (?, ?, ?, ?)",
+            [(1, "classified", 1, "ollama:test"), (2, "classified", 0, "ollama:test"),
+             (3, "error", None, "ollama:test")],
+        )
+        self.db.commit()
+        self.assertEqual(
+            self.db.execute("SELECT message_id FROM silver_st_messages ORDER BY message_id").fetchall(),
+            [(1,), (3,), (4,)],
+        )
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM st_messages").fetchone()[0], 4)
+        self.assertEqual(self.db.execute("SELECT tips FROM gold_st_symbol_daily").fetchone()[0], 1)
 
     def test_parse_message_deduplicates_symbols_and_rejects_bad_id(self):
         row = stocktwits_store.parse_message(
@@ -122,6 +308,12 @@ class StoreTests(unittest.TestCase):
             stocktwits_store.parse_message(raw_message(11, "alice", sentiment="Bullish", symbols=[]), fetched),
         ]
         stocktwits_store.save_messages(self.db, rows)
+        self.db.executemany(
+            "INSERT INTO st_message_analysis (message_id, status, is_trading_tip, model) "
+            "VALUES (?, 'classified', 1, 'ollama:test')",
+            [(10,), (11,)],
+        )
+        self.db.commit()
         sym = self.db.execute("SELECT tips, bullish, bearish, neutral FROM gold_st_symbol_daily").fetchone()
         self.assertEqual(sym, (1, 0, 0, 1))
         author = self.db.execute(
@@ -145,8 +337,92 @@ class StoreTests(unittest.TestCase):
         stocktwits_store.ensure_schema(legacy)
         version = legacy.execute("SELECT value FROM st_meta WHERE key = 'schema_version'").fetchone()[0]
         self.assertEqual(int(version), stocktwits_store.ST_SCHEMA_VERSION)
+        tables = {row[0] for row in legacy.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        self.assertIn("st_message_analysis", tables)
         cols = [c[1] for c in legacy.execute("PRAGMA table_info(gold_st_author_daily)")]
         self.assertIn("bullish", cols)
+
+    def test_ensure_schema_rebuilds_gold_views_from_previous_version(self):
+        legacy = sqlite3.connect(":memory:")
+        self.addCleanup(legacy.close)
+        stocktwits_store.ensure_schema(legacy)
+        legacy.executescript(
+            "DROP VIEW gold_st_symbol_daily;"
+            "CREATE VIEW gold_st_symbol_daily AS SELECT 'stale' AS market_date;"
+            "DROP VIEW gold_st_author_daily;"
+            "CREATE VIEW gold_st_author_daily AS SELECT 'stale' AS market_date;"
+            "UPDATE st_meta SET value = '3' WHERE key = 'schema_version';"
+        )
+        fetched = "2026-12-01T16:00:00+00:00"
+        stocktwits_store.save_messages(
+            legacy,
+            [
+                stocktwits_store.parse_message(raw_message(1, "alice"), fetched),
+                stocktwits_store.parse_message(raw_message(2, "bob"), fetched),
+            ],
+        )
+        legacy.executemany(
+            "INSERT INTO st_message_analysis (message_id, status, is_trading_tip, model) "
+            "VALUES (?, 'classified', ?, 'ollama:test')",
+            [(1, 1), (2, 0)],
+        )
+        legacy.commit()
+
+        stocktwits_store.ensure_schema(legacy)
+        self.assertEqual(
+            legacy.execute("SELECT ticker, tips FROM gold_st_symbol_daily").fetchall(),
+            [("SPY", 1)],
+        )
+        self.assertEqual(
+            legacy.execute("SELECT author, posts_analyzed FROM gold_st_author_daily").fetchall(),
+            [("alice", 1)],
+        )
+        version = legacy.execute("SELECT value FROM st_meta WHERE key = 'schema_version'").fetchone()[0]
+        self.assertEqual(int(version), stocktwits_store.ST_SCHEMA_VERSION)
+
+    def test_migrates_v4_classifications_and_creates_silver_view(self):
+        self.db.executescript(
+            "DROP VIEW gold_st_symbol_daily; DROP VIEW gold_st_author_daily; DROP VIEW silver_st_messages;"
+            "ALTER TABLE st_message_analysis DROP COLUMN analyzed_at;"
+            "DROP TABLE st_analysis_queue; DROP TABLE st_analysis_jobs;"
+            "UPDATE st_meta SET value = '4' WHERE key = 'schema_version';"
+        )
+        stocktwits_store.save_messages(
+            self.db, [stocktwits_store.parse_message(raw_message(1), "2026-12-01T16:00:00+00:00")]
+        )
+        self.db.execute(
+            "INSERT INTO st_message_analysis (message_id, status, is_trading_tip, model) "
+            "VALUES (1, 'classified', 1, 'ollama:old')"
+        )
+        self.db.commit()
+        stocktwits_store.ensure_schema(self.db)
+        self.assertEqual(
+            self.db.execute("SELECT analysis_model, analyzed_at FROM silver_st_messages").fetchone(),
+            ("ollama:old", None),
+        )
+        self.assertEqual(self.db.execute("SELECT tips FROM gold_st_symbol_daily").fetchone(), (1,))
+
+    def test_migrates_v5_without_inventing_existing_sentiment(self):
+        self.db.executescript(
+            "DROP VIEW gold_st_symbol_daily; DROP VIEW gold_st_author_daily; DROP VIEW silver_st_messages;"
+            "ALTER TABLE st_message_analysis DROP COLUMN inferred_ticker;"
+            "ALTER TABLE st_message_analysis DROP COLUMN inferred_sentiment;"
+            "UPDATE st_meta SET value = '5' WHERE key = 'schema_version';"
+        )
+        stocktwits_store.save_messages(
+            self.db, [stocktwits_store.parse_message(raw_message(1), "2026-12-01T16:00:00+00:00")]
+        )
+        self.db.execute(
+            "INSERT INTO st_message_analysis (message_id, status, is_trading_tip, model) "
+            "VALUES (1, 'classified', 1, 'ollama:old')"
+        )
+        self.db.commit()
+        stocktwits_store.ensure_schema(self.db)
+        self.assertEqual(
+            self.db.execute("SELECT inferred_ticker, inferred_sentiment, effective_sentiment FROM silver_st_messages").fetchone(),
+            (None, None, None),
+        )
+        self.assertEqual(self.db.execute("SELECT neutral FROM gold_st_symbol_daily").fetchone(), (1,))
 
     def test_save_price_rejects_booleans_and_non_finite_values(self):
         now = "2026-12-01T16:00:00+00:00"
@@ -409,6 +685,18 @@ class ClientTests(unittest.TestCase):
 
 
 class UiHelperTests(unittest.TestCase):
+    def test_chart_labels_unresolved_stocktwits_sentiment_as_unknown(self):
+        frame = pd.DataFrame([{"ticker": "SPY", "tips": 2, "bullish": 1, "bearish": 0, "neutral": 1}])
+        chart = dashboard.build_sentiment_chart(frame, neutral_label="unknown").to_dict()
+        self.assertEqual(chart["encoding"]["color"]["scale"]["domain"], ["bullish", "bearish", "unknown"])
+
+    def test_symbol_sentiment_matches_chart_for_multi_symbol_posts(self):
+        row = pd.Series({"sentiment": None, "inferred_ticker": "SPY", "effective_sentiment": "Bullish"})
+        self.assertEqual(stocktwits_ui.sentiment_for_symbol(row, "SPY"), "bullish")
+        self.assertEqual(stocktwits_ui.sentiment_for_symbol(row, "NVDA"), "unknown")
+        row["sentiment"] = "Bearish"
+        self.assertEqual(stocktwits_ui.sentiment_for_symbol(row, "NVDA"), "bearish")
+
     def test_most_engaged_ranks_by_reactions_and_drops_ignored_posts(self):
         posts = [
             {"id": 1, "created_at": "2026-12-01T10:00:00Z"},
@@ -442,6 +730,616 @@ class UiHelperTests(unittest.TestCase):
             self.assertEqual(len(limited), 1)
             self.assertTrue(empty.empty)
 
+    def test_messages_for_actionable_only_excludes_unclassified_and_non_actionable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "st.db"
+            with closing(medallion.connect(db_path)) as db:
+                medallion.init_schema(db)
+                stocktwits_store.ensure_schema(db)
+                fetched = "2026-12-01T16:00:00+00:00"
+                stocktwits_store.save_messages(
+                    db,
+                    [
+                        stocktwits_store.parse_message(raw_message(i), fetched)
+                        for i in range(1, 4)
+                    ],
+                )
+                db.executemany(
+                    "INSERT INTO st_message_analysis (message_id, status, is_trading_tip, model) "
+                    "VALUES (?, 'classified', ?, 'ollama:test')",
+                    [(1, 1), (2, 0)],
+                )
+                db.commit()
+            dashboard.load.clear()
+            with patch.dict(os.environ, {"DB_PATH": str(db_path)}):
+                all_messages = stocktwits_ui.messages_for("0001-01-01", "9999-12-31")
+                actionable = stocktwits_ui.messages_for(
+                    "0001-01-01", "9999-12-31", actionable_only=True
+                )
+            self.assertEqual(len(all_messages), 2)
+            self.assertEqual(actionable.username.tolist(), ["alice"])
+            self.assertEqual(actionable.is_trading_tip.tolist(), [1])
+
+
+class RankingTests(unittest.TestCase):
+    def test_only_verbatim_evidence_contributes_to_score(self):
+        body = "$SPY long above 600, target 610, stop 595, breakout of resistance."
+        quotes = stocktwits_rankings.ReviewQuotes(
+            ticker_quote="$SPY", direction_quote="long", entry_quote="above 600",
+            target_quote="620", stop_quote="595", thesis_quote="breakout of resistance",
+        )
+        review = stocktwits_rankings.review_quotes(quotes, body)
+        self.assertEqual(review.score, 80)
+        self.assertIsNone(review.target)
+        self.assertEqual((review.entry, review.stop), ("above 600", "595"))
+        quotes.direction_quote = "to the moon"
+        self.assertIsNone(stocktwits_rankings.review_quotes(quotes, body).direction)
+
+    def test_trivial_whole_post_and_repeated_quotes_do_not_earn_points(self):
+        body = "Maybe AAPL goes up someday, who knows. Buyers shortly."
+        gamed = stocktwits_rankings.ReviewQuotes(
+            ticker_quote="AAPL", direction_quote=None, entry_quote=body,
+            target_quote="a", stop_quote="o", thesis_quote=body,
+        )
+        self.assertEqual(stocktwits_rankings.review_quotes(gamed, body).score, 0)
+        body = "$SPY long above 600, stop 595, breakout"
+        reused = stocktwits_rankings.ReviewQuotes(
+            ticker_quote="$SPY", direction_quote="long", entry_quote="above 600",
+            target_quote="above 600", stop_quote="stop 595", thesis_quote="Above 600",
+        )
+        review = stocktwits_rankings.review_quotes(reused, body)
+        self.assertEqual(review.score, 15 + 30 + 25)
+        self.assertIsNone(review.target)
+        self.assertIsNone(review.thesis)
+        no_numbers = stocktwits_rankings.ReviewQuotes(
+            ticker_quote=None, direction_quote=None, entry_quote=None,
+            target_quote="breakout", stop_quote="breakout", thesis_quote=None,
+        )
+        self.assertEqual(stocktwits_rankings.review_quotes(no_numbers, body).score, 0)
+
+    def _seed_ranking_db(self, directory: str, count: int = 3) -> Path:
+        db_path = Path(directory) / "st.db"
+        with closing(medallion.connect(db_path)) as db:
+            stocktwits_store.ensure_schema(db)
+            stocktwits_store.save_messages(
+                db, [stocktwits_store.parse_message(raw_message(i, body=f"trade {i}"), "2026-12-01T16:00:00+00:00")
+                     for i in range(1, count + 1)]
+            )
+            db.executemany(
+                "INSERT INTO st_message_analysis (message_id,status,is_trading_tip,model) "
+                "VALUES (?, 'classified', 1, 'ollama:test')", [(i,) for i in range(1, count + 1)]
+            )
+            db.commit()
+        return db_path
+
+    def test_unrecoverable_model_error_stops_review_and_keeps_saved_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = self._seed_ranking_db(directory)
+            broken = {2}
+            calls = []
+
+            class FakeReviewer:
+                def __init__(self, _model):
+                    pass
+
+                def review(self, body):
+                    number = int(body.split()[-1])
+                    calls.append(number)
+                    if number in broken:
+                        raise ExtractionError("Ollama is down", retryable=True)
+                    return stocktwits_rankings.Review(number, None, None, None, None, None, None)
+
+            def run_worker(path, job_id, **_kwargs):
+                stocktwits_rankings._run(path, job_id)
+
+            with patch.object(stocktwits_rankings, "LocalReviewer", FakeReviewer), patch.object(
+                stocktwits_analysis, "_spawn", side_effect=run_worker
+            ):
+                self.assertTrue(stocktwits_rankings.start(db_path, "2026-12-01", "2026-12-01"))
+                stopped = stocktwits_rankings.status(db_path)
+                self.assertEqual((stopped.state, stopped.total, stopped.completed), ("error", 3, 1))
+                self.assertIn("Ollama is down", stopped.error)
+                with closing(medallion.connect(db_path)) as db:
+                    db.execute("UPDATE st_messages SET body='trade 30' WHERE message_id=3")
+                    db.commit()
+                broken.clear()
+                self.assertTrue(stocktwits_rankings.start(db_path, "2026-12-01", "2026-12-01", resume=True))
+                final = stocktwits_rankings.status(db_path)
+                self.assertEqual((final.state, final.completed, final.failed), ("completed", 3, 0))
+                self.assertIn(30, calls)
+
+    def test_worker_that_lost_its_lease_writes_nothing_and_never_reports_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = self._seed_ranking_db(directory, count=2)
+
+            class TakenOverReviewer:
+                def __init__(self, _model):
+                    pass
+
+                def review(self, _body):
+                    with closing(medallion.connect(db_path)) as db:
+                        db.execute("UPDATE st_ranking_jobs SET status='error', error='superseded'")
+                        db.commit()
+                    return stocktwits_rankings.Review(50, None, None, None, None, None, None)
+
+            def run_worker(path, job_id, **_kwargs):
+                stocktwits_rankings._run(path, job_id)
+
+            with patch.object(stocktwits_rankings, "LocalReviewer", TakenOverReviewer), patch.object(
+                stocktwits_analysis, "_spawn", side_effect=run_worker
+            ):
+                self.assertTrue(stocktwits_rankings.start(db_path, "2026-12-01", "2026-12-01"))
+            final = stocktwits_rankings.status(db_path)
+            self.assertEqual((final.state, final.error, final.completed), ("error", "superseded", 0))
+
+    def test_ranking_refuses_remote_ollama_endpoint(self):
+        with patch.dict(os.environ, {"OLLAMA_BASE_URL": "https://example.com/v1"}):
+            with self.assertRaisesRegex(ValueError, "local Ollama"):
+                stocktwits_rankings.start(Path("unused.db"), "2026-12-01", "2026-12-02")
+
+    def test_incremental_reviews_reuse_only_matching_posts_for_both_sources(self):
+        for source in ("x", "stocktwits"):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "test.db"
+                with closing(medallion.connect(path)) as db:
+                    medallion.init_schema(db)
+                    stocktwits_store.ensure_schema(db)
+                    if source == "x":
+                        for i in range(1, 4):
+                            medallion.write_silver(
+                                db, tweet_id=str(i), author="a", url="u", text=f"trade {i}",
+                                is_trading_tip=True, ticker=None, sentiment=None, entry_or_level=None,
+                                thesis=None, model="m", posted_at="2026-12-01T16:00:00+00:00",
+                            )
+                    else:
+                        stocktwits_store.save_messages(
+                            db, [stocktwits_store.parse_message(raw_message(i, body=f"trade {i}"),
+                                 "2026-12-01T16:00:00+00:00") for i in range(1, 4)]
+                        )
+                        db.executemany(
+                            "INSERT INTO st_message_analysis (message_id,status,is_trading_tip,model) "
+                            "VALUES (?,'classified',1,'m')", [(i,) for i in range(1, 4)]
+                        )
+                        db.commit()
+                calls = []
+
+                class Reviewer:
+                    def __init__(self, _model):
+                        pass
+
+                    def review(self, body):
+                        calls.append(body)
+                        return stocktwits_rankings.Review(50, None, None, None, None, None, None)
+
+                def worker(db_path, job_id, **_kwargs):
+                    stocktwits_rankings._run(db_path, job_id, source=source)
+
+                with patch.object(stocktwits_rankings, "LocalReviewer", Reviewer), patch.object(
+                    stocktwits_analysis, "_spawn", side_effect=worker
+                ) as spawn, patch.object(
+                    stocktwits_rankings.extractors, "resolve_settings", return_value=("ollama", "model-a")
+                ) as resolve:
+                    self.assertTrue(stocktwits_rankings.start(path, "2026-12-01", "2026-12-01", source=source))
+                    self.assertEqual(len(calls), 3)
+                    self.assertTrue(stocktwits_rankings.start(path, "2026-11-30", "2026-12-02", source=source))
+                    status = stocktwits_rankings.status(path, source=source)
+                    self.assertEqual((status.state, status.total, status.reused), ("completed", 3, 3))
+                    self.assertEqual(len(calls), 3)
+                    self.assertEqual(spawn.call_count, 1)
+                    with closing(medallion.connect(path)) as db:
+                        if source == "x":
+                            db.execute("UPDATE silver_tips SET text='changed' WHERE tweet_id='2'")
+                        else:
+                            db.execute("UPDATE st_messages SET body='changed' WHERE message_id=2")
+                        db.commit()
+                    self.assertTrue(stocktwits_rankings.start(path, "2026-12-01", "2026-12-01", source=source))
+                    self.assertEqual(calls[-1], "changed")
+                    self.assertEqual(len(calls), 4)
+                    self.assertEqual(stocktwits_rankings.status(path, source=source).reused, 2)
+                    self.assertTrue(stocktwits_rankings.start(path, "2026-12-01", "2026-12-01", source=source, force=True))
+                    self.assertEqual(len(calls), 7)
+                    resolve.return_value = ("ollama", "model-b")
+                    self.assertTrue(stocktwits_rankings.start(path, "2026-12-01", "2026-12-01", source=source))
+                    self.assertEqual(len(calls), 10)
+                    with patch.object(stocktwits_rankings, "REVIEW_VERSION", "new-version"):
+                        self.assertTrue(stocktwits_rankings.start(path, "2026-12-01", "2026-12-01", source=source))
+                    self.assertEqual(len(calls), 13)
+                    with closing(medallion.connect(path)) as db:
+                        if source == "x":
+                            medallion.write_silver(
+                                db, tweet_id="4", author="a", url="u", text="trade 4",
+                                is_trading_tip=True, ticker=None, sentiment=None, entry_or_level=None,
+                                thesis=None, model="m", posted_at="2026-12-01T16:00:00+00:00",
+                            )
+                        else:
+                            stocktwits_store.save_messages(
+                                db, [stocktwits_store.parse_message(
+                                    raw_message(4, body="trade 4"), "2026-12-01T16:00:00+00:00"
+                                )]
+                            )
+                            db.execute(
+                                "INSERT INTO st_message_analysis (message_id,status,is_trading_tip,model) "
+                                "VALUES (4,'classified',1,'m')"
+                            )
+                            db.commit()
+                    self.assertTrue(stocktwits_rankings.start(path, "2026-12-01", "2026-12-01", source=source))
+                    self.assertEqual(calls[13:], ["trade 4"])
+                    self.assertEqual(stocktwits_rankings.status(path, source=source).reused, 3)
+
+    def test_post_changed_during_review_is_not_cached_and_can_be_retried(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self._seed_ranking_db(directory, count=1)
+            calls = []
+
+            class Reviewer:
+                def __init__(self, _model):
+                    pass
+
+                def review(self, body):
+                    calls.append(body)
+                    if len(calls) == 1:
+                        with closing(medallion.connect(path)) as db:
+                            db.execute("UPDATE st_messages SET body='changed' WHERE message_id=1")
+                            db.commit()
+                    return stocktwits_rankings.Review(50, None, None, None, None, None, None)
+
+            def worker(db_path, job_id, **_kwargs):
+                stocktwits_rankings._run(db_path, job_id)
+
+            with patch.object(stocktwits_rankings, "LocalReviewer", Reviewer), patch.object(
+                stocktwits_analysis, "_spawn", side_effect=worker
+            ):
+                self.assertTrue(stocktwits_rankings.start(path, "2026-12-01", "2026-12-01"))
+                self.assertEqual(stocktwits_rankings.status(path).failed, 1)
+                with closing(medallion.connect(path)) as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM st_ranking_cache").fetchone()[0], 0)
+                self.assertTrue(stocktwits_rankings.start(path, "2026-12-01", "2026-12-01", resume=True))
+                self.assertEqual(calls, ["trade 1", "changed"])
+                self.assertEqual(stocktwits_rankings.status(path).failed, 0)
+
+    def test_legacy_job_cannot_seed_cache_or_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self._seed_ranking_db(directory, count=1)
+            with closing(medallion.connect(path)) as db:
+                db.execute(
+                    "INSERT INTO st_ranking_jobs (job_id,start_date,end_date,model,status,started_at,heartbeat_at) "
+                    "VALUES ('old','2026-12-01','2026-12-01','model','error',?,?)",
+                    (time.time(), time.time()),
+                )
+                db.execute("INSERT INTO st_ranking_queue (job_id,message_id,status) VALUES ('old',1,'pending')")
+                db.commit()
+            with self.assertRaisesRegex(ValueError, "older version"):
+                stocktwits_rankings.start(path, "2026-12-01", "2026-12-01", resume=True)
+            with closing(medallion.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM st_ranking_cache").fetchone()[0], 0)
+
+    def test_older_database_gains_ranking_tables_without_losing_silver(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            stocktwits_store.ensure_schema(db)
+            stocktwits_store.save_messages(
+                db, [stocktwits_store.parse_message(raw_message(1), "2026-12-01T16:00:00+00:00")]
+            )
+            db.execute(
+                "INSERT INTO st_message_analysis (message_id,status,is_trading_tip,model) "
+                "VALUES (1,'classified',1,'ollama:test')"
+            )
+            db.executescript(
+                "DROP TABLE st_ranking_queue; DROP TABLE st_ranking_jobs;"
+                "UPDATE st_meta SET value='6' WHERE key='schema_version';"
+            )
+            stocktwits_store.ensure_schema(db)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM st_ranking_jobs").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM silver_st_messages").fetchone(), (1,))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM gold_st_symbol_daily").fetchone(), (1,))
+
+    def test_version_seven_database_gains_review_cache(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            stocktwits_store.ensure_schema(db)
+            db.executescript(
+                "DROP TABLE st_ranking_cache; DROP TABLE st_ranking_queue; DROP TABLE st_ranking_jobs;"
+                "CREATE TABLE st_ranking_jobs (job_id TEXT PRIMARY KEY, model TEXT);"
+                "CREATE TABLE st_ranking_queue (job_id TEXT, message_id INTEGER, status TEXT);"
+                "INSERT INTO st_ranking_jobs VALUES ('old','m');"
+                "UPDATE st_meta SET value='7' WHERE key='schema_version';"
+            )
+            stocktwits_store.ensure_schema(db)
+            self.assertIn("review_version", {r[1] for r in db.execute("PRAGMA table_info(st_ranking_jobs)")})
+            self.assertIn("reused", {r[1] for r in db.execute("PRAGMA table_info(st_ranking_queue)")})
+            self.assertEqual(db.execute("SELECT review_version FROM st_ranking_jobs").fetchone(), (None,))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM st_ranking_cache").fetchone(), (0,))
+
+    def test_worker_reviews_all_actionable_posts_and_resumes_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "st.db"
+            with closing(medallion.connect(db_path)) as db:
+                stocktwits_store.ensure_schema(db)
+                stocktwits_store.save_messages(
+                    db, [stocktwits_store.parse_message(raw_message(i, body=f"trade {i}"), "2026-12-01T16:00:00+00:00")
+                         for i in range(1, 15)]
+                )
+                db.executemany(
+                    "INSERT INTO st_message_analysis (message_id,status,is_trading_tip,model) VALUES (?, 'classified', ?, 'ollama:test')",
+                    [(i, 1 if i <= 12 else 0) for i in range(1, 14)],
+                )
+                db.commit()
+            calls = []
+            failing = {5}
+
+            class FakeReviewer:
+                def __init__(self, _model):
+                    pass
+
+                def review(self, body):
+                    number = int(body.split()[-1])
+                    calls.append(number)
+                    if number in failing:
+                        raise ExtractionError("invalid output", per_post=True)
+                    return stocktwits_rankings.Review(number, None, None, None, None, None, None)
+
+            def threaded_ranking(path, job_id, **_kwargs):
+                worker = threading.Thread(target=stocktwits_rankings._run, args=(path, job_id), daemon=True)
+                worker.start()
+                return worker
+
+            with patch.object(stocktwits_rankings, "LocalReviewer", FakeReviewer), patch.object(
+                stocktwits_analysis, "_spawn", side_effect=threaded_ranking
+            ):
+                self.assertTrue(stocktwits_rankings.start(db_path, "2026-12-01", "2026-12-01"))
+                deadline = time.monotonic() + 10
+                while stocktwits_rankings.status(db_path).state == "running" and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                first = stocktwits_rankings.status(db_path)
+                self.assertEqual((first.state, first.total, first.completed, first.failed), ("completed", 12, 12, 1))
+                self.assertEqual(set(calls), set(range(1, 13)))
+                failing.clear()
+                self.assertTrue(stocktwits_rankings.start(db_path, "2026-12-01", "2026-12-01", resume=True))
+                deadline = time.monotonic() + 10
+                while stocktwits_rankings.status(db_path).state == "running" and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                final = stocktwits_rankings.status(db_path)
+                self.assertEqual((final.state, final.total, final.failed), ("completed", 12, 0))
+                self.assertNotEqual(first.job_id, final.job_id)
+                self.assertEqual(calls.count(5), 2)
+                self.assertTrue(all(calls.count(i) == 1 for i in range(1, 13) if i != 5))
+
+    def test_resumed_review_is_not_owned_by_stale_worker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "st.db"
+            with closing(medallion.connect(db_path)) as db:
+                stocktwits_store.ensure_schema(db)
+                stocktwits_store.save_messages(
+                    db, [stocktwits_store.parse_message(raw_message(1), "2026-12-01T16:00:00+00:00")]
+                )
+                db.execute(
+                    "INSERT INTO st_ranking_jobs (job_id,start_date,end_date,model,review_version,status,started_at,heartbeat_at) "
+                    "VALUES ('old','2026-12-01','2026-12-01','local',?,'running',?,?)",
+                    (stocktwits_rankings.REVIEW_VERSION, time.time() - 100, time.time() - 100),
+                )
+                db.execute("INSERT INTO st_ranking_queue (job_id,message_id,status) VALUES ('old',1,'pending')")
+                db.commit()
+            with patch.object(stocktwits_analysis, "_spawn"):
+                self.assertTrue(stocktwits_rankings.start(db_path, "2026-12-01", "2026-12-01", resume=True))
+            stocktwits_analysis._finish(db_path, "old", "error", "late worker", table="st_ranking_jobs")
+            current = stocktwits_rankings.status(db_path)
+            self.assertNotEqual(current.job_id, "old")
+            self.assertEqual((current.state, current.total, current.completed), ("running", 1, 0))
+
+    def test_ranking_worker_outlives_the_starting_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db_path, entered, release = root / "st.db", root / "entered", root / "release"
+            with closing(medallion.connect(db_path)) as db:
+                stocktwits_store.ensure_schema(db)
+                stocktwits_store.save_messages(
+                    db, [stocktwits_store.parse_message(raw_message(1), "2026-12-01T16:00:00+00:00")]
+                )
+                db.execute(
+                    "INSERT INTO st_message_analysis (message_id,status,is_trading_tip,model) "
+                    "VALUES (1,'classified',1,'ollama:test')"
+                )
+                db.commit()
+            (root / "sitecustomize.py").write_text(
+                "import os, time\n"
+                "from pathlib import Path\n"
+                "from types import SimpleNamespace as N\n"
+                "import extractors\n"
+                "class FakeExtractor:\n"
+                "    def __init__(self, model, client=None):\n"
+                "        self.client = N(chat=N(completions=N(parse=self.parse)))\n"
+                "    def parse(self, **kwargs):\n"
+                "        Path(os.environ['FAKE_ENTERED']).touch()\n"
+                "        deadline = time.monotonic() + 20\n"
+                "        while not Path(os.environ['FAKE_RELEASE']).exists():\n"
+                "            if time.monotonic() > deadline: raise RuntimeError('test release timed out')\n"
+                "            time.sleep(0.02)\n"
+                "        parsed = N(ticker_quote='$SPY', direction_quote=None, entry_quote=None, "
+                "target_quote=None, stop_quote=None, thesis_quote=None)\n"
+                "        return N(choices=[N(message=N(refusal=None, parsed=parsed))])\n"
+                "extractors.OllamaTipExtractor = FakeExtractor\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(root) + os.pathsep + str(ROOT)
+            env["FAKE_ENTERED"], env["FAKE_RELEASE"] = str(entered), str(release)
+            env["OLLAMA_BASE_URL"] = "http://localhost:11434/v1"
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-c",
+                     "import sys; from pathlib import Path; import stocktwits_rankings; "
+                     "assert stocktwits_rankings.start(Path(sys.argv[1]), '2026-12-01', '2026-12-01')",
+                     str(db_path)],
+                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                deadline = time.monotonic() + 15
+                while not entered.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(entered.exists(), stocktwits_rankings.status(db_path))
+                self.assertEqual(stocktwits_rankings.status(db_path).state, "running")
+                self.assertFalse(stocktwits_rankings.start(db_path, "2026-12-01", "2026-12-01"))
+                release.touch()
+                deadline = time.monotonic() + 15
+                while stocktwits_rankings.status(db_path).state == "running" and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(stocktwits_rankings.status(db_path).state, "completed")
+            finally:
+                release.touch()
+                deadline = time.monotonic() + 20
+                while stocktwits_rankings.status(db_path).state == "running" and time.monotonic() < deadline:
+                    time.sleep(0.05)
+
+
+class AnalysisWorkerTests(unittest.TestCase):
+    def test_worker_outlives_starting_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            db_path, entered, release = root / "st.db", root / "entered", root / "release"
+            with closing(medallion.connect(db_path)) as db:
+                stocktwits_store.ensure_schema(db)
+                stocktwits_store.save_messages(
+                    db, [stocktwits_store.parse_message(raw_message(1), "2026-12-01T16:00:00+00:00")]
+                )
+            (root / "sitecustomize.py").write_text(
+                "import os, time\n"
+                "from pathlib import Path\n"
+                "import extractors\n"
+                "class FakeExtractor:\n"
+                "    label = 'ollama:fake'\n"
+                "    def extract(self, post):\n"
+                "        Path(os.environ['FAKE_ENTERED']).touch()\n"
+                "        deadline = time.monotonic() + 20\n"
+                "        while not Path(os.environ['FAKE_RELEASE']).exists():\n"
+                "            if time.monotonic() > deadline: raise RuntimeError('test release timed out')\n"
+                "            time.sleep(0.02)\n"
+                "        return extractors.TradeTip(is_trading_tip=True, ticker='SPY', sentiment=None, "
+                "entry_or_level=None, thesis=None)\n"
+                "extractors.build_extractor = lambda *args: FakeExtractor()\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(root) + os.pathsep + str(ROOT)
+            env["FAKE_ENTERED"], env["FAKE_RELEASE"] = str(entered), str(release)
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-c",
+                     "import sys; from pathlib import Path; import stocktwits_analysis; "
+                     "assert stocktwits_analysis.start(Path(sys.argv[1]))", str(db_path)],
+                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                deadline = time.monotonic() + 15
+                while not entered.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(entered.exists(), stocktwits_analysis.status(db_path))
+                self.assertEqual(stocktwits_analysis.status(db_path).state, "running")
+                self.assertFalse(stocktwits_analysis.start(db_path))
+                release.touch()
+                deadline = time.monotonic() + 15
+                while stocktwits_analysis.status(db_path).state == "running" and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                state = stocktwits_analysis.status(db_path)
+                self.assertEqual((state.state, state.completed, state.total, state.actionable), ("completed", 1, 1, 1))
+            finally:
+                release.touch()
+                deadline = time.monotonic() + 20
+                while stocktwits_analysis.status(db_path).state == "running" and time.monotonic() < deadline:
+                    time.sleep(0.05)
+
+    def test_stale_job_can_be_resumed_without_losing_saved_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "st.db"
+            with closing(medallion.connect(db_path)) as db:
+                stocktwits_store.ensure_schema(db)
+                stocktwits_store.save_messages(
+                    db, [stocktwits_store.parse_message(raw_message(i), "2026-12-01T16:00:00+00:00")
+                         for i in (1, 2)]
+                )
+                db.execute(
+                    "INSERT INTO st_message_analysis (message_id, status, is_trading_tip, model) "
+                    "VALUES (1, 'classified', 1, 'ollama:test')"
+                )
+                db.execute(
+                    "INSERT INTO st_analysis_jobs (job_id, status, started_at, heartbeat_at) "
+                    "VALUES ('old', 'running', 1, 1)"
+                )
+                db.commit()
+            self.assertEqual(stocktwits_analysis.status(db_path).state, "error")
+            with patch.object(stocktwits_analysis, "_spawn"):
+                self.assertTrue(stocktwits_analysis.start(db_path))
+            with closing(medallion.connect(db_path)) as db:
+                self.assertEqual(db.execute("SELECT status FROM st_analysis_jobs WHERE job_id = 'old'").fetchone(), ("error",))
+                self.assertEqual(db.execute("SELECT message_id FROM st_analysis_queue").fetchall(), [(2,)])
+                self.assertEqual(db.execute("SELECT is_trading_tip FROM st_message_analysis WHERE message_id = 1").fetchone(), (1,))
+
+    def test_worker_survives_page_reruns_and_rejects_duplicate_starts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "st.db"
+            with closing(medallion.connect(db_path)) as db:
+                stocktwits_store.ensure_schema(db)
+                stocktwits_store.save_messages(
+                    db,
+                    [
+                        stocktwits_store.parse_message(raw_message(i), "2026-12-01T16:00:00+00:00")
+                        for i in range(1, 3)
+                    ],
+                )
+            entered = threading.Event()
+            release = threading.Event()
+            tip = TradeTip(
+                is_trading_tip=True, ticker="SPY", sentiment="bullish", entry_or_level=None, thesis=None
+            )
+
+            class BlockingExtractor:
+                label = "ollama:test"
+
+                def extract(self, _):
+                    entered.set()
+                    if not release.wait(10):
+                        raise RuntimeError("test timed out waiting for release")
+                    return tip
+
+            try:
+                with patch.object(stocktwits_store.extractors, "build_extractor", return_value=BlockingExtractor()), \
+                     patch.object(stocktwits_analysis, "_spawn", side_effect=threaded_worker_process):
+                    self.assertTrue(stocktwits_analysis.start(db_path))
+                    self.assertTrue(entered.wait(5))
+                    self.assertFalse(stocktwits_analysis.start(db_path))
+                    self.assertEqual(stocktwits_analysis.status(db_path).state, "running")
+                    release.set()
+                    deadline = time.monotonic() + 10
+                    while stocktwits_analysis.status(db_path).state == "running" and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                state = stocktwits_analysis.status(db_path)
+                self.assertEqual((state.state, state.completed, state.total, state.actionable), ("completed", 2, 2, 2))
+                with closing(medallion.connect(db_path)) as db:
+                    self.assertEqual(stocktwits_store.pending_analysis_count(db), 0)
+                    self.assertEqual(db.execute(
+                        "SELECT COUNT(*) FROM st_message_analysis WHERE inferred_ticker='SPY' AND inferred_sentiment='Bullish'"
+                    ).fetchone()[0], 2)
+            finally:
+                release.set()
+
+    def test_worker_reports_failures_and_leaves_messages_pending(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "st.db"
+            with closing(medallion.connect(db_path)) as db:
+                stocktwits_store.ensure_schema(db)
+                stocktwits_store.save_messages(
+                    db, [stocktwits_store.parse_message(raw_message(1), "2026-12-01T16:00:00+00:00")]
+                )
+            with patch.object(
+                stocktwits_store.extractors, "build_extractor", side_effect=RuntimeError("Ollama unavailable")
+            ), patch.object(stocktwits_analysis, "_spawn", side_effect=threaded_worker_process):
+                self.assertTrue(stocktwits_analysis.start(db_path))
+                deadline = time.monotonic() + 10
+                while stocktwits_analysis.status(db_path).state == "running" and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            state = stocktwits_analysis.status(db_path)
+            self.assertEqual(state.state, "error")
+            self.assertIn("Ollama unavailable", state.error)
+            with closing(medallion.connect(db_path)) as db:
+                self.assertEqual(stocktwits_store.pending_analysis_count(db), 1)
+
 
 class PageTests(unittest.TestCase):
     def _seed_db(self, directory: str) -> Path:
@@ -462,6 +1360,12 @@ class PageTests(unittest.TestCase):
                 ),
             ]
             stocktwits_store.save_messages(db, rows)
+            db.executemany(
+                "INSERT INTO st_message_analysis (message_id, status, is_trading_tip, model) "
+                "VALUES (?, 'classified', ?, 'ollama:test')",
+                [(1, 1), (2, 1), (3, 0)],
+            )
+            db.commit()
         return db_path
 
     def test_app_shell_runs_without_errors(self):
@@ -472,12 +1376,30 @@ class PageTests(unittest.TestCase):
                 at = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
             self.assertEqual(len(at.exception), 0, at.exception)
 
+    def test_combined_page_disables_consolidate_without_gemini_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "app.db"
+            with closing(medallion.connect(db_path)) as db:
+                medallion.init_schema(db)
+            dashboard.load.clear()
+            with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
+                combined_rankings.extractors, "missing_key", return_value="GEMINI_API_KEY"
+            ):
+                at = AppTest.from_file(str(ROOT / "combined_ideas.py")).run(timeout=30)
+            self.assertEqual(len(at.exception), 0, at.exception)
+            self.assertTrue(any("GEMINI_API_KEY" in warning.value for warning in at.warning))
+            button = next(b for b in at.button if b.label == "Consolidate with Gemini")
+            self.assertTrue(button.disabled)
+
     def test_feed_page_renders_with_custom_date_query_params(self):
         with tempfile.TemporaryDirectory() as directory:
             db_path = self._seed_db(directory)
             dashboard.load.clear()
             with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
                 stocktwits_client, "is_connected", return_value=True
+            ), patch.object(
+                dashboard, "trade_ideas_tab", create=True,
+                side_effect=AssertionError("Stocktwits must not depend on a cached dashboard tab"),
             ):
                 at = AppTest.from_file(str(ROOT / "stocktwits_pages" / "feed.py"))
                 at.query_params["start"] = "2026-12-01"
@@ -486,6 +1408,177 @@ class PageTests(unittest.TestCase):
             self.assertEqual(len(at.exception), 0, at.exception)
             self.assertEqual(at.metric[0].value, "2")  # only the two messages on 2026-12-01
             self.assertEqual(at.query_params["start"], "2026-12-01")
+
+    def test_bronze_filter_reviews_rejected_and_all_messages_in_date_range(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = self._seed_db(directory)
+            fetched = "2026-12-01T16:00:00+00:00"
+            with closing(medallion.connect(db_path)) as db:
+                stocktwits_store.save_messages(
+                    db,
+                    [
+                        stocktwits_store.parse_message(raw_message(4, "pending"), fetched),
+                        stocktwits_store.parse_message(raw_message(5, "failed"), fetched),
+                        stocktwits_store.parse_message(
+                            raw_message(6, "outside", created_at="2026-11-01T15:00:00Z"), fetched
+                        ),
+                    ],
+                )
+                db.executemany(
+                    "INSERT INTO st_message_analysis (message_id, status, is_trading_tip, model, error) "
+                    "VALUES (?, ?, ?, 'ollama:test', ?)",
+                    [(5, "error", None, "invalid response"), (6, "classified", 0, None)],
+                )
+                db.commit()
+            dashboard.load.clear()
+            with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
+                stocktwits_client, "is_connected", return_value=True
+            ):
+                at = AppTest.from_file(str(ROOT / "stocktwits_pages" / "feed.py"))
+                at.query_params["start"] = "2026-11-20"
+                at.query_params["end"] = "2026-12-01"
+                at.run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                rejected = next(table.value for table in at.dataframe if "classification" in table.value.columns)
+                self.assertEqual(rejected.username.tolist(), ["carol"])
+                self.assertEqual(rejected.classification.tolist(), ["Rejected"])
+                next(box for box in at.selectbox if box.label == "Bronze classification").select("All messages")
+                at.run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                all_messages = next(table.value for table in at.dataframe if "classification" in table.value.columns)
+                self.assertEqual(set(all_messages.username), {"alice", "bob", "carol", "pending", "failed"})
+                statuses = dict(zip(all_messages.username, all_messages.classification))
+                self.assertEqual(statuses["pending"], "Unclassified")
+                self.assertEqual(statuses["failed"], "Error")
+                self.assertEqual(statuses["alice"], "Actionable")
+                self.assertEqual(statuses["carol"], "Rejected")
+                self.assertEqual(all_messages.loc[all_messages.username == "failed", "analysis_error"].iloc[0], "invalid response")
+
+    def test_top_ideas_limit_is_adjustable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = self._seed_db(directory)
+            with closing(medallion.connect(db_path)) as db:
+                stocktwits_store.save_messages(
+                    db, [stocktwits_store.parse_message(raw_message(i, body=f"trade {i}"), "2026-12-01T16:00:00+00:00")
+                         for i in range(10, 65)]
+                )
+                db.execute(
+                    "INSERT INTO st_ranking_jobs (job_id,start_date,end_date,model,status,started_at,heartbeat_at) "
+                    "VALUES ('test','2026-12-01','2026-12-01','local','completed',?,?)",
+                    (time.time(), time.time()),
+                )
+                db.executemany(
+                    "INSERT INTO st_ranking_queue (job_id,message_id,status,score) VALUES ('test',?,'scored',?)",
+                    [(i, i) for i in range(10, 65)],
+                )
+                db.commit()
+            dashboard.load.clear()
+            with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
+                stocktwits_client, "is_connected", return_value=True
+            ):
+                at = AppTest.from_file(str(ROOT / "stocktwits_pages" / "feed.py"))
+                at.query_params["start"] = "2026-12-01"
+                at.query_params["end"] = "2026-12-01"
+                at.run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                ranked = next(table.value for table in at.dataframe if "score" in table.value.columns)
+                self.assertEqual(ranked.score.tolist(), list(range(64, 54, -1)))
+                self.assertTrue((ranked.entry == "Not extracted").all())
+                slider = next(s for s in at.slider if s.label == "Number of ideas")
+                self.assertEqual((slider.min, slider.max, slider.value), (1, 50, 10))
+                slider.set_value(50).run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                ranked = next(table.value for table in at.dataframe if "score" in table.value.columns)
+                self.assertEqual(ranked.score.tolist(), list(range(64, 14, -1)))
+                next(s for s in at.slider if s.label == "Number of ideas").set_value(1).run(timeout=30)
+                ranked = next(table.value for table in at.dataframe if "score" in table.value.columns)
+                self.assertEqual(ranked.score.tolist(), [64])
+
+    def test_feed_classifies_all_pending_after_button_click(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = self._seed_db(directory)
+            with closing(medallion.connect(db_path)) as db:
+                db.execute("DELETE FROM st_message_analysis")
+                db.commit()
+            dashboard.load.clear()
+            with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
+                stocktwits_client, "is_connected", return_value=True
+            ), patch.object(
+                stocktwits_analysis, "start", return_value=True,
+            ) as classify:
+                at = AppTest.from_file(str(ROOT / "stocktwits_pages" / "feed.py")).run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                button = next(button for button in at.button if button.label.startswith("Classify all"))
+                button.click().run(timeout=30)
+            self.assertEqual(len(at.exception), 0, at.exception)
+            classify.assert_called_once_with(db_path)
+
+    def test_finished_classification_triggers_one_full_page_refresh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = self._seed_db(directory)
+            dashboard.load.clear()
+            real_status = stocktwits_analysis.status
+            with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
+                stocktwits_client, "is_connected", return_value=True
+            ), patch.object(stocktwits_analysis, "status", side_effect=real_status) as status:
+                at = AppTest.from_file(str(ROOT / "stocktwits_pages" / "feed.py"))
+                at.session_state["st_analysis_status"] = stocktwits_analysis.AnalysisStatus(state="running", total=2)
+                at.query_params["start"] = "2026-12-01"
+                at.query_params["end"] = "2026-12-01"
+                at.run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                self.assertEqual(status.call_count, 2)  # the rerun happened exactly once
+                self.assertNotEqual(at.session_state["st_analysis_status"].state, "running")
+
+    def test_classification_continues_after_switching_pages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = self._seed_db(directory)
+            with closing(medallion.connect(db_path)) as db:
+                db.execute("DELETE FROM st_message_analysis")
+                db.commit()
+            entered = threading.Event()
+            release = threading.Event()
+
+            class BlockingExtractor:
+                label = "ollama:test"
+
+                def extract(self, _):
+                    entered.set()
+                    if not release.wait(10):
+                        raise RuntimeError("test timed out waiting for release")
+                    return TradeTip(
+                        is_trading_tip=True, ticker="SPY", sentiment=None, entry_or_level=None, thesis=None
+                    )
+
+            dashboard.load.clear()
+            try:
+                with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
+                    stocktwits_client, "is_connected", return_value=True
+                ) as connected, patch.object(
+                    stocktwits_store.extractors, "build_extractor", return_value=BlockingExtractor()
+                ), patch.object(stocktwits_analysis, "_spawn", side_effect=threaded_worker_process):
+                    at = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
+                    at.switch_page("stocktwits_pages/feed.py").run(timeout=30)
+                    self.assertEqual(len(at.exception), 0, at.exception)
+                    next(button for button in at.button if button.label.startswith("Classify all")).click()
+                    at.run(timeout=30)
+                    self.assertTrue(entered.wait(5))
+                    connected.return_value = False
+                    at.switch_page("stocktwits_pages/connection.py").run(timeout=30)
+                    self.assertEqual(len(at.exception), 0, at.exception)
+                    self.assertEqual(stocktwits_analysis.status(db_path).state, "running")
+                    release.set()
+                    deadline = time.monotonic() + 10
+                    while stocktwits_analysis.status(db_path).state == "running" and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    connected.return_value = True
+                    at.switch_page("stocktwits_pages/feed.py").run(timeout=30)
+                    self.assertEqual(len(at.exception), 0, at.exception)
+                    self.assertEqual(stocktwits_analysis.status(db_path).state, "completed")
+                    with closing(medallion.connect(db_path)) as db:
+                        self.assertEqual(stocktwits_store.pending_analysis_count(db), 0)
+            finally:
+                release.set()
 
     def test_pulse_page_handles_missing_bull_pct_price_and_post_username(self):
         pulse_payload = {

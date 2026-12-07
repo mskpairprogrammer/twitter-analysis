@@ -25,7 +25,11 @@ MESSAGE_COLUMNS = {
     "url": dashboard.LINK_COLUMN,
     "body": st.column_config.TextColumn(width="large"),
 }
-_MESSAGE_FIELDS = ["created_at", "username", "sentiment", "symbols", "body", "likes", "replies", "url"]
+_MESSAGE_FIELDS = [
+    "created_at", "username", "sentiment", "symbols", "body", "likes", "replies", "url",
+    "effective_sentiment", "sentiment_source", "inferred_ticker",
+    "is_trading_tip", "analysis_status", "analysis_model", "analysis_error",
+]
 
 
 def db_path() -> Path:
@@ -50,16 +54,55 @@ def most_engaged(posts: list[dict], limit: int = 15) -> list[dict]:
     return reacted[:limit]
 
 
+def _format_messages(frame: pd.DataFrame) -> pd.DataFrame:
+    timestamps = ["created_at"]
+    if "analyzed_at" in frame.columns:
+        timestamps.append("analyzed_at")
+    frame = analytics.format_timestamps(frame, timestamps, settings.display_timezone())
+    frame["symbols"] = frame.symbols.map(lambda raw: " ".join(f"${s}" for s in _symbols(raw)))
+    return frame
+
+
+def sentiment_for_symbol(row: pd.Series, symbol: str) -> str:
+    value = row["sentiment"]
+    if pd.isna(value) and pd.notna(row["inferred_ticker"]) and row["inferred_ticker"] == symbol:
+        value = row["effective_sentiment"]
+    if isinstance(value, str) and value in ("Bullish", "Bearish"):
+        return value.lower()
+    return "unknown"
+
+
+def bronze_messages_for(start: str, end: str, *, rejected_only: bool = False) -> pd.DataFrame:
+    """Raw messages and their classification, including posts excluded from Silver."""
+    sql = (
+        "SELECT m.created_at, m.username, m.sentiment, m.symbols, m.body, m.likes, m.replies, m.url, "
+        "CASE WHEN a.status = 'error' THEN 'Error' "
+        "WHEN a.status = 'classified' AND a.is_trading_tip = 1 THEN 'Actionable' "
+        "WHEN a.status = 'classified' AND a.is_trading_tip = 0 THEN 'Rejected' "
+        "ELSE 'Unclassified' END AS classification, "
+        "a.model AS analysis_model, a.analyzed_at, a.error AS analysis_error "
+        "FROM st_messages m LEFT JOIN st_message_analysis a ON a.message_id = m.message_id "
+        f"WHERE m.{BETWEEN} "
+    )
+    if rejected_only:
+        sql += "AND a.status = 'classified' AND a.is_trading_tip = 0 "
+    sql += "ORDER BY m.created_at DESC, m.message_id DESC"
+    return _format_messages(dashboard.query(sql, (start, end)))
+
+
 def messages_for(
     start: str,
     end: str,
     symbols: list[str] | None = None,
     *,
     limit: int | None = None,
+    actionable_only: bool = False,
 ) -> pd.DataFrame:
-    """Stored following-feed messages in a date range, optionally only those mentioning `symbols`."""
+    """Stored messages in a date range, optionally filtered by symbol or actionable analysis."""
     sql = (
-        "SELECT created_at, username, sentiment, symbols, body, likes, replies, url FROM st_messages "
+        "SELECT m.created_at, m.username, m.sentiment, m.symbols, m.body, m.likes, m.replies, m.url, "
+        "m.effective_sentiment, m.sentiment_source, m.inferred_ticker, "
+        "m.is_trading_tip, m.analysis_status, m.analysis_model, m.analysis_error FROM silver_st_messages m "
         f"WHERE {BETWEEN} "
     )
     params: tuple = (start, end)
@@ -68,16 +111,15 @@ def messages_for(
         if not normalized:
             return pd.DataFrame(columns=_MESSAGE_FIELDS)
         marks = ", ".join("?" for _ in normalized)
-        sql += f"AND EXISTS (SELECT 1 FROM json_each(st_messages.symbols) WHERE UPPER(value) IN ({marks})) "
+        sql += f"AND EXISTS (SELECT 1 FROM json_each(m.symbols) WHERE UPPER(value) IN ({marks})) "
         params += tuple(normalized)
-    sql += "ORDER BY message_id DESC"
+    if actionable_only:
+        sql += "AND m.analysis_status = 'classified' AND m.is_trading_tip = 1 "
+    sql += "ORDER BY m.message_id DESC"
     if limit is not None:
         sql += " LIMIT ?"
         params += (int(limit),)
-    frame = dashboard.query(sql, params)
-    frame = analytics.format_timestamps(frame, ("created_at",), settings.display_timezone())
-    frame["symbols"] = frame.symbols.map(lambda raw: " ".join(f"${s}" for s in _symbols(raw)))
-    return frame
+    return _format_messages(dashboard.query(sql, params))
 
 
 def prepare_database() -> None:

@@ -15,9 +15,11 @@ import analytics
 import dashboard
 import medallion
 import settings
+import stocktwits_analysis
 import stocktwits_client
 import stocktwits_store
 import stocktwits_ui as ui
+import trade_ideas_ui
 
 BETWEEN = ui.BETWEEN
 query = dashboard.query
@@ -62,9 +64,11 @@ def sync_bar() -> None:
 
 def kpis(start: str, end: str, label: str) -> None:
     totals = query(
-        "SELECT COUNT(*) AS messages, COUNT(DISTINCT username) AS authors, "
-        "COALESCE(SUM(sentiment = 'Bullish'), 0) AS bullish, "
-        f"COALESCE(SUM(sentiment = 'Bearish'), 0) AS bearish FROM st_messages WHERE {BETWEEN}",
+        "SELECT COUNT(*) AS messages, COUNT(DISTINCT m.username) AS authors, "
+        "COALESCE(SUM(m.effective_sentiment = 'Bullish'), 0) AS bullish, "
+        "COALESCE(SUM(m.effective_sentiment = 'Bearish'), 0) AS bearish "
+        "FROM silver_st_messages m "
+        f"WHERE m.analysis_status = 'classified' AND m.is_trading_tip = 1 AND m.{BETWEEN}",
         (start, end),
     ).iloc[0]
     symbols = query(
@@ -72,24 +76,16 @@ def kpis(start: str, end: str, label: str) -> None:
     ).symbols.iloc[0]
     st.caption(f"Showing: **{label}**")
     columns = st.columns(5)
-    columns[0].metric("💬 Messages", int(totals.messages))
+    columns[0].metric("💬 Actionable tips", int(totals.messages))
     columns[1].metric("Authors", int(totals.authors))
     columns[2].metric("Symbols", int(symbols))
     columns[3].metric("Bullish", int(totals.bullish))
     columns[4].metric("Bearish", int(totals.bearish))
 
 
-def _sentiment_bucket(value: object) -> str:
-    if value == "Bullish":
-        return "bullish"
-    if value == "Bearish":
-        return "bearish"
-    return "neutral"
-
-
 def show_bar_details(picked: list[tuple[str, str | None]], start: str, end: str) -> None:
     chosen = sorted({ticker for ticker, _ in picked})
-    details = messages_for(start, end, chosen)
+    details = messages_for(start, end, chosen, actionable_only=True)
     if len(picked) == 1:
         ticker, sentiment = picked[0]
         heading = f"Details · ${ticker}" + (f" ({sentiment})" if sentiment else "")
@@ -106,9 +102,8 @@ def show_bar_details(picked: list[tuple[str, str | None]], start: str, end: str)
         allowed = {(ticker.upper(), sentiment) for ticker, sentiment in picked if sentiment is not None}
         if allowed and not details.empty:
             def _matches(row: pd.Series) -> bool:
-                bucket = _sentiment_bucket(row["sentiment"])
                 row_symbols = {token.lstrip("$").upper() for token in str(row["symbols"]).split() if token}
-                return any((sym, bucket) in allowed for sym in row_symbols)
+                return any((sym, ui.sentiment_for_symbol(row, sym)) in allowed for sym in row_symbols)
 
             details = details[details.apply(_matches, axis=1)]
 
@@ -124,11 +119,15 @@ def show_bar_details(picked: list[tuple[str, str | None]], start: str, end: str)
 
 
 def gold_tab(start: str, end: str) -> None:
+    st.caption(
+        "Gold uses actionable Silver messages. Stocktwits labels take priority; "
+        "LLM-inferred direction may be wrong, and unclear direction is unknown."
+    )
     tickers = analytics.ticker_summary(
         query(f"SELECT * FROM gold_st_symbol_daily WHERE {BETWEEN}", (start, end))
     )
     if tickers.empty:
-        st.info("No messages with symbols in this period.")
+        st.info("No classified actionable messages with symbols in this period.")
         return
 
     st.subheader("Sentiment by symbol")
@@ -136,7 +135,8 @@ def gold_tab(start: str, end: str) -> None:
     top_n = st.slider("Top N symbols", min_value=1, max_value=total, value=min(15, total)) if total > 1 else total
     top = tickers.head(top_n)
     event = st.altair_chart(
-        dashboard.build_sentiment_chart(top), width="stretch", on_select="rerun", key="st_sentiment_by_symbol"
+        dashboard.build_sentiment_chart(top, neutral_label="unknown"),
+        width="stretch", on_select="rerun", key="st_sentiment_by_symbol"
     )
     picked = dashboard.parse_bar_selection(event)
     if picked:
@@ -150,8 +150,9 @@ def gold_tab(start: str, end: str) -> None:
         dashboard.render_table(
             "st_symbol_consensus",
             tickers,
-            caption="net sentiment = (bullish − bearish) / messages, from −1 to +1; untagged messages count as neutral",
+            caption="net sentiment = (bullish − bearish) / messages; unclear or untagged messages count as unknown",
             column_config={
+                "neutral": st.column_config.NumberColumn("unknown"),
                 "net_sentiment": st.column_config.ProgressColumn(
                     "net sentiment", min_value=-1.0, max_value=1.0, format="%.2f"
                 )
@@ -175,7 +176,7 @@ def gold_tab(start: str, end: str) -> None:
 def trends_tab(start: str, end: str) -> None:
     daily = query(f"SELECT * FROM gold_st_symbol_daily WHERE {BETWEEN}", (start, end))
     if daily.empty:
-        st.info("No messages with symbols in this period.")
+        st.info("No classified actionable messages with symbols in this period.")
         return
 
     st.subheader("Net sentiment over time")
@@ -207,24 +208,83 @@ def trends_tab(start: str, end: str) -> None:
         st.dataframe(moved, hide_index=True, width="stretch")
 
 
+@st.fragment(run_every=3)
+def classification_controls() -> None:
+    path = ui.db_path()
+    current = stocktwits_analysis.status(path)
+    previous = st.session_state.get("st_analysis_status")
+    if previous != current:
+        dashboard.load.clear()
+        st.session_state.st_analysis_status = current
+        # Tables outside this fragment only refresh on a full rerun, so do one when the worker stops.
+        if previous is not None and previous.state == "running" and current.state != "running":
+            st.rerun()
+    with closing(medallion.connect(path)) as database:
+        pending = stocktwits_store.pending_analysis_count(database)
+    classify_col, status_col = st.columns([1, 3])
+    if classify_col.button(
+        f"Classify all {pending:,} pending" if pending else "All messages classified",
+        disabled=not pending or current.state == "running",
+        help="Runs in a separate process using your configured Ollama endpoint, even if the app closes.",
+        key="st_classify_pending",
+    ):
+        try:
+            stocktwits_analysis.start(path)
+        except RuntimeError as error:
+            st.error(f"Could not start classification: {error}")
+        current = stocktwits_analysis.status(path)
+        st.rerun()
+    if current.state == "running":
+        status_col.info("Classification is running in the background; you can navigate away.")
+        if current.total:
+            st.progress(
+                current.completed / current.total,
+                text=f"Processed {current.completed:,} / {current.total:,}",
+            )
+        else:
+            st.caption("Preparing classification...")
+    elif current.state == "error":
+        status_col.error(f"Classification stopped: {current.error}. Saved results are retained; retry to resume.")
+    elif current.state == "completed":
+        status_col.success(
+            f"Processed {current.completed:,} messages: {current.actionable:,} actionable, "
+            f"{current.failed:,} failed. {pending:,} pending."
+        )
+    elif pending:
+        status_col.caption(f"{pending:,} messages need classification.")
+    else:
+        status_col.caption("No messages are waiting for classification.")
+
+
 def messages_tab(start: str, end: str) -> None:
-    frame = messages_for(start, end)
+    actionable_only = st.toggle("Actionable tips only", value=True, key="st_actionable_only")
+    st.caption("Silver excludes rejected posts; unclassified posts and errors remain available when the filter is off.")
+    classification_controls()
+    frame = messages_for(start, end, actionable_only=actionable_only)
     if frame.empty:
-        st.info("No messages in this period.")
-        return
+        st.info("No actionable tips in this period." if actionable_only else "No messages in this period.")
     left, middle, right = st.columns(3)
     authors = left.multiselect("Author", sorted(frame.username.unique()), key="st_filter_author")
     symbol = middle.text_input("Symbol contains", key="st_filter_symbol").strip().lstrip("$").upper()
-    sentiment = right.selectbox("Sentiment", ["Any", "Bullish", "Bearish", "Untagged"], key="st_filter_sentiment")
+    sentiment = right.selectbox("Sentiment", ["Any", "Bullish", "Bearish", "Unknown"], key="st_filter_sentiment")
     if authors:
         frame = frame[frame.username.isin(authors)]
     if symbol:
         frame = frame[frame.symbols.str.contains(symbol, regex=False)]
-    if sentiment == "Untagged":
-        frame = frame[frame.sentiment.isna()]
+    if sentiment == "Unknown":
+        frame = frame[frame.effective_sentiment.isna()]
     elif sentiment != "Any":
-        frame = frame[frame.sentiment == sentiment]
+        frame = frame[frame.effective_sentiment == sentiment]
     dashboard.render_table("st_messages", frame, caption=f"{len(frame)} messages", column_config=MESSAGE_COLUMNS)
+
+
+def bronze_tab(start: str, end: str) -> None:
+    st.caption("Original messages are retained here, including posts rejected from Silver.")
+    classification = st.selectbox("Bronze classification", ["Rejected", "All messages"], key="st_bronze_filter")
+    frame = ui.bronze_messages_for(start, end, rejected_only=classification == "Rejected")
+    if frame.empty:
+        st.info("No messages match this filter and date range.")
+    dashboard.render_table("st_bronze_messages", frame, caption=f"{len(frame)} messages", column_config=MESSAGE_COLUMNS)
 
 
 def prices_tab() -> None:
@@ -265,7 +325,7 @@ def main() -> None:
     st.title("💬 Stocktwits feed")
     st.caption(
         "Your Stocktwits following feed, pulled over MCP (no browser automation): "
-        "🥇 gold (symbol sentiment) → 🥈 silver (messages) → 💲 price snapshots. "
+        "🥉 bronze (raw messages) → 🥈 silver (messages) → 🥇 gold (symbol sentiment). "
         "Community sentiment is not financial advice."
     )
     ui.prepare_database()
@@ -273,15 +333,22 @@ def main() -> None:
     start, end, label = ui.choose_period()
     sync_bar()
     kpis(start, end, label)
-    gold, trends, silver, prices, syncs = st.tabs(
-        ["🥇 Gold · symbols", "📊 Trends", "🥈 Silver · messages", "💲 Prices", "⚙️ Syncs"]
+    gold, ideas, trends, silver, bronze, prices, syncs = st.tabs(
+        ["🥇 Gold · symbols", "💡 Top ideas", "📊 Trends", "🥈 Silver · messages",
+         "🥉 Bronze · messages", "💲 Prices", "⚙️ Syncs"]
     )
     with gold:
         gold_tab(start, end)
+    with ideas:
+        trade_ideas_ui.trade_ideas_tab(
+            start, end, source="stocktwits", path=ui.db_path(), render_table=dashboard.render_table
+        )
     with trends:
         trends_tab(start, end)
     with silver:
         messages_tab(start, end)
+    with bronze:
+        bronze_tab(start, end)
     with prices:
         prices_tab()
     with syncs:
