@@ -87,7 +87,7 @@ def bronze_messages_for(start: str, end: str, *, rejected_only: bool = False) ->
     if rejected_only:
         sql += "AND a.status = 'classified' AND a.is_trading_tip = 0 "
     sql += "ORDER BY m.created_at DESC, m.message_id DESC"
-    return _format_messages(dashboard.query(sql, (start, end)))
+    return dashboard.query(sql, (start, end), ts_cols=("created_at", "analyzed_at"), format_symbols=True)
 
 
 def messages_for(
@@ -119,7 +119,7 @@ def messages_for(
     if limit is not None:
         sql += " LIMIT ?"
         params += (int(limit),)
-    return _format_messages(dashboard.query(sql, params))
+    return dashboard.query(sql, params, ts_cols=("created_at",), format_symbols=True)
 
 
 def prepare_database() -> None:
@@ -164,15 +164,21 @@ def choose_period() -> tuple[str, str, str]:
     bounds = _data_date_bounds(today)
 
     if "st_period_preset" not in st.session_state:
-        params = {k: str(v) for k, v in st.query_params.items()}
-        initial_period, initial_custom = analytics.parse_query_params(params, today, earliest=bounds[0])
-        st.session_state.st_period_preset = initial_period
-        if initial_custom is not None:
-            st.session_state.st_created_from, st.session_state.st_created_to = initial_custom
-        else:
-            st.session_state.st_created_from, st.session_state.st_created_to = _preset_dates(
-                initial_period, today, bounds
+        saved_period = st.session_state.get("st_period_state")
+        if saved_period is not None:
+            st.session_state.st_period_preset, st.session_state.st_created_from, st.session_state.st_created_to = (
+                saved_period
             )
+        else:
+            params = {k: str(v) for k, v in st.query_params.items()}
+            initial_period, initial_custom = analytics.parse_query_params(params, today, earliest=bounds[0])
+            st.session_state.st_period_preset = initial_period
+            if initial_custom is not None:
+                st.session_state.st_created_from, st.session_state.st_created_to = initial_custom
+            else:
+                st.session_state.st_created_from, st.session_state.st_created_to = _preset_dates(
+                    initial_period, today, bounds
+                )
 
     def _on_preset_change() -> None:
         chosen = st.session_state.st_period_preset
@@ -218,4 +224,6 @@ def choose_period() -> tuple[str, str, str]:
         label = f"{start} → {end}"
     else:
         label = f"{period} ({start} → {end})"
+    st.session_state["st_period_state"] = (period, created_from, created_to)
+    st.session_state["st_date_window"] = {"start": start, "end": end, "label": label, "period": period}
     return start, end, label

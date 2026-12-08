@@ -192,12 +192,19 @@ def trends_tab(start: str, end: str) -> None:
             st.line_chart(pivot)
 
     st.subheader("What changed")
-    latest = query(
-        "SELECT MAX(market_date) AS latest FROM gold_st_symbol_daily WHERE market_date <= ?", (end,)
-    ).latest.iloc[0]
-    if latest is None or pd.isna(latest):
+    recent_days = query(
+        "SELECT DISTINCT market_date FROM gold_st_symbol_daily WHERE market_date <= ? "
+        "ORDER BY market_date DESC LIMIT 2",
+        (end,),
+    ).market_date.dropna().tolist()
+    if not recent_days:
         return
-    history = query("SELECT * FROM gold_st_symbol_daily WHERE market_date <= ?", (latest,))
+    latest = recent_days[0]
+    if len(recent_days) < 2:
+        st.info("Not enough history yet: movers compare against an earlier active day.")
+        return
+    marks = ", ".join("?" for _ in recent_days)
+    history = query(f"SELECT * FROM gold_st_symbol_daily WHERE market_date IN ({marks})", tuple(recent_days))
     moved, previous = analytics.movers(history, latest)
     if previous is None:
         st.info("Not enough history yet: movers compare against an earlier active day.")
@@ -209,16 +216,24 @@ def trends_tab(start: str, end: str) -> None:
 
 
 @st.fragment(run_every=3)
+def _poll_running_classification(path_str: str, seen_completed: int) -> None:
+    current = stocktwits_analysis.status(medallion.Path(path_str))
+    if current.state != "running" or current.completed != seen_completed:
+        st.rerun()
+
+
 def classification_controls() -> None:
     path = ui.db_path()
     current = stocktwits_analysis.status(path)
     previous = st.session_state.get("st_analysis_status")
-    if previous != current:
+    if previous is not None and previous != current:
         dashboard.load.clear()
         st.session_state.st_analysis_status = current
-        # Tables outside this fragment only refresh on a full rerun, so do one when the worker stops.
-        if previous is not None and previous.state == "running" and current.state != "running":
+        # Tables outside this section only refresh on a full rerun, so do one when the worker stops.
+        if previous.state == "running" and current.state != "running":
             st.rerun()
+    elif previous is None:
+        st.session_state.st_analysis_status = current
     with closing(medallion.connect(path)) as database:
         pending = stocktwits_store.pending_analysis_count(database)
     classify_col, status_col = st.columns([1, 3])
@@ -243,6 +258,7 @@ def classification_controls() -> None:
             )
         else:
             st.caption("Preparing classification...")
+        _poll_running_classification(str(path), current.completed)
     elif current.state == "error":
         status_col.error(f"Classification stopped: {current.error}. Saved results are retained; retry to resume.")
     elif current.state == "completed":

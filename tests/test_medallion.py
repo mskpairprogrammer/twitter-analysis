@@ -460,6 +460,195 @@ class CombinedRankingTests(unittest.TestCase):
             self.assertEqual(status.status, "error")
             self.assertIn("gemini down", status.error)
 
+    def test_consolidate_and_items_frame_filter_by_x_and_stocktwits_date_windows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                stocktwits_store.ensure_schema(db)
+                add_tip(db, "1", "@a", "OLDX", "bullish", "2026-11-27T15:00:00Z")
+                add_tip(db, "2", "@b", "NEWX", "bullish", "2026-11-29T15:00:00Z")
+                db.execute(
+                    "INSERT INTO x_ranking_jobs (job_id,start_date,end_date,model,status,started_at,heartbeat_at) "
+                    "VALUES ('xjob','2026-11-27','2026-11-29','m','completed',?,?)", (time.time(), time.time())
+                )
+                db.executemany(
+                    "INSERT INTO x_ranking_queue (job_id,message_id,status,score,ticker_quote,direction_quote) "
+                    "VALUES ('xjob',?,'scored',?,?,?)",
+                    [("1", 95, "OLDX", "long"), ("2", 85, "NEWX", "long")],
+                )
+                stocktwits_store.save_messages(
+                    db,
+                    [
+                        stocktwits_store.parse_message(
+                            raw_message(10, body="old st", created_at="2026-12-01T15:00:00Z"),
+                            "2026-12-01T16:00:00+00:00",
+                        ),
+                        stocktwits_store.parse_message(
+                            raw_message(11, body="new st", created_at="2026-12-03T15:00:00Z"),
+                            "2026-12-03T16:00:00+00:00",
+                        ),
+                    ],
+                )
+                db.execute(
+                    "INSERT INTO st_ranking_jobs (job_id,start_date,end_date,model,status,started_at,heartbeat_at) "
+                    "VALUES ('stjob','2026-12-01','2026-12-03','m','completed',?,?)", (time.time(), time.time())
+                )
+                db.executemany(
+                    "INSERT INTO st_ranking_queue (job_id,message_id,status,score,ticker_quote,direction_quote) "
+                    "VALUES ('stjob',?,'scored',?,?,?)",
+                    [(10, 90, "OLDST", "short"), (11, 80, "NEWST", "short")],
+                )
+                db.commit()
+
+            self.assertEqual(
+                stocktwits_rankings.scored_count(path, source="x", start_date="2026-11-29", end_date="2026-11-29"), 1
+            )
+            self.assertEqual(
+                stocktwits_rankings.scored_count(
+                    path, source="stocktwits", start_date="2026-12-03", end_date="2026-12-03"
+                ),
+                1,
+            )
+
+            seen_inputs = {}
+
+            class CapturingConsolidator:
+                def __init__(self, model, client=None):
+                    pass
+
+                def rank(self, x_ideas, st_ideas, limit):
+                    seen_inputs["x"] = [i["ticker"] for i in x_ideas]
+                    seen_inputs["st"] = [i["ticker"] for i in st_ideas]
+                    picks = []
+                    for idx in range(1, len(x_ideas) + 1):
+                        picks.append(combined_rankings.CombinedPick(source="x", index=idx, rationale="x pick"))
+                    for idx in range(1, len(st_ideas) + 1):
+                        picks.append(
+                            combined_rankings.CombinedPick(source="stocktwits", index=idx, rationale="st pick")
+                        )
+                    return picks
+
+            with patch.object(combined_rankings, "GeminiConsolidator", CapturingConsolidator), patch.object(
+                combined_rankings.extractors, "missing_key", return_value=None
+            ):
+                filtered_job = combined_rankings.consolidate(
+                    path,
+                    x_limit=10,
+                    st_limit=10,
+                    combined_limit=10,
+                    x_start="2026-11-29",
+                    x_end="2026-11-29",
+                    st_start="2026-12-03",
+                    st_end="2026-12-03",
+                )
+                self.assertEqual(seen_inputs, {"x": ["NEWX"], "st": ["NEWST"]})
+                status = combined_rankings.latest(path)
+                self.assertEqual(
+                    (status.job_id, status.x_start_date, status.x_end_date, status.st_start_date, status.st_end_date),
+                    (filtered_job, "2026-11-29", "2026-11-29", "2026-12-03", "2026-12-03"),
+                )
+
+                full_job = combined_rankings.consolidate(path, x_limit=10, st_limit=10, combined_limit=10)
+
+            filtered_df, total = combined_rankings.items_frame(
+                path,
+                full_job,
+                x_start="2026-11-29",
+                x_end="2026-11-29",
+                st_start="2026-12-01",
+                st_end="2026-12-01",
+            )
+            self.assertEqual(total, 4)
+            self.assertEqual(filtered_df["ticker"].tolist(), ["NEWX", "OLDST"])
+
+    def test_ensure_schema_migrates_legacy_combined_ranking_jobs_table(self):
+        legacy = sqlite3.connect(":memory:")
+        self.addCleanup(legacy.close)
+        legacy.execute(
+            "CREATE TABLE combined_ranking_jobs ("
+            "job_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, model TEXT NOT NULL, "
+            "x_job_id TEXT, st_job_id TEXT, x_count INTEGER NOT NULL, st_count INTEGER NOT NULL, "
+            "status TEXT NOT NULL, error TEXT)"
+        )
+        combined_rankings.ensure_schema(legacy)
+        cols = {row[1] for row in legacy.execute("PRAGMA table_info(combined_ranking_jobs)")}
+        self.assertTrue({"x_start_date", "x_end_date", "st_start_date", "st_end_date", "tickers"}.issubset(cols))
+
+    def test_consolidate_and_items_frame_filter_by_tickers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                stocktwits_store.ensure_schema(db)
+                add_tip(db, "1", "@a", "NVDA", "bullish", "2026-11-27T15:00:00Z")
+                add_tip(db, "2", "@b", "AAPL", "bullish", "2026-11-27T15:05:00Z")
+                db.execute(
+                    "INSERT INTO x_ranking_jobs (job_id,start_date,end_date,model,status,started_at,heartbeat_at) "
+                    "VALUES ('xjob','2026-11-27','2026-11-27','m','completed',?,?)", (time.time(), time.time())
+                )
+                db.executemany(
+                    "INSERT INTO x_ranking_queue (job_id,message_id,status,score,ticker_quote,direction_quote) "
+                    "VALUES ('xjob',?,'scored',?,?,?)",
+                    [("1", 95, "$NVDA", "long"), ("2", 85, "AAPL", "long")],
+                )
+                stocktwits_store.save_messages(
+                    db,
+                    [
+                        stocktwits_store.parse_message(
+                            raw_message(10, body="$NVDA breakout", symbols=["nvda"]), "2026-12-01T16:00:00+00:00"
+                        ),
+                        stocktwits_store.parse_message(
+                            raw_message(11, body="$SPY short", symbols=["spy"]), "2026-12-01T16:00:00+00:00"
+                        ),
+                    ],
+                )
+                db.execute(
+                    "INSERT INTO st_ranking_jobs (job_id,start_date,end_date,model,status,started_at,heartbeat_at) "
+                    "VALUES ('stjob','2026-12-01','2026-12-01','m','completed',?,?)", (time.time(), time.time())
+                )
+                db.executemany(
+                    "INSERT INTO st_ranking_queue (job_id,message_id,status,score,ticker_quote,direction_quote) "
+                    "VALUES ('stjob',?,'scored',?,?,?)",
+                    [(10, 90, "$NVDA", "long"), (11, 80, "$SPY", "short")],
+                )
+                db.commit()
+
+            self.assertEqual(stocktwits_rankings.available_tickers(path, source="x"), ["AAPL", "NVDA"])
+            self.assertEqual(stocktwits_rankings.available_tickers(path, source="stocktwits"), ["NVDA", "SPY"])
+            self.assertEqual(stocktwits_rankings.scored_count(path, source="x", tickers=["$nvda"]), 1)
+            self.assertEqual(stocktwits_rankings.scored_count(path, source="stocktwits", tickers=["nvda"]), 1)
+
+            seen_inputs = {}
+
+            class CapturingConsolidator:
+                def __init__(self, model, client=None):
+                    pass
+
+                def rank(self, x_ideas, st_ideas, limit):
+                    seen_inputs["x"] = [i["ticker"] for i in x_ideas]
+                    seen_inputs["st"] = [i["ticker"] for i in st_ideas]
+                    return [
+                        *[combined_rankings.CombinedPick(source="x", index=i, rationale="x") for i in range(1, len(x_ideas) + 1)],
+                        *[combined_rankings.CombinedPick(source="stocktwits", index=i, rationale="st") for i in range(1, len(st_ideas) + 1)],
+                    ]
+
+            with patch.object(combined_rankings, "GeminiConsolidator", CapturingConsolidator), patch.object(
+                combined_rankings.extractors, "missing_key", return_value=None
+            ):
+                filtered_job = combined_rankings.consolidate(
+                    path, x_limit=10, st_limit=10, combined_limit=10, tickers=["$nvda"]
+                )
+                self.assertEqual(seen_inputs, {"x": ["$NVDA"], "st": ["$NVDA"]})
+                self.assertEqual(combined_rankings.latest(path).tickers, "NVDA")
+
+                full_job = combined_rankings.consolidate(path, x_limit=10, st_limit=10, combined_limit=10)
+
+            self.assertEqual(combined_rankings.job_tickers(path, full_job), ["AAPL", "NVDA", "SPY"])
+            df, total = combined_rankings.items_frame(path, full_job, tickers=["spy", "$AAPL"])
+            self.assertEqual(total, 4)
+            self.assertEqual(df["ticker"].tolist(), ["AAPL", "$SPY"])
+
 
 class AnalyticsTests(unittest.TestCase):
     def test_resolve_range(self):
