@@ -28,7 +28,7 @@ import medallion
 import settings
 import stocktwits_client
 
-ST_SCHEMA_VERSION = 8
+ST_SCHEMA_VERSION = 9
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS st_meta (
@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS st_messages (
     raw          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_st_messages_date ON st_messages(market_date);
+CREATE INDEX IF NOT EXISTS idx_st_messages_date_id ON st_messages(market_date, message_id DESC);
 CREATE INDEX IF NOT EXISTS idx_st_messages_user ON st_messages(username, created_at);
 
 CREATE TABLE IF NOT EXISTS st_message_analysis (
@@ -68,7 +69,7 @@ CREATE TABLE IF NOT EXISTS st_message_analysis (
     inferred_ticker TEXT,
     inferred_sentiment TEXT CHECK (inferred_sentiment IN ('Bullish', 'Bearish') OR inferred_sentiment IS NULL)
 );
-CREATE INDEX IF NOT EXISTS idx_st_message_analysis_tip ON st_message_analysis(is_trading_tip);
+DROP INDEX IF EXISTS idx_st_message_analysis_tip;
 
 CREATE TABLE IF NOT EXISTS st_analysis_jobs (
     job_id       TEXT PRIMARY KEY,
@@ -113,6 +114,7 @@ CREATE TABLE IF NOT EXISTS st_ranking_queue (
     reused          INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (job_id, message_id)
 );
+CREATE INDEX IF NOT EXISTS idx_st_ranking_queue_top ON st_ranking_queue(job_id, status, score DESC, message_id DESC);
 CREATE TABLE IF NOT EXISTS st_ranking_cache (
     message_id      INTEGER NOT NULL,
     text_hash       TEXT NOT NULL,

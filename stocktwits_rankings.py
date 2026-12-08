@@ -226,6 +226,28 @@ def _validate_date_range(start_date: str | None, end_date: str | None) -> tuple[
     return start_date, end_date
 
 
+_VALID_TICKER = re.compile(r"^[A-Z0-9][A-Z0-9._-]{0,11}$")
+
+
+def _clean_single_ticker(value: object) -> str | None:
+    if not value:
+        return None
+    cleaned = str(value).strip().lstrip("$#").strip().upper()
+    return cleaned if _VALID_TICKER.fullmatch(cleaned) else None
+
+
+def _latest_job_id(db, source: Source) -> str | None:
+    jobs, _ = _TABLES[source]
+    row = db.execute(f"SELECT job_id FROM {jobs} ORDER BY started_at DESC LIMIT 1").fetchone()
+    return str(row[0]) if row else None
+
+
+def _is_narrow_window(bounds: tuple[str, str] | None) -> bool:
+    if bounds is None:
+        return False
+    return (date.fromisoformat(bounds[1]) - date.fromisoformat(bounds[0])).days <= 7
+
+
 def available_tickers(
     path: Path,
     *,
@@ -233,18 +255,18 @@ def available_tickers(
     start_date: str | None = None,
     end_date: str | None = None,
 ) -> list[str]:
-    """Return sorted normalized tickers present in scored ideas of the latest review job."""
+    """Return sorted clean tickers present in scored ideas of the latest review job."""
     bounds = _validate_date_range(start_date, end_date)
-    current = status(path, source=source)
-    if current.job_id is None:
-        return []
     _, queue = _TABLES[source]
     date_clause = " AND m.market_date BETWEEN ? AND ?" if bounds is not None else ""
-    params: list[object] = [current.job_id]
-    if bounds is not None:
-        params.extend(bounds)
     found: set[str] = set()
     with closing(medallion.connect(path)) as db:
+        job_id = _latest_job_id(db, source)
+        if job_id is None:
+            return []
+        params: list[object] = [job_id]
+        if bounds is not None:
+            params.extend(bounds)
         if source == "x":
             rows = db.execute(
                 f"SELECT q.ticker_quote, m.ticker FROM {queue} q "
@@ -254,28 +276,32 @@ def available_tickers(
             ).fetchall()
             for quote, fallback in rows:
                 for value in (quote, fallback):
-                    if value:
-                        cleaned = str(value).strip().lstrip("$").strip().upper()
-                        if cleaned:
-                            found.add(cleaned)
+                    cleaned = _clean_single_ticker(value)
+                    if cleaned:
+                        found.add(cleaned)
         else:
+            from_clause = (
+                f"FROM st_messages m CROSS JOIN {queue} q ON q.message_id=m.message_id"
+                if _is_narrow_window(bounds)
+                else f"FROM {queue} q JOIN st_messages m ON m.message_id=q.message_id"
+            )
             rows = db.execute(
-                f"SELECT q.ticker_quote, m.symbols FROM {queue} q "
-                f"JOIN st_messages m ON m.message_id=q.message_id "
+                f"SELECT q.ticker_quote, m.symbols {from_clause} "
                 f"WHERE q.job_id=? AND q.status='scored'{date_clause}",
                 params,
             ).fetchall()
             for quote, raw_symbols in rows:
-                if quote:
-                    cleaned = str(quote).strip().lstrip("$").strip().upper()
-                    if cleaned:
-                        found.add(cleaned)
+                cleaned = _clean_single_ticker(quote)
+                if cleaned:
+                    found.add(cleaned)
+                if not raw_symbols or raw_symbols == "[]":
+                    continue
                 try:
-                    symbols = json.loads(raw_symbols or "[]")
+                    symbols = json.loads(raw_symbols)
                 except (TypeError, ValueError):
                     symbols = []
                 for sym in symbols:
-                    cleaned = str(sym).strip().lstrip("$").strip().upper()
+                    cleaned = _clean_single_ticker(sym)
                     if cleaned:
                         found.add(cleaned)
     return sorted(found)
@@ -292,25 +318,26 @@ def scored_count(
     """Count scored ideas in the latest review job, optionally bounded by market_date and tickers."""
     bounds = _validate_date_range(start_date, end_date)
     normalized_tickers = _normalize_tickers(tickers)
-    current = status(path, source=source)
-    if current.job_id is None:
-        return 0
     _, queue = _TABLES[source]
-    join = (
-        "JOIN silver_tips m ON m.tweet_id=q.message_id"
-        if source == "x"
-        else "JOIN st_messages m ON m.message_id=q.message_id"
-    )
+    if source == "x":
+        from_clause = f"FROM {queue} q JOIN silver_tips m ON m.tweet_id=q.message_id"
+    elif _is_narrow_window(bounds):
+        from_clause = f"FROM st_messages m CROSS JOIN {queue} q ON q.message_id=m.message_id"
+    else:
+        from_clause = f"FROM {queue} q JOIN st_messages m ON m.message_id=q.message_id"
     where = "WHERE q.job_id=? AND q.status='scored'"
-    params: list[object] = [current.job_id]
-    if bounds is not None:
-        where += " AND m.market_date BETWEEN ? AND ?"
-        params.extend(bounds)
-    ticker_sql, ticker_params = _ticker_clause(source, normalized_tickers)
-    where += ticker_sql
-    params.extend(ticker_params)
     with closing(medallion.connect(path)) as db:
-        return int(db.execute(f"SELECT COUNT(*) FROM {queue} q {join} {where}", params).fetchone()[0])
+        job_id = _latest_job_id(db, source)
+        if job_id is None:
+            return 0
+        params: list[object] = [job_id]
+        if bounds is not None:
+            where += " AND m.market_date BETWEEN ? AND ?"
+            params.extend(bounds)
+        ticker_sql, ticker_params = _ticker_clause(source, normalized_tickers)
+        where += ticker_sql
+        params.extend(ticker_params)
+        return int(db.execute(f"SELECT COUNT(*) {from_clause} {where}", params).fetchone()[0])
 
 
 def top_ideas(

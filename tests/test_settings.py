@@ -31,6 +31,7 @@ class SettingsTests(unittest.TestCase):
         for provider in extractors.PROVIDERS:
             self.assertTrue(settings.default_model(provider), provider)
         self.assertIn(settings.get("llm.provider"), extractors.PROVIDERS)
+        self.assertTrue(settings.gemini_chat_models())
         for key in (
             "target_url", "max_scrolls", "channel", "headless", "feed_tab",
             "skip_reposts", "skip_reply_parents", "profile_dir", "database",

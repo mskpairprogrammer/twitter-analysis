@@ -54,6 +54,7 @@ def sync_bar() -> None:
             st.error(str(error))
             return
     dashboard.load.clear()
+    ui.clear_cache()
     st.session_state.st_flash = (
         f"Added {result.messages_added} messages from {result.pages} pages "
         f"and saved {result.prices_saved} price snapshots."
@@ -62,7 +63,7 @@ def sync_bar() -> None:
     st.rerun()
 
 
-def kpis(start: str, end: str, label: str) -> None:
+def kpis(start: str, end: str, label: str, gold_daily: pd.DataFrame | None = None) -> None:
     totals = query(
         "SELECT COUNT(*) AS messages, COUNT(DISTINCT m.username) AS authors, "
         "COALESCE(SUM(m.effective_sentiment = 'Bullish'), 0) AS bullish, "
@@ -71,14 +72,18 @@ def kpis(start: str, end: str, label: str) -> None:
         f"WHERE m.analysis_status = 'classified' AND m.is_trading_tip = 1 AND m.{BETWEEN}",
         (start, end),
     ).iloc[0]
-    symbols = query(
-        f"SELECT COUNT(DISTINCT ticker) AS symbols FROM gold_st_symbol_daily WHERE {BETWEEN}", (start, end)
-    ).symbols.iloc[0]
+    if gold_daily is not None:
+        symbols = int(gold_daily["ticker"].nunique()) if not gold_daily.empty else 0
+    else:
+        symbols = int(
+            query(f"SELECT COUNT(DISTINCT ticker) AS symbols FROM gold_st_symbol_daily WHERE {BETWEEN}", (start, end))
+            .symbols.iloc[0]
+        )
     st.caption(f"Showing: **{label}**")
     columns = st.columns(5)
     columns[0].metric("💬 Actionable tips", int(totals.messages))
     columns[1].metric("Authors", int(totals.authors))
-    columns[2].metric("Symbols", int(symbols))
+    columns[2].metric("Symbols", symbols)
     columns[3].metric("Bullish", int(totals.bullish))
     columns[4].metric("Bearish", int(totals.bearish))
 
@@ -109,7 +114,7 @@ def show_bar_details(picked: list[tuple[str, str | None]], start: str, end: str)
 
     dashboard.render_table(
         "st_bar_details",
-        details,
+        ui.with_author_links(details),
         caption=(
             f"{len(details)} matching message{'s' if len(details) != 1 else ''} · "
             "click empty chart space to clear"
@@ -118,14 +123,17 @@ def show_bar_details(picked: list[tuple[str, str | None]], start: str, end: str)
     )
 
 
-def gold_tab(start: str, end: str) -> None:
+def gold_tab(start: str, end: str, gold_daily: pd.DataFrame | None = None) -> None:
     st.caption(
         "Gold uses actionable Silver messages. Stocktwits labels take priority; "
         "LLM-inferred direction may be wrong, and unclear direction is unknown."
     )
-    tickers = analytics.ticker_summary(
-        query(f"SELECT * FROM gold_st_symbol_daily WHERE {BETWEEN}", (start, end))
+    daily = (
+        gold_daily
+        if gold_daily is not None
+        else query(f"SELECT * FROM gold_st_symbol_daily WHERE {BETWEEN}", (start, end))
     )
+    tickers = analytics.ticker_summary(daily)
     if tickers.empty:
         st.info("No classified actionable messages with symbols in this period.")
         return
@@ -165,16 +173,21 @@ def gold_tab(start: str, end: str) -> None:
         )
         dashboard.render_table(
             "st_author_activity",
-            authors,
+            ui.with_author_links(authors, "author"),
             caption="tips = messages that mention a symbol",
             column_config={
-                "tip_rate": st.column_config.ProgressColumn("tip rate", min_value=0.0, max_value=1.0, format="%.2f")
+                "author": st.column_config.LinkColumn("author", display_text=r"https://stocktwits\.com/(.+)"),
+                "tip_rate": st.column_config.ProgressColumn("tip rate", min_value=0.0, max_value=1.0, format="%.2f"),
             },
         )
 
 
-def trends_tab(start: str, end: str) -> None:
-    daily = query(f"SELECT * FROM gold_st_symbol_daily WHERE {BETWEEN}", (start, end))
+def trends_tab(start: str, end: str, gold_daily: pd.DataFrame | None = None) -> None:
+    daily = (
+        gold_daily
+        if gold_daily is not None
+        else query(f"SELECT * FROM gold_st_symbol_daily WHERE {BETWEEN}", (start, end))
+    )
     if daily.empty:
         st.info("No classified actionable messages with symbols in this period.")
         return
@@ -193,8 +206,11 @@ def trends_tab(start: str, end: str) -> None:
 
     st.subheader("What changed")
     recent_days = query(
-        "SELECT DISTINCT market_date FROM gold_st_symbol_daily WHERE market_date <= ? "
-        "ORDER BY market_date DESC LIMIT 2",
+        "SELECT DISTINCT m.market_date FROM st_messages m "
+        "JOIN st_message_analysis a ON a.message_id = m.message_id "
+        "WHERE m.market_date <= ? AND a.status = 'classified' AND a.is_trading_tip = 1 "
+        "AND m.symbols <> '[]' "
+        "ORDER BY m.market_date DESC LIMIT 2",
         (end,),
     ).market_date.dropna().tolist()
     if not recent_days:
@@ -228,14 +244,25 @@ def classification_controls() -> None:
     previous = st.session_state.get("st_analysis_status")
     if previous is not None and previous != current:
         dashboard.load.clear()
+        ui.clear_cache()
         st.session_state.st_analysis_status = current
         # Tables outside this section only refresh on a full rerun, so do one when the worker stops.
         if previous.state == "running" and current.state != "running":
             st.rerun()
     elif previous is None:
         st.session_state.st_analysis_status = current
-    with closing(medallion.connect(path)) as database:
-        pending = stocktwits_store.pending_analysis_count(database)
+    if current.state == "running":
+        with closing(medallion.connect(path)) as database:
+            pending = stocktwits_store.pending_analysis_count(database)
+    else:
+        pending = int(
+            dashboard.load(
+                str(path),
+                "SELECT COUNT(*) FROM st_messages m "
+                "LEFT JOIN st_message_analysis a ON a.message_id = m.message_id "
+                "WHERE a.message_id IS NULL OR a.status = 'error'",
+            ).iloc[0, 0]
+        )
     classify_col, status_col = st.columns([1, 3])
     if classify_col.button(
         f"Classify all {pending:,} pending" if pending else "All messages classified",
@@ -291,7 +318,9 @@ def messages_tab(start: str, end: str) -> None:
         frame = frame[frame.effective_sentiment.isna()]
     elif sentiment != "Any":
         frame = frame[frame.effective_sentiment == sentiment]
-    dashboard.render_table("st_messages", frame, caption=f"{len(frame)} messages", column_config=MESSAGE_COLUMNS)
+    dashboard.render_table(
+        "st_messages", ui.with_author_links(frame), caption=f"{len(frame)} messages", column_config=MESSAGE_COLUMNS
+    )
 
 
 def bronze_tab(start: str, end: str) -> None:
@@ -300,7 +329,12 @@ def bronze_tab(start: str, end: str) -> None:
     frame = ui.bronze_messages_for(start, end, rejected_only=classification == "Rejected")
     if frame.empty:
         st.info("No messages match this filter and date range.")
-    dashboard.render_table("st_bronze_messages", frame, caption=f"{len(frame)} messages", column_config=MESSAGE_COLUMNS)
+    dashboard.render_table(
+        "st_bronze_messages",
+        ui.with_author_links(frame),
+        caption=f"{len(frame)} messages",
+        column_config=MESSAGE_COLUMNS,
+    )
 
 
 def prices_tab() -> None:
@@ -348,19 +382,20 @@ def main() -> None:
     ui.require_connection()
     start, end, label = ui.choose_period()
     sync_bar()
-    kpis(start, end, label)
+    gold_daily = query(f"SELECT * FROM gold_st_symbol_daily WHERE {BETWEEN}", (start, end))
+    kpis(start, end, label, gold_daily)
     gold, ideas, trends, silver, bronze, prices, syncs = st.tabs(
         ["🥇 Gold · symbols", "💡 Top ideas", "📊 Trends", "🥈 Silver · messages",
          "🥉 Bronze · messages", "💲 Prices", "⚙️ Syncs"]
     )
     with gold:
-        gold_tab(start, end)
+        gold_tab(start, end, gold_daily)
     with ideas:
         trade_ideas_ui.trade_ideas_tab(
             start, end, source="stocktwits", path=ui.db_path(), render_table=dashboard.render_table
         )
     with trends:
-        trends_tab(start, end)
+        trends_tab(start, end, gold_daily)
     with silver:
         messages_tab(start, end)
     with bronze:

@@ -342,6 +342,22 @@ class StoreTests(unittest.TestCase):
         cols = [c[1] for c in legacy.execute("PRAGMA table_info(gold_st_author_daily)")]
         self.assertIn("bullish", cols)
 
+    def test_ensure_schema_drops_tip_index_and_adds_ranking_and_date_indexes(self):
+        legacy = sqlite3.connect(":memory:")
+        self.addCleanup(legacy.close)
+        stocktwits_store.ensure_schema(legacy)
+        legacy.executescript(
+            "CREATE INDEX idx_st_message_analysis_tip ON st_message_analysis(is_trading_tip);"
+            "DROP INDEX idx_st_ranking_queue_top;"
+            "DROP INDEX idx_st_messages_date_id;"
+            "UPDATE st_meta SET value = '8' WHERE key = 'schema_version';"
+        )
+        stocktwits_store.ensure_schema(legacy)
+        indexes = {row[0] for row in legacy.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+        self.assertNotIn("idx_st_message_analysis_tip", indexes)
+        self.assertIn("idx_st_ranking_queue_top", indexes)
+        self.assertIn("idx_st_messages_date_id", indexes)
+
     def test_ensure_schema_rebuilds_gold_views_from_previous_version(self):
         legacy = sqlite3.connect(":memory:")
         self.addCleanup(legacy.close)
@@ -1465,6 +1481,8 @@ class PageTests(unittest.TestCase):
             dashboard.load.clear()
             with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
                 combined_rankings.extractors, "missing_key", return_value=None
+            ), patch.object(
+                combined_rankings, "list_gemini_chat_models", return_value=["gemini-2.5-pro", "gemini-2.5-flash"]
             ):
                 at = AppTest.from_file(str(ROOT / "combined_ideas.py"))
                 at.session_state["x_date_window"] = {
@@ -1484,6 +1502,10 @@ class PageTests(unittest.TestCase):
                     ],
                 )
                 self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["NEWX", "NEWST"])
+                self.assertEqual(
+                    at.dataframe[0].value["author"].tolist(),
+                    ["https://x.com/bob", "https://stocktwits.com/dave"],
+                )
 
                 # Turning off the sidebar date filter restores all 4 consolidated items and full counts.
                 at.sidebar.checkbox[0].set_value(False).run(timeout=30)
@@ -1496,6 +1518,57 @@ class PageTests(unittest.TestCase):
                 self.assertEqual(len(at.exception), 0, at.exception)
                 self.assertEqual((at.metric[0].value, at.metric[1].value), ("1", "0"))
                 self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["NEWX"])
+                self.assertTrue(any("Sentiment by ticker" in h.value for h in at.subheader))
+
+    def test_combined_page_chat_sends_question_renders_reply_and_clears(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = self._seed_db(directory)
+            dashboard.load.clear()
+            captured = {}
+
+            def fake_chat_reply(
+                path, *, message, images=None, history=None, ideas_frame=None, sentiment_summary=None, model=None, **kw
+            ):
+                captured["message"] = message
+                captured["model"] = model
+                captured["sentiment_count"] = len(sentiment_summary) if sentiment_summary is not None else 0
+                return "Impact summary: **SPY** bullish ideas face downside risk.", model or "gemini-test"
+
+            fetch_calls: list[bool] = []
+
+            def fake_list_models(*, fetch_remote=False, **_kw):
+                fetch_calls.append(bool(fetch_remote))
+                if fetch_remote:
+                    return ["gemini-3.5-pro", "gemini-2.5-pro", "gemini-2.5-flash"]
+                return ["gemini-2.5-pro", "gemini-2.5-flash"]
+
+            with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
+                combined_rankings.extractors, "missing_key", return_value=None
+            ), patch.object(
+                combined_rankings, "list_gemini_chat_models", side_effect=fake_list_models
+            ), patch.object(combined_rankings, "chat_reply", side_effect=fake_chat_reply):
+                at = AppTest.from_file(str(ROOT / "combined_ideas.py")).run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                # Initial page load must NOT trigger a blocking live network model fetch.
+                self.assertEqual(fetch_calls, [False])
+                refresh_btn = next(b for b in at.button if b.key == "combined_chat_refresh_models")
+                refresh_btn.click().run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                self.assertIn(True, fetch_calls)
+                model_box = next(box for box in at.selectbox if box.label == "Gemini chat model")
+                self.assertIn("gemini-3.5-pro", model_box.options)
+                model_box.select("gemini-2.5-pro").run(timeout=30)
+                at.chat_input[0].set_value("What if SPY drops 10% on this fractal?").run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                self.assertEqual(captured["message"], "What if SPY drops 10% on this fractal?")
+                self.assertEqual(captured["model"], "gemini-2.5-pro")
+                self.assertEqual(len(at.chat_message), 2)
+                self.assertTrue(any("downside risk" in m.value for m in at.chat_message[1].markdown))
+
+                clear_btn = next(b for b in at.button if b.label == "Clear chat")
+                clear_btn.click().run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                self.assertEqual(len(at.chat_message), 0)
 
     def test_feed_page_renders_with_custom_date_query_params(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1546,19 +1619,25 @@ class PageTests(unittest.TestCase):
                 at.run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 rejected = next(table.value for table in at.dataframe if "classification" in table.value.columns)
-                self.assertEqual(rejected.username.tolist(), ["carol"])
+                self.assertEqual(rejected.username.tolist(), ["https://stocktwits.com/carol"])
                 self.assertEqual(rejected.classification.tolist(), ["Rejected"])
                 next(box for box in at.selectbox if box.label == "Bronze classification").select("All messages")
                 at.run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 all_messages = next(table.value for table in at.dataframe if "classification" in table.value.columns)
-                self.assertEqual(set(all_messages.username), {"alice", "bob", "carol", "pending", "failed"})
+                self.assertEqual(
+                    set(all_messages.username),
+                    {f"https://stocktwits.com/{u}" for u in ("alice", "bob", "carol", "pending", "failed")},
+                )
                 statuses = dict(zip(all_messages.username, all_messages.classification))
-                self.assertEqual(statuses["pending"], "Unclassified")
-                self.assertEqual(statuses["failed"], "Error")
-                self.assertEqual(statuses["alice"], "Actionable")
-                self.assertEqual(statuses["carol"], "Rejected")
-                self.assertEqual(all_messages.loc[all_messages.username == "failed", "analysis_error"].iloc[0], "invalid response")
+                self.assertEqual(statuses["https://stocktwits.com/pending"], "Unclassified")
+                self.assertEqual(statuses["https://stocktwits.com/failed"], "Error")
+                self.assertEqual(statuses["https://stocktwits.com/alice"], "Actionable")
+                self.assertEqual(statuses["https://stocktwits.com/carol"], "Rejected")
+                self.assertEqual(
+                    all_messages.loc[all_messages.username == "https://stocktwits.com/failed", "analysis_error"].iloc[0],
+                    "invalid response",
+                )
 
     def test_top_ideas_limit_is_adjustable(self):
         with tempfile.TemporaryDirectory() as directory:

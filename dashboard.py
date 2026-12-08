@@ -24,7 +24,19 @@ DB_PATH = settings.database_path()
 PREFS_PATH = settings.resolve_path(os.getenv("DASHBOARD_PREFS", "").strip() or "dashboard_prefs.json")
 SENTIMENT_COLORS = {"bullish": "#2ca02c", "bearish": "#d62728", "neutral": "#7f7f7f"}
 LINK_COLUMN = st.column_config.LinkColumn("post", display_text="open")
+X_AUTHOR_LINK = st.column_config.LinkColumn("author", display_text=r"https://x\.com/(.+)")
 BETWEEN = "market_date BETWEEN ? AND ?"
+
+
+def with_x_author_links(frame: pd.DataFrame, column: str = "author") -> pd.DataFrame:
+    if frame.empty or column not in frame.columns:
+        return frame
+    out = frame.copy()
+    out[column] = [
+        f"https://x.com/{h}" if (h := str(a or "").strip().lstrip("@")) else None
+        for a in out[column].tolist()
+    ]
+    return out
 
 
 _PREFS_CACHE: dict[Path, tuple[int, dict[str, list[str]]]] = {}
@@ -165,42 +177,26 @@ def db_path() -> Path:
     return settings.database_path()
 
 
-def _format_symbol_list(raw: object) -> str:
-    try:
-        items = json.loads(raw) if isinstance(raw, str) else []
-    except (TypeError, ValueError):
-        return ""
-    return " ".join(f"${s}" for s in items)
+@st.cache_data(ttl=30)
+def load(path: str, query: str, params: tuple = ()) -> pd.DataFrame:
+    with closing(medallion.connect(path)) as database:
+        return pd.read_sql_query(query, database, params=params)
+
+
+def query(sql: str, params: tuple = ()) -> pd.DataFrame:
+    return load(str(db_path()), sql, params)
 
 
 @st.cache_data(ttl=30)
-def load(
-    path: str,
-    query: str,
-    params: tuple = (),
-    *,
-    ts_cols: tuple[str, ...] = (),
-    tz_name: str = "",
-    format_symbols: bool = False,
-) -> pd.DataFrame:
+def _load_formatted_bronze(path: str, start: str, end: str, tz_name: str) -> pd.DataFrame:
     with closing(medallion.connect(path)) as database:
-        frame = pd.read_sql_query(query, database, params=params)
-    if ts_cols and tz_name:
-        frame = analytics.format_timestamps(frame, ts_cols, tz_name)
-    if format_symbols and "symbols" in frame.columns:
-        frame["symbols"] = [_format_symbol_list(raw) for raw in frame["symbols"].tolist()]
-    return frame
-
-
-def query(
-    sql: str,
-    params: tuple = (),
-    *,
-    ts_cols: tuple[str, ...] = (),
-    format_symbols: bool = False,
-) -> pd.DataFrame:
-    tz_name = settings.display_timezone() if ts_cols else ""
-    return load(str(db_path()), sql, params, ts_cols=ts_cols, tz_name=tz_name, format_symbols=format_symbols)
+        frame = pd.read_sql_query(
+            "SELECT market_date, posted_at, scraped_at, author, text, url, feed_url FROM bronze_tweets "
+            f"WHERE {BETWEEN} ORDER BY COALESCE(posted_at, scraped_at) DESC",
+            database,
+            params=(start, end),
+        )
+    return analytics.format_timestamps(frame, ("posted_at", "scraped_at"), tz_name)
 
 
 def prepare_database() -> None:
@@ -395,12 +391,13 @@ def show_bar_details(picked: list[tuple[str, str | None]], start: str, end: str)
 
     render_table(
         "bar_details",
-        details,
+        with_x_author_links(details),
         caption=(
             f"{len(details)} matching trading tip{'s' if len(details) != 1 else ''} · "
             "click empty chart space to clear"
         ),
         column_config={
+            "author": X_AUTHOR_LINK,
             "url": LINK_COLUMN,
             "thesis": st.column_config.TextColumn(width="large"),
             "text": st.column_config.TextColumn("post text", width="large"),
@@ -455,11 +452,12 @@ def gold_tab(start: str, end: str) -> None:
         )
         render_table(
             "author_activity",
-            authors,
+            with_x_author_links(authors),
             column_config={
+                "author": X_AUTHOR_LINK,
                 "tip_rate": st.column_config.ProgressColumn(
                     "tip rate", min_value=0.0, max_value=1.0, format="%.2f"
-                )
+                ),
             },
         )
 
@@ -537,19 +535,18 @@ def silver_tab(start: str, end: str) -> None:
 
     render_table(
         "silver_tips",
-        view.drop(columns=["is_trading_tip"]),
+        with_x_author_links(view.drop(columns=["is_trading_tip"])),
         caption=f"{len(view)} of {len(silver)} analyzed posts",
-        column_config={"url": LINK_COLUMN, "thesis": st.column_config.TextColumn(width="large")},
+        column_config={
+            "author": X_AUTHOR_LINK,
+            "url": LINK_COLUMN,
+            "thesis": st.column_config.TextColumn(width="large"),
+        },
     )
 
 
 def bronze_tab(start: str, end: str) -> None:
-    bronze = query(
-        "SELECT market_date, posted_at, scraped_at, author, text, url, feed_url FROM bronze_tweets "
-        f"WHERE {BETWEEN} ORDER BY COALESCE(posted_at, scraped_at) DESC",
-        (start, end),
-        ts_cols=("posted_at", "scraped_at"),
-    )
+    bronze = _load_formatted_bronze(str(db_path()), start, end, settings.display_timezone())
     if bronze.empty:
         st.info("No raw posts in this period.")
         return
@@ -562,9 +559,13 @@ def bronze_tab(start: str, end: str) -> None:
         bronze = bronze[mask]
     render_table(
         "bronze_tweets",
-        bronze,
+        with_x_author_links(bronze),
         caption=f"{len(bronze)} raw posts",
-        column_config={"url": LINK_COLUMN, "text": st.column_config.TextColumn(width="large")},
+        column_config={
+            "author": X_AUTHOR_LINK,
+            "url": LINK_COLUMN,
+            "text": st.column_config.TextColumn(width="large"),
+        },
     )
 
 
