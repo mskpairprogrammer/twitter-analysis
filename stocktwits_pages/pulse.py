@@ -112,7 +112,7 @@ def show_pulse(pulse: dict) -> None:
     else:
         dashboard.render_table(
             "st_pulse_followed",
-            followed,
+            ui.with_author_links(followed),
             caption=f"{len(followed)} most recent from accounts you follow (your synced feed)",
             column_config=ui.MESSAGE_COLUMNS,
         )
@@ -139,7 +139,7 @@ def show_pulse(pulse: dict) -> None:
             "url": [_post_url(p) for p in posts],
         }
     )
-    st.dataframe(table, hide_index=True, width="stretch", column_config=ui.MESSAGE_COLUMNS)
+    st.dataframe(ui.with_author_links(table), hide_index=True, width="stretch", column_config=ui.MESSAGE_COLUMNS)
 
 
 def main() -> None:

@@ -21,7 +21,9 @@ DB_PATH = settings.database_path()
 PERIOD_OPTIONS = analytics.PERIODS
 CONNECTION_PAGE = "stocktwits_pages/connection.py"
 BETWEEN = "market_date BETWEEN ? AND ?"
+ST_AUTHOR_LINK = st.column_config.LinkColumn("username", display_text=r"https://stocktwits\.com/(.+)")
 MESSAGE_COLUMNS = {
+    "username": ST_AUTHOR_LINK,
     "url": dashboard.LINK_COLUMN,
     "body": st.column_config.TextColumn(width="large"),
 }
@@ -32,11 +34,24 @@ _MESSAGE_FIELDS = [
 ]
 
 
+def with_author_links(frame: pd.DataFrame, column: str = "username") -> pd.DataFrame:
+    if frame.empty or column not in frame.columns:
+        return frame
+    out = frame.copy()
+    out[column] = [
+        f"https://stocktwits.com/{h}" if (h := str(a or "").strip().lstrip("@")) else None
+        for a in out[column].tolist()
+    ]
+    return out
+
+
 def db_path() -> Path:
     return settings.database_path()
 
 
 def _symbols(raw: str) -> list[str]:
+    if not raw or raw == "[]":
+        return []
     try:
         return [str(s) for s in json.loads(raw)]
     except (TypeError, ValueError):
@@ -54,13 +69,24 @@ def most_engaged(posts: list[dict], limit: int = 15) -> list[dict]:
     return reacted[:limit]
 
 
-def _format_messages(frame: pd.DataFrame) -> pd.DataFrame:
+def _format_messages(frame: pd.DataFrame, tz_name: str | None = None) -> pd.DataFrame:
     timestamps = ["created_at"]
     if "analyzed_at" in frame.columns:
         timestamps.append("analyzed_at")
-    frame = analytics.format_timestamps(frame, timestamps, settings.display_timezone())
-    frame["symbols"] = frame.symbols.map(lambda raw: " ".join(f"${s}" for s in _symbols(raw)))
+    frame = analytics.format_timestamps(frame, timestamps, tz_name or settings.display_timezone())
+    frame["symbols"] = [" ".join(f"${s}" for s in _symbols(raw)) for raw in frame["symbols"].tolist()]
     return frame
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _load_formatted_messages(path: str, sql: str, params: tuple, tz_name: str) -> pd.DataFrame:
+    with closing(medallion.connect(path)) as database:
+        frame = pd.read_sql_query(sql, database, params=params)
+    return _format_messages(frame, tz_name)
+
+
+def clear_cache() -> None:
+    _load_formatted_messages.clear()
 
 
 def sentiment_for_symbol(row: pd.Series, symbol: str) -> str:
@@ -87,7 +113,7 @@ def bronze_messages_for(start: str, end: str, *, rejected_only: bool = False) ->
     if rejected_only:
         sql += "AND a.status = 'classified' AND a.is_trading_tip = 0 "
     sql += "ORDER BY m.created_at DESC, m.message_id DESC"
-    return dashboard.query(sql, (start, end), ts_cols=("created_at", "analyzed_at"), format_symbols=True)
+    return _load_formatted_messages(str(db_path()), sql, (start, end), settings.display_timezone())
 
 
 def messages_for(
@@ -119,7 +145,7 @@ def messages_for(
     if limit is not None:
         sql += " LIMIT ?"
         params += (int(limit),)
-    return dashboard.query(sql, params, ts_cols=("created_at",), format_symbols=True)
+    return _load_formatted_messages(str(db_path()), sql, params, settings.display_timezone())
 
 
 def prepare_database() -> None:

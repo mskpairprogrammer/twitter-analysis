@@ -649,6 +649,298 @@ class CombinedRankingTests(unittest.TestCase):
             self.assertEqual(total, 4)
             self.assertEqual(df["ticker"].tolist(), ["AAPL", "$SPY"])
 
+    def test_combine_sentiment_daily_and_bar_details_blend_x_and_stocktwits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                stocktwits_store.ensure_schema(db)
+                add_tip(db, "1", "@alice", "NVDA", "bullish", "2026-12-01T15:00:00Z")
+                add_tip(db, "2", "@bob", "NVDA", "bearish", "2026-12-01T16:00:00Z")
+                add_tip(db, "3", "@carol", "TSLA", "bullish", "2026-12-01T17:00:00Z")
+                stocktwits_store.save_messages(
+                    db,
+                    [
+                        stocktwits_store.parse_message(
+                            raw_message(10, "st_bull", "$NVDA breakout", "2026-12-01T18:00:00Z", sentiment="Bullish", symbols=["NVDA"]),
+                            "2026-12-01T18:05:00+00:00",
+                        ),
+                        stocktwits_store.parse_message(
+                            raw_message(11, "st_bear", "$NVDA fade", "2026-12-01T19:00:00Z", sentiment="Bearish", symbols=["NVDA"]),
+                            "2026-12-01T19:05:00+00:00",
+                        ),
+                    ],
+                )
+                db.executemany(
+                    "INSERT INTO st_message_analysis (message_id,status,is_trading_tip,model) "
+                    "VALUES (?,'classified',1,'m')",
+                    [(10,), (11,)],
+                )
+                db.commit()
+                x_daily = pd.read_sql_query("SELECT * FROM gold_ticker_daily", db)
+                st_daily = pd.read_sql_query("SELECT * FROM gold_st_symbol_daily", db)
+
+            summary = combined_rankings.combine_sentiment_daily(x_daily, st_daily)
+            nvda = summary[summary["ticker"] == "NVDA"].iloc[0]
+            self.assertEqual((int(nvda.tips), int(nvda.bullish), int(nvda.bearish)), (4, 2, 2))
+
+            only_tsla = combined_rankings.combine_sentiment_daily(x_daily, st_daily, tickers=["$tsla"])
+            self.assertEqual(only_tsla["ticker"].tolist(), ["TSLA"])
+
+            bulls = combined_rankings.bar_details_frame(path, [("NVDA", "bullish")], show_all=False)
+            self.assertEqual(set(bulls["source"]), {"x", "stocktwits"})
+            self.assertEqual(len(bulls), 2)
+            all_nvda = combined_rankings.bar_details_frame(path, [("NVDA", "bullish")], show_all=True)
+            self.assertEqual(len(all_nvda), 4)
+
+    def test_chat_reply_includes_ideas_sentiment_prices_history_and_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                stocktwits_store.ensure_schema(db)
+                stocktwits_store.save_price(
+                    db, "NVDA", {"price": 130.87, "change": -1.2, "price_time": "2026-12-07T21:00:00Z"},
+                    "2026-12-07T21:05:00+00:00",
+                )
+
+            captured = {}
+
+            class FakeModels:
+                def generate_content(self, *, model, contents, config):
+                    captured["model"] = model
+                    captured["contents"] = contents
+                    captured["system_instruction"] = config.system_instruction
+                    return type("Resp", (), {"text": "## Impact\nNVDA long #1 is at risk."})()
+
+            fake_client = type("Client", (), {"models": FakeModels()})()
+            ideas = pd.DataFrame([{
+                "rank": 1, "source": "x", "ticker": "$NVDA", "direction": "long",
+                "entry": "130", "target": "145", "stop": "125", "score": 90,
+                "author": "@alice", "created_at": "2026-12-07 09:00:00 AM CST",
+                "thesis": "breakout", "rationale": "complete setup",
+            }])
+            sentiment = pd.DataFrame([{
+                "ticker": "NVDA", "tips": 10, "bullish": 7, "bearish": 3, "neutral": 0, "net_sentiment": 0.4,
+            }])
+            history = [{"role": "user", "text": "Earlier note"}, {"role": "assistant", "text": "Earlier reply"}]
+
+            with patch.object(combined_rankings.extractors, "missing_key", return_value=None), patch.object(
+                combined_rankings.extractors, "resolve_settings", return_value=("gemini", "gemini-test")
+            ):
+                reply, used_model = combined_rankings.chat_reply(
+                    path,
+                    message="Project NVDA from this fractal",
+                    images=[("image/png", b"\x89PNG\r\n\x1a\nfake")],
+                    history=history,
+                    ideas_frame=ideas,
+                    sentiment_summary=sentiment,
+                    client=fake_client,
+                )
+
+            self.assertEqual(used_model, "gemini-test")
+            self.assertIn("NVDA long #1", reply)
+            self.assertIn("$NVDA", captured["system_instruction"])
+            self.assertIn("130.87", captured["system_instruction"])
+            self.assertIn("net_sentiment=0.4", captured["system_instruction"])
+            self.assertEqual(len(captured["contents"]), 3)  # 2 history turns + 1 multimodal user turn
+            last_parts = captured["contents"][-1].parts
+            self.assertEqual(len(last_parts), 2)
+            self.assertEqual(last_parts[0].inline_data.mime_type, "image/png")
+            self.assertIn("Project NVDA", last_parts[1].text)
+
+            with patch.object(combined_rankings.extractors, "missing_key", return_value="GEMINI_API_KEY"):
+                with self.assertRaisesRegex(ValueError, "GEMINI_API_KEY"):
+                    combined_rankings.chat_reply(path, message="hello")
+
+    def test_chat_resolves_local_and_oembed_urls_and_enables_search_tools_with_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                stocktwits_store.ensure_schema(db)
+                add_tip(db, "111", "@localuser", "SPY", "bearish", "2026-12-07T15:00:00Z")
+                db.execute("UPDATE bronze_tweets SET text=? WHERE tweet_id='111'", ("SPY 2018 fractal target 625",))
+                stocktwits_store.save_messages(
+                    db,
+                    [
+                        stocktwits_store.parse_message(
+                            raw_message(222, "stuser", "$QQQ retesting 640 support", "2026-12-07T16:00:00Z"),
+                            "2026-12-07T16:05:00+00:00",
+                        )
+                    ],
+                )
+                db.commit()
+
+            tool_attempts = []
+            captured_sys = {}
+
+            class FallbackModels:
+                def generate_content(self, *, model, contents, config):
+                    tool_attempts.append(len(config.tools or []))
+                    if config.tools and len(config.tools) == 2:
+                        raise RuntimeError("400 INVALID_ARGUMENT: url_context unsupported")
+                    captured_sys["instruction"] = config.system_instruction
+                    return type("Resp", (), {"text": "Analyzed both links."})()
+
+            fake_client = type("Client", (), {"models": FallbackModels()})()
+            msg = (
+                "Compare https://x.com/localuser/status/111, "
+                "x.com/TheProfInvestor/status/2130030870887297231, "
+                "stocktwits.com/stuser/message/222, and https://example.com/macro-report"
+            )
+            with patch.object(combined_rankings.extractors, "missing_key", return_value=None), patch.object(
+                combined_rankings.extractors, "resolve_settings", return_value=("gemini", "gemini-test")
+            ), patch.object(
+                combined_rankings,
+                "_fetch_x_oembed",
+                return_value={
+                    "source": "x (public oEmbed)",
+                    "author": "TheProfInvestor",
+                    "url": "https://x.com/TheProfInvestor/status/2130030870887297231",
+                    "text": "2018 vs 2026 fractal breakdown on SPY/QQQ/NVDA",
+                },
+            ) as oembed_mock:
+                reply, _ = combined_rankings.chat_reply(path, message=msg, client=fake_client)
+
+            self.assertEqual(reply, "Analyzed both links.")
+            self.assertEqual(tool_attempts, [2, 1])  # fell back from [google_search, url_context] -> [google_search]
+            oembed_mock.assert_called_once_with("TheProfInvestor", "2130030870887297231")
+            self.assertIn("SPY 2018 fractal target 625", captured_sys["instruction"])
+            self.assertIn("2018 vs 2026 fractal breakdown", captured_sys["instruction"])
+            self.assertIn("$QQQ retesting 640 support", captured_sys["instruction"])
+
+    def test_chat_skips_url_context_for_x_only_links_and_falls_back_on_504_deadline(self):
+        attempts = []
+
+        class DeadlineModels:
+            def generate_content(self, *, model, contents, config):
+                attempts.append(len(config.tools or []))
+                if config.tools:
+                    raise RuntimeError("504 DEADLINE_EXCEEDED: Deadline expired before operation could complete.")
+                return type("Resp", (), {"text": "Completed without web tools."})()
+
+        chat = combined_rankings.GeminiChat("gemini-4-neon", client=type("Client", (), {"models": DeadlineModels()})())
+        reply = chat.reply("ctx", [], "Check https://x.com/alice/status/123", use_web_tools=True)
+        self.assertEqual(reply, "Completed without web tools.")
+        # Skipped url_context (1 tool = google_search only), then fell back to 0 tools on 504 DEADLINE_EXCEEDED.
+        self.assertEqual(attempts, [1, 0])
+
+    def test_chat_normalizes_non_alternating_history_and_skips_nan_prices(self):
+        captured = {}
+
+        class FakeModels:
+            def generate_content(self, *, model, contents, config):
+                captured["roles"] = [c.role for c in contents]
+                return type("Resp", (), {"text": "ok"})()
+
+        chat = combined_rankings.GeminiChat("gemini-test", client=type("Client", (), {"models": FakeModels()})())
+        # Starts with assistant turn and has consecutive user turns -> must collapse to alternating user/model/user.
+        history = [
+            {"role": "assistant", "text": "stale orphan"},
+            {"role": "user", "text": "first"},
+            {"role": "user", "text": "second"},
+            {"role": "assistant", "text": "reply"},
+        ]
+        self.assertEqual(chat.reply("ctx", history, "third", use_web_tools=False), "ok")
+        self.assertEqual(captured["roles"], ["user", "model", "user"])
+
+        prices = pd.DataFrame([
+            {"symbol": "BAD", "price": float("nan"), "change_pct": None, "quoted_at": None, "captured_at": "2026-12-07"},
+            {"symbol": "SPY", "price": 721.32, "change_pct": 0.5, "quoted_at": "2026-12-07", "captured_at": "2026-12-07"},
+        ])
+        ctx = combined_rankings.build_chat_context(None, None, prices)
+        self.assertNotIn("BAD", ctx)
+        self.assertIn("$721.32", ctx)
+
+    def test_list_gemini_chat_models_ranks_pro_first_and_filters_non_chat_models(self):
+        def fake_model(name, actions=("generateContent",)):
+            return type("Model", (), {"name": name, "supported_actions": list(actions)})()
+
+        class FakeModels:
+            def list(self):
+                return [
+                    fake_model("models/text-embedding-004", ("embedContent",)),
+                    fake_model("models/gemini-pro-latest"),
+                    fake_model("models/gemini-2.5-flash-tts"),
+                    fake_model("models/gemini-3.5-flash-lite"),
+                    fake_model("models/gemini-2.5-flash"),
+                    fake_model("models/gemini-2.5-pro"),
+                    fake_model("models/gemini-3.5-pro"),
+                    fake_model("models/imagen-3.0-generate-001"),
+                ]
+
+        fake_client = type("Client", (), {"models": FakeModels()})()
+        models = combined_rankings.list_gemini_chat_models(client=fake_client, fetch_remote=True)
+        self.assertEqual(
+            models[:5],
+            ["gemini-3.5-pro", "gemini-2.5-pro", "gemini-pro-latest", "gemini-2.5-flash", "gemini-3.5-flash-lite"],
+        )
+        self.assertNotIn("text-embedding-004", models)
+        self.assertNotIn("gemini-2.5-flash-tts", models)
+        self.assertNotIn("imagen-3.0-generate-001", models)
+
+        # Offline / fetch_remote=False falls back cleanly to configured models.
+        offline = combined_rankings.list_gemini_chat_models(fetch_remote=False)
+        self.assertTrue(offline)
+        self.assertIn("gemini-2.5-pro", offline)
+
+    def test_available_tickers_filters_noisy_quotes_and_handles_narrow_and_wide_windows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "clean_tickers.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                stocktwits_store.ensure_schema(db)
+                now = 1_700_000_000.0
+                db.execute(
+                    "INSERT INTO st_ranking_jobs (job_id,start_date,end_date,model,status,started_at,heartbeat_at) "
+                    "VALUES ('st1','2026-11-01','2026-12-07','ollama:test','completed',?,?)",
+                    (now, now),
+                )
+                db.executemany(
+                    "INSERT INTO st_messages (message_id,created_at,market_date,username,url,body,symbols,fetched_at,raw) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    [
+                        (1, "2026-12-07T15:00:00Z", "2026-12-07", "u1", "https://stocktwits.com/u1/message/1", "msg1", '["NVDA", "BTC.X"]', "2026-12-07T15:01:00Z", "{}"),
+                        (2, "2026-12-07T16:00:00Z", "2026-12-07", "u2", "https://stocktwits.com/u2/message/2", "msg2", '[]', "2026-12-07T16:01:00Z", "{}"),
+                        (3, "2026-11-10T15:00:00Z", "2026-11-10", "u3", "https://stocktwits.com/u3/message/3", "msg3", '["NQ_F"]', "2026-11-10T15:01:00Z", "{}"),
+                    ],
+                )
+                db.executemany(
+                    "INSERT INTO st_ranking_queue (job_id,message_id,status,score,ticker_quote) "
+                    "VALUES ('st1',?,'scored',80,?)",
+                    [
+                        (1, "$NVDA 125P"),
+                        (2, "BTC, NVDA"),
+                        (3, "$NQ_F"),
+                    ],
+                )
+                db.commit()
+
+            # Narrow 1-day window uses the date-driven CROSS JOIN path and excludes multi-word quotes.
+            narrow = stocktwits_rankings.available_tickers(
+                path, source="stocktwits", start_date="2026-12-07", end_date="2026-12-07"
+            )
+            self.assertEqual(narrow, ["BTC.X", "NVDA"])
+            self.assertEqual(
+                stocktwits_rankings.scored_count(
+                    path, source="stocktwits", start_date="2026-12-07", end_date="2026-12-07"
+                ),
+                2,
+            )
+
+            # Wide 30+ day window includes the earlier valid ticker and still excludes noisy strings.
+            wide = stocktwits_rankings.available_tickers(
+                path, source="stocktwits", start_date="2026-11-01", end_date="2026-12-07"
+            )
+            self.assertEqual(wide, ["BTC.X", "NQ_F", "NVDA"])
+            self.assertEqual(
+                stocktwits_rankings.scored_count(
+                    path, source="stocktwits", start_date="2026-11-01", end_date="2026-12-07"
+                ),
+                3,
+            )
+
 
 class AnalyticsTests(unittest.TestCase):
     def test_resolve_range(self):

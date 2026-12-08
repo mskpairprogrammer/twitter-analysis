@@ -14,6 +14,17 @@ import settings
 import stocktwits_rankings
 
 
+def _with_profile_links(frame: pd.DataFrame, column: str, base_url: str) -> pd.DataFrame:
+    if frame.empty or column not in frame.columns:
+        return frame
+    out = frame.copy()
+    out[column] = [
+        f"{base_url}/{h}" if (h := str(a or "").strip().lstrip("@")) else None
+        for a in out[column].tolist()
+    ]
+    return out
+
+
 @st.fragment(run_every=3)
 def _poll_running_review(path_str: str, source: stocktwits_rankings.Source, seen_completed: int) -> None:
     current = stocktwits_rankings.status(Path(path_str), source=source)
@@ -42,8 +53,11 @@ def trade_ideas_tab(
             "WHERE q.job_id=? AND q.status='scored' "
             "ORDER BY q.score DESC, COALESCE(m.posted_at,m.processed_at) DESC, m.tweet_id DESC LIMIT ?"
         )
-        columns = {"url": st.column_config.LinkColumn("post", display_text="open"),
-                   "text": st.column_config.TextColumn(width="large")}
+        columns = {
+            "author": st.column_config.LinkColumn("author", display_text=r"https://x\.com/(.+)"),
+            "url": st.column_config.LinkColumn("post", display_text="open"),
+            "text": st.column_config.TextColumn(width="large"),
+        }
         key = "x"
     else:
         eligible_sql = (
@@ -58,8 +72,11 @@ def trade_ideas_tab(
             "WHERE q.job_id=? AND q.status='scored' "
             "ORDER BY q.score DESC, m.created_at DESC, m.message_id DESC LIMIT ?"
         )
-        columns = {"url": st.column_config.LinkColumn("post", display_text="open"),
-                   "body": st.column_config.TextColumn(width="large")}
+        columns = {
+            "username": st.column_config.LinkColumn("username", display_text=r"https://stocktwits\.com/(.+)"),
+            "url": st.column_config.LinkColumn("post", display_text="open"),
+            "body": st.column_config.TextColumn(width="large"),
+        }
         key = "st"
     if current.state == "running":
         with closing(medallion.connect(path)) as db:
@@ -133,22 +150,21 @@ def trade_ideas_tab(
     if current.state == "running":
         with closing(medallion.connect(path)) as db:
             frame = pd.read_sql_query(result_sql, db, params=(current.job_id, top_n))
-        frame = analytics.format_timestamps(frame, ("created_at",), settings.display_timezone())
     else:
-        frame = dashboard.load(
-            str(path),
-            result_sql,
-            (current.job_id, top_n),
-            ts_cols=("created_at",),
-            tz_name=settings.display_timezone(),
-        ).copy()
+        frame = dashboard.load(str(path), result_sql, (current.job_id, top_n))
     if frame.empty:
         st.info("No reviewed posts yet.")
         return
+    frame = analytics.format_timestamps(frame, ("created_at",), settings.display_timezone())
     for column in ("ticker", "direction", "entry", "target", "stop", "thesis"):
         frame[column] = frame[column].fillna("Not extracted")
+    display = (
+        _with_profile_links(frame, "author", "https://x.com")
+        if source == "x"
+        else _with_profile_links(frame, "username", "https://stocktwits.com")
+    )
     render_table(
-        f"{key}_top_trade_ideas", frame,
+        f"{key}_top_trade_ideas", display,
         caption=(
             f"Top {top_n} by detail: entry 30, stop 25, target 20, direction 15, thesis 10. "
             "Fields are model-selected quotes; missing fields may have been overlooked. Verify the original post."

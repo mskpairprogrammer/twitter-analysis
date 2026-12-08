@@ -75,6 +75,22 @@ def default_model(provider: str) -> str:
     return get(f"llm.models.{provider}")
 
 
+def gemini_chat_models() -> list[str]:
+    """Configured Gemini models for the Combined scenario chat."""
+    try:
+        raw = get("llm.gemini_chat_models")
+    except KeyError:
+        raw = []
+    models = [str(item).strip() for item in (raw if isinstance(raw, list) else []) if str(item).strip()]
+    try:
+        default = default_model("gemini")
+    except KeyError:
+        default = ""
+    if default and default not in models:
+        models.append(default)
+    return models
+
+
 def target_url() -> str:
     return _env("TARGET_URL") or get("scraper.target_url")
 
