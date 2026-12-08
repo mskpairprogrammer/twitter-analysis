@@ -187,20 +187,158 @@ def _dict_rows(cursor, row):
     return {column[0]: value for column, value in zip(cursor.description, row)}
 
 
-def top_ideas(path: Path, *, source: Source = "stocktwits", limit: int) -> list[dict]:
-    """Return up to `limit` scored ideas from the most recent review job, best first."""
+def _normalize_tickers(tickers: list[str] | tuple[str, ...] | None) -> list[str]:
+    if not tickers:
+        return []
+    seen: list[str] = []
+    for raw in tickers:
+        cleaned = str(raw).strip().lstrip("$").strip().upper()
+        if cleaned and cleaned not in seen:
+            seen.append(cleaned)
+    return seen
+
+
+def _ticker_clause(source: Source, normalized: list[str]) -> tuple[str, list[object]]:
+    if not normalized:
+        return "", []
+    marks = ",".join("?" for _ in normalized)
+    if source == "x":
+        clause = (
+            f" AND (UPPER(LTRIM(TRIM(COALESCE(q.ticker_quote,'')),'$')) IN ({marks}) "
+            f"OR UPPER(LTRIM(TRIM(COALESCE(m.ticker,'')),'$')) IN ({marks}))"
+        )
+        return clause, [*normalized, *normalized]
+    clause = (
+        f" AND (UPPER(LTRIM(TRIM(COALESCE(q.ticker_quote,'')),'$')) IN ({marks}) "
+        f"OR EXISTS (SELECT 1 FROM json_each(m.symbols) "
+        f"WHERE UPPER(LTRIM(TRIM(value),'$')) IN ({marks})))"
+    )
+    return clause, [*normalized, *normalized]
+
+
+def _validate_date_range(start_date: str | None, end_date: str | None) -> tuple[str, str] | None:
+    if start_date is None and end_date is None:
+        return None
+    if start_date is None or end_date is None:
+        raise ValueError("Both start_date and end_date must be provided together")
+    if date.fromisoformat(start_date) > date.fromisoformat(end_date):
+        raise ValueError("Start date must not be later than end date")
+    return start_date, end_date
+
+
+def available_tickers(
+    path: Path,
+    *,
+    source: Source = "stocktwits",
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> list[str]:
+    """Return sorted normalized tickers present in scored ideas of the latest review job."""
+    bounds = _validate_date_range(start_date, end_date)
     current = status(path, source=source)
     if current.job_id is None:
         return []
     _, queue = _TABLES[source]
+    date_clause = " AND m.market_date BETWEEN ? AND ?" if bounds is not None else ""
+    params: list[object] = [current.job_id]
+    if bounds is not None:
+        params.extend(bounds)
+    found: set[str] = set()
+    with closing(medallion.connect(path)) as db:
+        if source == "x":
+            rows = db.execute(
+                f"SELECT q.ticker_quote, m.ticker FROM {queue} q "
+                f"JOIN silver_tips m ON m.tweet_id=q.message_id "
+                f"WHERE q.job_id=? AND q.status='scored'{date_clause}",
+                params,
+            ).fetchall()
+            for quote, fallback in rows:
+                for value in (quote, fallback):
+                    if value:
+                        cleaned = str(value).strip().lstrip("$").strip().upper()
+                        if cleaned:
+                            found.add(cleaned)
+        else:
+            rows = db.execute(
+                f"SELECT q.ticker_quote, m.symbols FROM {queue} q "
+                f"JOIN st_messages m ON m.message_id=q.message_id "
+                f"WHERE q.job_id=? AND q.status='scored'{date_clause}",
+                params,
+            ).fetchall()
+            for quote, raw_symbols in rows:
+                if quote:
+                    cleaned = str(quote).strip().lstrip("$").strip().upper()
+                    if cleaned:
+                        found.add(cleaned)
+                try:
+                    symbols = json.loads(raw_symbols or "[]")
+                except (TypeError, ValueError):
+                    symbols = []
+                for sym in symbols:
+                    cleaned = str(sym).strip().lstrip("$").strip().upper()
+                    if cleaned:
+                        found.add(cleaned)
+    return sorted(found)
+
+
+def scored_count(
+    path: Path,
+    *,
+    source: Source = "stocktwits",
+    start_date: str | None = None,
+    end_date: str | None = None,
+    tickers: list[str] | tuple[str, ...] | None = None,
+) -> int:
+    """Count scored ideas in the latest review job, optionally bounded by market_date and tickers."""
+    bounds = _validate_date_range(start_date, end_date)
+    normalized_tickers = _normalize_tickers(tickers)
+    current = status(path, source=source)
+    if current.job_id is None:
+        return 0
+    _, queue = _TABLES[source]
+    join = (
+        "JOIN silver_tips m ON m.tweet_id=q.message_id"
+        if source == "x"
+        else "JOIN st_messages m ON m.message_id=q.message_id"
+    )
+    where = "WHERE q.job_id=? AND q.status='scored'"
+    params: list[object] = [current.job_id]
+    if bounds is not None:
+        where += " AND m.market_date BETWEEN ? AND ?"
+        params.extend(bounds)
+    ticker_sql, ticker_params = _ticker_clause(source, normalized_tickers)
+    where += ticker_sql
+    params.extend(ticker_params)
+    with closing(medallion.connect(path)) as db:
+        return int(db.execute(f"SELECT COUNT(*) FROM {queue} q {join} {where}", params).fetchone()[0])
+
+
+def top_ideas(
+    path: Path,
+    *,
+    source: Source = "stocktwits",
+    limit: int,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    tickers: list[str] | tuple[str, ...] | None = None,
+) -> list[dict]:
+    """Return up to `limit` scored ideas from the most recent review job, best first."""
+    bounds = _validate_date_range(start_date, end_date)
+    normalized_tickers = _normalize_tickers(tickers)
+    current = status(path, source=source)
+    if current.job_id is None:
+        return []
+    _, queue = _TABLES[source]
+    date_clause = " AND m.market_date BETWEEN ? AND ?" if bounds is not None else ""
+    ticker_sql, ticker_params = _ticker_clause(source, normalized_tickers)
     if source == "x":
         sql = (
             "SELECT q.message_id AS message_id, q.score AS score, q.ticker_quote AS ticker, "
             "q.direction_quote AS direction, q.entry_quote AS entry, q.target_quote AS target, "
             "q.stop_quote AS stop, q.thesis_quote AS thesis, m.text AS text, m.author AS author, "
-            "m.url AS url, COALESCE(m.posted_at,m.processed_at) AS created_at "
+            "m.url AS url, COALESCE(m.posted_at,m.processed_at) AS created_at, m.market_date AS market_date "
             f"FROM {queue} q JOIN silver_tips m ON m.tweet_id=q.message_id "
-            "WHERE q.job_id=? AND q.status='scored' "
+            f"WHERE q.job_id=? AND q.status='scored'{date_clause}{ticker_sql} "
             "ORDER BY q.score DESC, COALESCE(m.posted_at,m.processed_at) DESC, m.tweet_id DESC LIMIT ?"
         )
     else:
@@ -208,14 +346,19 @@ def top_ideas(path: Path, *, source: Source = "stocktwits", limit: int) -> list[
             "SELECT q.message_id AS message_id, q.score AS score, q.ticker_quote AS ticker, "
             "q.direction_quote AS direction, q.entry_quote AS entry, q.target_quote AS target, "
             "q.stop_quote AS stop, q.thesis_quote AS thesis, m.body AS text, m.username AS author, "
-            "m.url AS url, m.created_at AS created_at "
+            "m.url AS url, m.created_at AS created_at, m.market_date AS market_date "
             f"FROM {queue} q JOIN st_messages m ON m.message_id=q.message_id "
-            "WHERE q.job_id=? AND q.status='scored' "
+            f"WHERE q.job_id=? AND q.status='scored'{date_clause}{ticker_sql} "
             "ORDER BY q.score DESC, m.created_at DESC, m.message_id DESC LIMIT ?"
         )
+    params: list[object] = [current.job_id]
+    if bounds is not None:
+        params.extend(bounds)
+    params.extend(ticker_params)
+    params.append(limit)
     with closing(medallion.connect(path)) as db:
         db.row_factory = _dict_rows
-        return db.execute(sql, (current.job_id, limit)).fetchall()
+        return db.execute(sql, params).fetchall()
 
 
 def start(

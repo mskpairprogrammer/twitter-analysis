@@ -1391,6 +1391,112 @@ class PageTests(unittest.TestCase):
             button = next(b for b in at.button if b.label == "Consolidate with Gemini")
             self.assertTrue(button.disabled)
 
+    def test_combined_page_filters_by_x_and_stocktwits_session_windows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "app.db"
+            with closing(medallion.connect(db_path)) as db:
+                medallion.init_schema(db)
+                stocktwits_store.ensure_schema(db)
+                combined_rankings.ensure_schema(db)
+                db.executemany(
+                    "INSERT INTO silver_tips "
+                    "(tweet_id,author,url,text,is_trading_tip,ticker,sentiment,entry_or_level,thesis,"
+                    "model,processed_at,posted_at,market_date) VALUES (?,?,?,?,1,?,?,?,?,?,?,?,?)",
+                    [
+                        ("x1", "@alice", "https://x.com/alice/status/x1", "$OLDX long", "OLDX", "bullish",
+                         "10", "breakout", "m", "2026-11-27T15:05:00+00:00", "2026-11-27T15:00:00Z", "2026-11-27"),
+                        ("x2", "@bob", "https://x.com/bob/status/x2", "$NEWX long", "NEWX", "bullish",
+                         "20", "pullback", "m", "2026-11-29T15:05:00+00:00", "2026-11-29T15:00:00Z", "2026-11-29"),
+                    ],
+                )
+                db.execute(
+                    "INSERT INTO x_ranking_jobs (job_id,start_date,end_date,model,status,started_at,heartbeat_at) "
+                    "VALUES ('xj','2026-11-27','2026-11-29','m','completed',1,1)"
+                )
+                db.executemany(
+                    "INSERT INTO x_ranking_queue (job_id,message_id,status,score,ticker_quote,direction_quote) "
+                    "VALUES ('xj',?,'scored',?,?,?)",
+                    [("x1", 90, "OLDX", "long"), ("x2", 85, "NEWX", "long")],
+                )
+                stocktwits_store.save_messages(
+                    db,
+                    [
+                        stocktwits_store.parse_message(
+                            raw_message(101, "carol", "$OLDST short", "2026-12-01T15:00:00Z"),
+                            "2026-12-01T16:00:00+00:00",
+                        ),
+                        stocktwits_store.parse_message(
+                            raw_message(102, "dave", "$NEWST short", "2026-12-03T15:00:00Z"),
+                            "2026-12-03T16:00:00+00:00",
+                        ),
+                    ],
+                )
+                db.execute(
+                    "INSERT INTO st_ranking_jobs (job_id,start_date,end_date,model,status,started_at,heartbeat_at) "
+                    "VALUES ('sj','2026-12-01','2026-12-03','m','completed',1,1)"
+                )
+                db.executemany(
+                    "INSERT INTO st_ranking_queue (job_id,message_id,status,score,ticker_quote,direction_quote) "
+                    "VALUES ('sj',?,'scored',?,?,?)",
+                    [(101, 88, "OLDST", "short"), (102, 82, "NEWST", "short")],
+                )
+                db.execute(
+                    "INSERT INTO combined_ranking_jobs "
+                    "(job_id,created_at,model,x_job_id,st_job_id,x_count,st_count,status,error) "
+                    "VALUES ('cj','2026-12-03T17:00:00+00:00','gemini-test','xj','sj',2,2,'completed',NULL)"
+                )
+                db.executemany(
+                    "INSERT INTO combined_ranking_items "
+                    "(job_id,rank,source,message_id,score,ticker,direction,url,author,created_at,rationale) "
+                    "VALUES ('cj',?,?,?,?,?,?,?,?,?,?)",
+                    [
+                        (1, "x", "x1", 90, "OLDX", "long", "https://x.com/alice/status/x1", "@alice",
+                         "2026-11-27T15:00:00Z", "old x"),
+                        (2, "x", "x2", 85, "NEWX", "long", "https://x.com/bob/status/x2", "@bob",
+                         "2026-11-29T15:00:00Z", "new x"),
+                        (3, "stocktwits", "101", 88, "OLDST", "short", "https://stocktwits.com/carol/message/101",
+                         "carol", "2026-12-01T15:00:00Z", "old st"),
+                        (4, "stocktwits", "102", 82, "NEWST", "short", "https://stocktwits.com/dave/message/102",
+                         "dave", "2026-12-03T15:00:00Z", "new st"),
+                    ],
+                )
+                db.commit()
+
+            dashboard.load.clear()
+            with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
+                combined_rankings.extractors, "missing_key", return_value=None
+            ):
+                at = AppTest.from_file(str(ROOT / "combined_ideas.py"))
+                at.session_state["x_date_window"] = {
+                    "start": "2026-11-29", "end": "2026-11-29", "label": "2026-11-29 → 2026-11-29", "period": "Custom",
+                }
+                at.session_state["st_date_window"] = {
+                    "start": "2026-12-03", "end": "2026-12-03", "label": "2026-12-03 → 2026-12-03", "period": "Custom",
+                }
+                at.run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                self.assertEqual((at.metric[0].value, at.metric[1].value), ("1", "1"))
+                self.assertEqual(
+                    at.dataframe[0].value.columns.tolist(),
+                    [
+                        "rank", "source", "ticker", "url", "author", "thesis", "direction",
+                        "created_at", "entry", "target", "stop", "score", "rationale",
+                    ],
+                )
+                self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["NEWX", "NEWST"])
+
+                # Turning off the sidebar date filter restores all 4 consolidated items and full counts.
+                at.sidebar.checkbox[0].set_value(False).run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                self.assertEqual((at.metric[0].value, at.metric[1].value), ("2", "2"))
+                self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["OLDX", "NEWX", "OLDST", "NEWST"])
+
+                # Selecting a ticker in the sidebar multiselect narrows both metrics and the table.
+                at.sidebar.multiselect[0].select("NEWX").run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                self.assertEqual((at.metric[0].value, at.metric[1].value), ("1", "0"))
+                self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["NEWX"])
+
     def test_feed_page_renders_with_custom_date_query_params(self):
         with tempfile.TemporaryDirectory() as directory:
             db_path = self._seed_db(directory)

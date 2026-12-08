@@ -7,12 +7,15 @@ list, so it runs synchronously and keeps only the latest result.
 
 from __future__ import annotations
 
+import json
 import uuid
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
+import pandas as pd
 from pydantic import BaseModel
 
 import extractors
@@ -22,15 +25,20 @@ import stocktwits_store
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS combined_ranking_jobs (
-    job_id      TEXT PRIMARY KEY,
-    created_at  TEXT NOT NULL,
-    model       TEXT NOT NULL,
-    x_job_id    TEXT,
-    st_job_id   TEXT,
-    x_count     INTEGER NOT NULL,
-    st_count    INTEGER NOT NULL,
-    status      TEXT NOT NULL CHECK (status IN ('completed', 'error')),
-    error       TEXT
+    job_id        TEXT PRIMARY KEY,
+    created_at    TEXT NOT NULL,
+    model         TEXT NOT NULL,
+    x_job_id      TEXT,
+    st_job_id     TEXT,
+    x_count       INTEGER NOT NULL,
+    st_count      INTEGER NOT NULL,
+    status        TEXT NOT NULL CHECK (status IN ('completed', 'error')),
+    error         TEXT,
+    x_start_date  TEXT,
+    x_end_date    TEXT,
+    st_start_date TEXT,
+    st_end_date   TEXT,
+    tickers       TEXT
 );
 CREATE TABLE IF NOT EXISTS combined_ranking_items (
     job_id      TEXT NOT NULL REFERENCES combined_ranking_jobs(job_id),
@@ -51,11 +59,27 @@ CREATE TABLE IF NOT EXISTS combined_ranking_items (
     PRIMARY KEY (job_id, rank)
 );
 """
+_JOB_EXTRA_COLUMNS = ("x_start_date", "x_end_date", "st_start_date", "st_end_date", "tickers")
 
 
 def ensure_schema(database) -> None:
-    """Create the combined-ranking tables; idempotent and cheap (no migration needed yet)."""
+    """Create and migrate the combined-ranking tables; later calls are a cheap read."""
+    tables = {
+        row[0]
+        for row in database.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name IN ('combined_ranking_jobs', 'combined_ranking_items')"
+        )
+    }
+    if tables == {"combined_ranking_jobs", "combined_ranking_items"}:
+        existing = {row[1] for row in database.execute("PRAGMA table_info(combined_ranking_jobs)")}
+        if existing.issuperset(_JOB_EXTRA_COLUMNS):
+            return
     database.executescript(_SCHEMA)
+    existing = {row[1] for row in database.execute("PRAGMA table_info(combined_ranking_jobs)")}
+    for column in _JOB_EXTRA_COLUMNS:
+        if column not in existing:
+            database.execute(f"ALTER TABLE combined_ranking_jobs ADD COLUMN {column} TEXT")
     database.commit()
 
 
@@ -142,15 +166,69 @@ class CombinedStatus:
     st_count: int = 0
     status: str | None = None
     error: str | None = None
+    x_start_date: str | None = None
+    x_end_date: str | None = None
+    st_start_date: str | None = None
+    st_end_date: str | None = None
+    tickers: str | None = None
+
+
+def _validate_range(start: str | None, end: str | None, label: str) -> tuple[str, str] | None:
+    if start is None and end is None:
+        return None
+    if start is None or end is None:
+        raise ValueError(f"Both start and end dates are required for {label}")
+    if date.fromisoformat(start) > date.fromisoformat(end):
+        raise ValueError(f"{label} start date must not be later than end date")
+    return start, end
+
+
+def _clean_ticker(value: object) -> str | None:
+    if value is None or pd.isna(value):
+        return None
+    cleaned = str(value).strip().lstrip("$").strip().upper()
+    return cleaned or None
+
+
+def _row_tickers(item_ticker: object, x_ticker: object, st_symbols: object) -> set[str]:
+    found: set[str] = set()
+    for value in (item_ticker, x_ticker):
+        cleaned = _clean_ticker(value)
+        if cleaned:
+            found.add(cleaned)
+    if st_symbols is not None and not pd.isna(st_symbols):
+        try:
+            symbols = json.loads(str(st_symbols))
+        except (TypeError, ValueError):
+            symbols = []
+        for sym in symbols:
+            cleaned = _clean_ticker(sym)
+            if cleaned:
+                found.add(cleaned)
+    return found
 
 
 def consolidate(
-    path: Path, *, x_limit: int, st_limit: int, combined_limit: int,
-    model: str | None = None, client: Any = None,
+    path: Path,
+    *,
+    x_limit: int,
+    st_limit: int,
+    combined_limit: int,
+    x_start: str | None = None,
+    x_end: str | None = None,
+    st_start: str | None = None,
+    st_end: str | None = None,
+    tickers: list[str] | tuple[str, ...] | None = None,
+    model: str | None = None,
+    client: Any = None,
 ) -> str:
-    """Send the current top X and Stocktwits ideas to Gemini and save one blended ranking."""
+    """Send the current top X and Stocktwits ideas (optionally date/ticker-filtered) to Gemini."""
     if not 1 <= combined_limit <= 50:
         raise ValueError("combined_limit must be between 1 and 50")
+    x_bounds = _validate_range(x_start, x_end, "X")
+    st_bounds = _validate_range(st_start, st_end, "Stocktwits")
+    normalized_tickers = stocktwits_rankings._normalize_tickers(tickers)
+    tickers_csv = ",".join(normalized_tickers) if normalized_tickers else None
     missing = extractors.missing_key("gemini")
     if missing:
         raise ValueError(f"Set {missing} to use Gemini for consolidation")
@@ -162,13 +240,35 @@ def consolidate(
         ensure_schema(db)
     x_status = stocktwits_rankings.status(path, source="x")
     st_status = stocktwits_rankings.status(path, source="stocktwits")
-    x_ideas = stocktwits_rankings.top_ideas(path, source="x", limit=x_limit)
-    st_ideas = stocktwits_rankings.top_ideas(path, source="stocktwits", limit=st_limit)
+    x_ideas = stocktwits_rankings.top_ideas(
+        path, source="x", limit=x_limit,
+        start_date=x_bounds[0] if x_bounds else None,
+        end_date=x_bounds[1] if x_bounds else None,
+        tickers=normalized_tickers or None,
+    )
+    st_ideas = stocktwits_rankings.top_ideas(
+        path, source="stocktwits", limit=st_limit,
+        start_date=st_bounds[0] if st_bounds else None,
+        end_date=st_bounds[1] if st_bounds else None,
+        tickers=normalized_tickers or None,
+    )
     if not x_ideas and not st_ideas:
+        if x_bounds or st_bounds or normalized_tickers:
+            raise ValueError(
+                "No reviewed ideas match the selected date/ticker filters; "
+                "adjust the filters or review posts first"
+            )
         raise ValueError("No reviewed ideas from either source yet; review posts first")
 
     job_id = uuid.uuid4().hex
     now = medallion.utc_now()
+    job_filters = (
+        x_bounds[0] if x_bounds else None,
+        x_bounds[1] if x_bounds else None,
+        st_bounds[0] if st_bounds else None,
+        st_bounds[1] if st_bounds else None,
+        tickers_csv,
+    )
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         try:
@@ -177,10 +277,11 @@ def consolidate(
         except Exception as error:
             db.execute(
                 "INSERT INTO combined_ranking_jobs "
-                "(job_id,created_at,model,x_job_id,st_job_id,x_count,st_count,status,error) "
-                "VALUES (?,?,?,?,?,?,?,'error',?)",
+                "(job_id,created_at,model,x_job_id,st_job_id,x_count,st_count,status,error,"
+                "x_start_date,x_end_date,st_start_date,st_end_date,tickers) "
+                "VALUES (?,?,?,?,?,?,?,'error',?,?,?,?,?,?)",
                 (job_id, now, resolved_model, x_status.job_id, st_status.job_id,
-                 len(x_ideas), len(st_ideas), str(error)),
+                 len(x_ideas), len(st_ideas), str(error), *job_filters),
             )
             db.commit()
             raise RuntimeError(str(error)) from error
@@ -202,19 +303,22 @@ def consolidate(
         if not picked:
             db.execute(
                 "INSERT INTO combined_ranking_jobs "
-                "(job_id,created_at,model,x_job_id,st_job_id,x_count,st_count,status,error) "
-                "VALUES (?,?,?,?,?,?,?,'error',?)",
+                "(job_id,created_at,model,x_job_id,st_job_id,x_count,st_count,status,error,"
+                "x_start_date,x_end_date,st_start_date,st_end_date,tickers) "
+                "VALUES (?,?,?,?,?,?,?,'error',?,?,?,?,?,?)",
                 (job_id, now, resolved_model, x_status.job_id, st_status.job_id,
-                 len(x_ideas), len(st_ideas), "Gemini did not select any valid ideas"),
+                 len(x_ideas), len(st_ideas), "Gemini did not select any valid ideas", *job_filters),
             )
             db.commit()
             raise RuntimeError("Gemini did not select any valid ideas")
 
         db.execute(
             "INSERT INTO combined_ranking_jobs "
-            "(job_id,created_at,model,x_job_id,st_job_id,x_count,st_count,status,error) "
-            "VALUES (?,?,?,?,?,?,?,'completed',NULL)",
-            (job_id, now, resolved_model, x_status.job_id, st_status.job_id, len(x_ideas), len(st_ideas)),
+            "(job_id,created_at,model,x_job_id,st_job_id,x_count,st_count,status,error,"
+            "x_start_date,x_end_date,st_start_date,st_end_date,tickers) "
+            "VALUES (?,?,?,?,?,?,?,'completed',NULL,?,?,?,?,?)",
+            (job_id, now, resolved_model, x_status.job_id, st_status.job_id,
+             len(x_ideas), len(st_ideas), *job_filters),
         )
         db.executemany(
             "INSERT INTO combined_ranking_items "
@@ -222,7 +326,7 @@ def consolidate(
             "created_at,rationale) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
                 (
-                    job_id, rank, source, idea["message_id"], idea["score"], idea["ticker"], idea["direction"],
+                    job_id, rank, source, str(idea["message_id"]), idea["score"], idea["ticker"], idea["direction"],
                     idea["entry"], idea["target"], idea["stop"], idea["thesis"], idea["url"], idea["author"],
                     idea["created_at"], rationale,
                 )
@@ -237,9 +341,95 @@ def latest(path: Path) -> CombinedStatus:
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         row = db.execute(
-            "SELECT job_id,created_at,model,x_count,st_count,status,error FROM combined_ranking_jobs "
-            "ORDER BY created_at DESC LIMIT 1"
+            "SELECT job_id,created_at,model,x_count,st_count,status,error,"
+            "x_start_date,x_end_date,st_start_date,st_end_date,tickers "
+            "FROM combined_ranking_jobs ORDER BY created_at DESC LIMIT 1"
         ).fetchone()
     if row is None:
         return CombinedStatus()
     return CombinedStatus(*row)
+
+
+def job_tickers(path: Path, job_id: str) -> list[str]:
+    """Return sorted normalized tickers present in a consolidated ranking job."""
+    with closing(medallion.connect(path)) as db:
+        medallion.init_schema(db)
+        stocktwits_store.ensure_schema(db)
+        ensure_schema(db)
+        rows = db.execute(
+            "SELECT i.ticker, x.ticker, s.symbols "
+            "FROM combined_ranking_items i "
+            "LEFT JOIN silver_tips x ON i.source = 'x' AND x.tweet_id = i.message_id "
+            "LEFT JOIN st_messages s ON i.source = 'stocktwits' "
+            "AND i.message_id GLOB '[0-9]*' AND s.message_id = CAST(i.message_id AS INTEGER) "
+            "WHERE i.job_id = ?",
+            (job_id,),
+        ).fetchall()
+    found: set[str] = set()
+    for item_ticker, x_ticker, st_symbols in rows:
+        found.update(_row_tickers(item_ticker, x_ticker, st_symbols))
+    return sorted(found)
+
+
+def items_frame(
+    path: Path,
+    job_id: str,
+    *,
+    x_start: str | None = None,
+    x_end: str | None = None,
+    st_start: str | None = None,
+    st_end: str | None = None,
+    tickers: list[str] | tuple[str, ...] | None = None,
+) -> tuple[pd.DataFrame, int]:
+    """Load consolidated items for `job_id`, optionally filtered by date windows and tickers.
+
+    Returns `(filtered_frame, total_count)`.
+    """
+    x_bounds = _validate_range(x_start, x_end, "X")
+    st_bounds = _validate_range(st_start, st_end, "Stocktwits")
+    ticker_set = set(stocktwits_rankings._normalize_tickers(tickers))
+    with closing(medallion.connect(path)) as db:
+        medallion.init_schema(db)
+        stocktwits_store.ensure_schema(db)
+        ensure_schema(db)
+        job_row = db.execute(
+            "SELECT created_at FROM combined_ranking_jobs WHERE job_id=?", (job_id,)
+        ).fetchone()
+        fallback_stamp = job_row[0] if job_row else medallion.utc_now()
+        frame = pd.read_sql_query(
+            "SELECT i.rank, i.source, i.ticker, i.url, i.author, i.thesis, i.direction, "
+            "i.created_at, i.entry, i.target, i.stop, i.score, i.rationale, "
+            "CASE WHEN i.source = 'x' THEN x.market_date ELSE s.market_date END AS market_date, "
+            "x.ticker AS x_ticker, s.symbols AS st_symbols "
+            "FROM combined_ranking_items i "
+            "LEFT JOIN silver_tips x ON i.source = 'x' AND x.tweet_id = i.message_id "
+            "LEFT JOIN st_messages s ON i.source = 'stocktwits' "
+            "AND i.message_id GLOB '[0-9]*' AND s.message_id = CAST(i.message_id AS INTEGER) "
+            "WHERE i.job_id = ? ORDER BY i.rank",
+            db,
+            params=(job_id,),
+        )
+    total = len(frame)
+    helper_cols = ["market_date", "x_ticker", "st_symbols"]
+    if frame.empty:
+        return frame.drop(columns=helper_cols, errors="ignore"), 0
+    if x_bounds is not None or st_bounds is not None or ticker_set:
+        def _matches(row: pd.Series) -> bool:
+            bounds = x_bounds if row["source"] == "x" else st_bounds
+            if bounds is not None:
+                day = row["market_date"]
+                if pd.isna(day) or not day:
+                    day = medallion.market_date(
+                        row["created_at"] if pd.notna(row["created_at"]) else None,
+                        fallback_stamp,
+                    )
+                if not (bounds[0] <= str(day) <= bounds[1]):
+                    return False
+            if ticker_set:
+                present = _row_tickers(row["ticker"], row["x_ticker"], row["st_symbols"])
+                if not (present & ticker_set):
+                    return False
+            return True
+
+        frame = frame[frame.apply(_matches, axis=1)].reset_index(drop=True)
+    return frame.drop(columns=helper_cols, errors="ignore"), total

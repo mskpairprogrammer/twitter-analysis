@@ -8,12 +8,19 @@ import pandas as pd
 import streamlit as st
 
 import analytics
+import dashboard
 import medallion
 import settings
 import stocktwits_rankings
 
 
 @st.fragment(run_every=3)
+def _poll_running_review(path_str: str, source: stocktwits_rankings.Source, seen_completed: int) -> None:
+    current = stocktwits_rankings.status(Path(path_str), source=source)
+    if current.state != "running" or current.completed != seen_completed:
+        st.rerun()
+
+
 def trade_ideas_tab(
     start: str, end: str, *, source: stocktwits_rankings.Source,
     path: Path, render_table: Callable[..., None],
@@ -54,8 +61,11 @@ def trade_ideas_tab(
         columns = {"url": st.column_config.LinkColumn("post", display_text="open"),
                    "body": st.column_config.TextColumn(width="large")}
         key = "st"
-    with closing(medallion.connect(path)) as db:
-        eligible = db.execute(eligible_sql, (start, end)).fetchone()[0]
+    if current.state == "running":
+        with closing(medallion.connect(path)) as db:
+            eligible = db.execute(eligible_sql, (start, end)).fetchone()[0]
+    else:
+        eligible = int(dashboard.load(str(path), eligible_sql, (start, end)).iloc[0, 0])
     same_period = (current.start_date, current.end_date) == (start, end)
     can_resume = same_period and current.review_version == stocktwits_rankings.REVIEW_VERSION and (
         current.state == "error" or (current.state == "completed" and current.failed > 0)
@@ -73,6 +83,7 @@ def trade_ideas_tab(
         else:
             if not started:
                 st.warning("A review is already running.")
+            dashboard.load.clear()
             st.rerun()
     if refresh.button(
         "Review all again", disabled=eligible == 0 or current.state == "running",
@@ -86,6 +97,7 @@ def trade_ideas_tab(
         else:
             if not started:
                 st.warning("A review is already running.")
+            dashboard.load.clear()
             st.rerun()
     if can_resume and right.button("Resume unfinished or failed posts", key=f"{key}_rank_resume"):
         try:
@@ -95,6 +107,7 @@ def trade_ideas_tab(
         else:
             if not started:
                 st.warning("A review is already running.")
+            dashboard.load.clear()
             st.rerun()
     if current.job_id is None:
         st.info("Start a review to see ranked ideas.")
@@ -108,6 +121,7 @@ def trade_ideas_tab(
         st.info("Review runs in the background. Partial rankings can change until all posts are reviewed.")
         if current.total:
             st.progress(current.completed / current.total, text=f"Reviewed {current.completed:,} / {current.total:,}")
+        _poll_running_review(str(path), source, current.completed)
     elif current.state == "error":
         recovery = "Resume to retry unfinished posts." if can_resume else "Start a new review to retry."
         st.error(f"Review stopped: {current.error}. {recovery}")
@@ -116,12 +130,21 @@ def trade_ideas_tab(
         st.warning(f"Review finished with {current.failed:,} failed posts; results are incomplete. {recovery}")
     else:
         st.success(f"Reviewed all {current.total:,} posts.")
-    with closing(medallion.connect(path)) as db:
-        frame = pd.read_sql_query(result_sql, db, params=(current.job_id, top_n))
+    if current.state == "running":
+        with closing(medallion.connect(path)) as db:
+            frame = pd.read_sql_query(result_sql, db, params=(current.job_id, top_n))
+        frame = analytics.format_timestamps(frame, ("created_at",), settings.display_timezone())
+    else:
+        frame = dashboard.load(
+            str(path),
+            result_sql,
+            (current.job_id, top_n),
+            ts_cols=("created_at",),
+            tz_name=settings.display_timezone(),
+        ).copy()
     if frame.empty:
         st.info("No reviewed posts yet.")
         return
-    frame = analytics.format_timestamps(frame, ("created_at",), settings.display_timezone())
     for column in ("ticker", "direction", "entry", "target", "stop", "thesis"):
         frame[column] = frame[column].fillna("Not extracted")
     render_table(

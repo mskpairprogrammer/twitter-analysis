@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -126,20 +127,36 @@ def movers(daily: pd.DataFrame, latest: str) -> tuple[pd.DataFrame, str | None]:
     return frame[columns].reset_index(drop=True), previous_date
 
 
-def format_timestamp(value: object, tz_name: str = "America/Chicago") -> str | None:
-    """Convert an ISO-8601 timestamp string to a readable 12-hour local string (e.g. '2026-11-29 02:41:34 AM CST')."""
-    if value is None or pd.isna(value):
+@lru_cache(maxsize=16)
+def _zone(tz_name: str) -> ZoneInfo:
+    return ZoneInfo(tz_name)
+
+
+def _format_one(value: object, tz: ZoneInfo) -> str | None:
+    if value is None:
         return None
-    text = str(value).strip()
-    if not text:
-        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+    else:
+        if pd.isna(value):
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
     try:
         moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
         return text
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d %I:%M:%S %p %Z")
+    return moment.astimezone(tz).strftime("%Y-%m-%d %I:%M:%S %p %Z")
+
+
+def format_timestamp(value: object, tz_name: str = "America/Chicago") -> str | None:
+    """Convert an ISO-8601 timestamp string to a readable 12-hour local string (e.g. '2026-11-29 02:41:34 AM CST')."""
+    return _format_one(value, _zone(tz_name))
 
 
 def format_timestamps(
@@ -147,9 +164,10 @@ def format_timestamps(
 ) -> pd.DataFrame:
     """Return a copy of `frame` with the named timestamp columns converted to `tz_name`."""
     out = frame.copy()
+    tz = _zone(tz_name)
     for col in columns:
         if col in out.columns:
-            out[col] = out[col].map(lambda value: format_timestamp(value, tz_name))
+            out[col] = [_format_one(value, tz) for value in out[col].tolist()]
     return out
 
 

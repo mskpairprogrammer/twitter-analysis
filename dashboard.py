@@ -27,8 +27,19 @@ LINK_COLUMN = st.column_config.LinkColumn("post", display_text="open")
 BETWEEN = "market_date BETWEEN ? AND ?"
 
 
+_PREFS_CACHE: dict[Path, tuple[int, dict[str, list[str]]]] = {}
+
+
 def load_column_prefs(path: Path | None = None) -> dict[str, list[str]]:
     target = path or PREFS_PATH
+    try:
+        mtime_ns = target.stat().st_mtime_ns
+    except OSError:
+        _PREFS_CACHE.pop(target, None)
+        return {}
+    cached = _PREFS_CACHE.get(target)
+    if cached is not None and cached[0] == mtime_ns:
+        return {table: list(cols) for table, cols in cached[1].items()}
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -36,11 +47,13 @@ def load_column_prefs(path: Path | None = None) -> dict[str, list[str]]:
     tables = data.get("column_order") if isinstance(data, dict) else None
     if not isinstance(tables, dict):
         return {}
-    return {
+    parsed = {
         str(table): [str(col) for col in cols]
         for table, cols in tables.items()
         if isinstance(cols, list)
     }
+    _PREFS_CACHE[target] = (mtime_ns, parsed)
+    return {table: list(cols) for table, cols in parsed.items()}
 
 
 def save_column_order(table_id: str, order: list[str] | None, path: Path | None = None) -> None:
@@ -152,14 +165,42 @@ def db_path() -> Path:
     return settings.database_path()
 
 
-@st.cache_data(ttl=10)
-def load(path: str, query: str, params: tuple = ()) -> pd.DataFrame:
+def _format_symbol_list(raw: object) -> str:
+    try:
+        items = json.loads(raw) if isinstance(raw, str) else []
+    except (TypeError, ValueError):
+        return ""
+    return " ".join(f"${s}" for s in items)
+
+
+@st.cache_data(ttl=30)
+def load(
+    path: str,
+    query: str,
+    params: tuple = (),
+    *,
+    ts_cols: tuple[str, ...] = (),
+    tz_name: str = "",
+    format_symbols: bool = False,
+) -> pd.DataFrame:
     with closing(medallion.connect(path)) as database:
-        return pd.read_sql_query(query, database, params=params)
+        frame = pd.read_sql_query(query, database, params=params)
+    if ts_cols and tz_name:
+        frame = analytics.format_timestamps(frame, ts_cols, tz_name)
+    if format_symbols and "symbols" in frame.columns:
+        frame["symbols"] = [_format_symbol_list(raw) for raw in frame["symbols"].tolist()]
+    return frame
 
 
-def query(sql: str, params: tuple = ()) -> pd.DataFrame:
-    return load(str(db_path()), sql, params)
+def query(
+    sql: str,
+    params: tuple = (),
+    *,
+    ts_cols: tuple[str, ...] = (),
+    format_symbols: bool = False,
+) -> pd.DataFrame:
+    tz_name = settings.display_timezone() if ts_cols else ""
+    return load(str(db_path()), sql, params, ts_cols=ts_cols, tz_name=tz_name, format_symbols=format_symbols)
 
 
 def prepare_database() -> None:
@@ -189,15 +230,19 @@ def choose_period() -> tuple[str, str, str]:
     bounds = _data_date_bounds(today)
 
     if "period_preset" not in st.session_state:
-        params = {k: str(v) for k, v in st.query_params.items()}
-        initial_period, initial_custom = analytics.parse_query_params(params, today, earliest=bounds[0])
-        st.session_state.period_preset = initial_period
-        if initial_custom is not None:
-            st.session_state.created_from, st.session_state.created_to = initial_custom
+        saved_period = st.session_state.get("x_period_state")
+        if saved_period is not None:
+            st.session_state.period_preset, st.session_state.created_from, st.session_state.created_to = saved_period
         else:
-            st.session_state.created_from, st.session_state.created_to = _preset_dates(
-                initial_period, today, bounds
-            )
+            params = {k: str(v) for k, v in st.query_params.items()}
+            initial_period, initial_custom = analytics.parse_query_params(params, today, earliest=bounds[0])
+            st.session_state.period_preset = initial_period
+            if initial_custom is not None:
+                st.session_state.created_from, st.session_state.created_to = initial_custom
+            else:
+                st.session_state.created_from, st.session_state.created_to = _preset_dates(
+                    initial_period, today, bounds
+                )
 
     def _on_preset_change() -> None:
         chosen = st.session_state.period_preset
@@ -243,6 +288,8 @@ def choose_period() -> tuple[str, str, str]:
         label = f"{start} → {end}"
     else:
         label = f"{period} ({start} → {end})"
+    st.session_state["x_period_state"] = (period, created_from, created_to)
+    st.session_state["x_date_window"] = {"start": start, "end": end, "label": label, "period": period}
     return start, end, label
 
 
@@ -438,12 +485,19 @@ def trends_tab(start: str, end: str) -> None:
             st.line_chart(pivot)
 
     st.subheader("What changed")
-    latest = query(
-        "SELECT MAX(market_date) AS latest FROM gold_ticker_daily WHERE market_date <= ?", (end,)
-    ).latest.iloc[0]
-    if latest is None or pd.isna(latest):
+    recent_days = query(
+        "SELECT DISTINCT market_date FROM gold_ticker_daily WHERE market_date <= ? "
+        "ORDER BY market_date DESC LIMIT 2",
+        (end,),
+    ).market_date.dropna().tolist()
+    if not recent_days:
         return
-    history = query("SELECT * FROM gold_ticker_daily WHERE market_date <= ?", (latest,))
+    latest = recent_days[0]
+    if len(recent_days) < 2:
+        st.info("Not enough history yet: movers compare against an earlier active day.")
+        return
+    marks = ", ".join("?" for _ in recent_days)
+    history = query(f"SELECT * FROM gold_ticker_daily WHERE market_date IN ({marks})", tuple(recent_days))
     moved, previous = analytics.movers(history, latest)
     if previous is None:
         st.info("Not enough history yet: movers compare against an earlier active day.")
@@ -494,6 +548,7 @@ def bronze_tab(start: str, end: str) -> None:
         "SELECT market_date, posted_at, scraped_at, author, text, url, feed_url FROM bronze_tweets "
         f"WHERE {BETWEEN} ORDER BY COALESCE(posted_at, scraped_at) DESC",
         (start, end),
+        ts_cols=("posted_at", "scraped_at"),
     )
     if bronze.empty:
         st.info("No raw posts in this period.")
@@ -505,12 +560,9 @@ def bronze_tab(start: str, end: str) -> None:
             search, case=False, regex=False
         )
         bronze = bronze[mask]
-    display = analytics.format_timestamps(
-        bronze, ("posted_at", "scraped_at"), settings.display_timezone()
-    )
     render_table(
         "bronze_tweets",
-        display,
+        bronze,
         caption=f"{len(bronze)} raw posts",
         column_config={"url": LINK_COLUMN, "text": st.column_config.TextColumn(width="large")},
     )
