@@ -1,0 +1,81 @@
+"""Shared helpers for the Edge pages."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+import dashboard
+import edge_store
+import market_data
+import medallion
+import setups
+
+AUTHOR_LINK = st.column_config.LinkColumn("author", display_text=r"https://(?:x|stocktwits)\.com/(.+)")
+POST_LINK = st.column_config.LinkColumn("post", display_text="open")
+
+
+def page_setup(title: str, icon: str) -> Path:
+    if not st.session_state.get("_app_shell"):
+        st.set_page_config(page_title=title, page_icon=icon, layout="wide")
+    path = dashboard.db_path()
+    from contextlib import closing
+
+    with closing(medallion.connect(path)) as db:
+        medallion.init_schema(db)
+        market_data.ensure_schema(db)
+        edge_store.ensure_schema(db)
+    return path
+
+
+def bars_version(path: Path) -> tuple:
+    """Cheap fingerprint of the cached bars, used to invalidate cached backtests."""
+    from contextlib import closing
+
+    with closing(medallion.connect(path)) as db:
+        market_data.ensure_schema(db)
+        return db.execute("SELECT COUNT(*), COALESCE(MAX(bar_date), '') FROM price_bars").fetchone()
+
+
+def author_url(source: object, author: object) -> str | None:
+    handle = str(author or "").strip().lstrip("@")
+    if not handle:
+        return None
+    return f"https://{'x' if source == 'x' else 'stocktwits'}.com/{handle}"
+
+
+def with_author_links(frame: pd.DataFrame, source_col: str = "source") -> pd.DataFrame:
+    if frame.empty or "author" not in frame.columns or source_col not in frame.columns:
+        return frame
+    out = frame.copy()
+    out["author"] = [author_url(s, a) for s, a in zip(out[source_col], out["author"])]
+    return out
+
+
+def symbols_of(frame: pd.DataFrame, column: str = "ticker") -> list[str]:
+    if frame.empty or column not in frame.columns:
+        return []
+    return market_data.normalize_symbols(s for s in map(setups.normalize_symbol, frame[column]) if s)
+
+
+def refresh_prices(path: Path, symbols: list[str], key: str) -> None:
+    """Download stale daily bars for `symbols` and report what happened."""
+    with st.spinner(f"Downloading daily bars for up to {len(symbols)} symbols…"):
+        summary = market_data.refresh(path, symbols)
+    parts = [f"{summary['fetched']} downloaded", f"{summary['skipped']} already fresh"]
+    if summary["deferred"]:
+        parts.append(f"{summary['deferred']} deferred (cap reached — click again to continue)")
+    st.session_state[f"{key}_refresh_msg"] = (", ".join(parts), summary["failed"])
+
+
+def show_refresh_result(key: str) -> None:
+    result = st.session_state.get(f"{key}_refresh_msg")
+    if not result:
+        return
+    message, failed = result
+    st.caption(f"Last price refresh: {message}.")
+    if failed:
+        with st.expander(f"{len(failed)} symbols could not be downloaded"):
+            st.write(pd.DataFrame({"symbol": list(failed), "reason": list(failed.values())}))

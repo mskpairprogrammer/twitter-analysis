@@ -1,0 +1,68 @@
+"""Confluence: group recent X + Stocktwits calls by ticker — who agrees, who's early, who's the crowd."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
+import streamlit as st
+
+import market_data
+import medallion
+import scorecard
+from edge_pages import _common
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _verdicts(db_path: str, version: tuple) -> dict:
+    del version
+    path = Path(db_path)
+    outcomes = scorecard.compute_outcomes(scorecard.collect_calls(path), market_data.load_bars(path))
+    return scorecard.verdict_map(scorecard.author_scorecard(outcomes))
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _dossier(db_path: str, version: tuple, days: int, today: str):
+    from datetime import date
+
+    return scorecard.load_dossier(
+        Path(db_path), days=days, as_of=date.fromisoformat(today), verdicts=_verdicts(db_path, version)
+    )
+
+
+def main() -> None:
+    path = _common.page_setup("Confluence", "🧩")
+    st.title("🧩 Ticker confluence")
+    st.caption(
+        "Recent directional calls grouped by ticker. Each author gets one vote per ticker (spam from a single "
+        "account can't fake consensus). **Follow net** counts only authors whose backtest earned a Follow verdict "
+        "(minus Fade authors); a divergence flag means that smart-money group disagrees with the Stocktwits crowd. "
+        "Muted authors are excluded."
+    )
+    days = st.radio("Window", [1, 3, 7], index=1, horizontal=True, format_func=lambda d: f"Last {d} day{'s' if d > 1 else ''}",
+                    key="confluence_days")
+    today = datetime.now(medallion.market_tz()).date().isoformat()
+    frame = _dossier(str(path), _common.bars_version(path), int(days), today)
+    if frame.empty:
+        st.info("No directional calls in this window.")
+        return
+    flagged_only = st.checkbox("Only tickers with flags", value=False, key="confluence_flagged")
+    view = frame[frame["flags"] != ""] if flagged_only else frame
+    st.caption(f"{len(view)} of {len(frame)} tickers · velocity = calls/day vs the prior 14-day daily average.")
+    st.dataframe(
+        view,
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "authors": st.column_config.NumberColumn("unique authors"),
+            "bull_authors": st.column_config.NumberColumn("bullish"),
+            "bear_authors": st.column_config.NumberColumn("bearish"),
+            "x_net": st.column_config.NumberColumn("X net"),
+            "st_net": st.column_config.NumberColumn("Stocktwits net"),
+            "follow_net": st.column_config.NumberColumn("Follow net"),
+            "velocity": st.column_config.NumberColumn("velocity ×", format="%.1f"),
+        },
+    )
+
+
+main()

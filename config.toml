@@ -54,6 +54,21 @@ max_pages = 100                       # hard cap on feed pages (~30 messages eac
 time_budget_s = 90                    # a sync stops fetching after this long; "Sync new"/"Load older" continues
 max_price_symbols = 5                 # extra per-symbol quotes per sync, beyond the one-call trending list
 
+# Edge tools: live price validation, author backtests, confluence and the trade journal.
+# Daily bars come from Yahoo Finance's public chart endpoint and are cached in the database.
+[edge]
+bars_range = "1y"               # history requested per symbol: 1mo | 3mo | 6mo | 1y | 2y
+stale_hours = 12                # cached bars younger than this are not re-downloaded
+max_symbols_per_refresh = 150   # cap on symbols downloaded per "Refresh prices" click
+request_timeout_s = 8
+horizons = [1, 3, 5, 20]        # trading days for forward-return backtests
+scorecard_horizon = 5           # horizon used for hit rate / Follow-Fade verdicts
+min_calls = 5                   # calls with outcomes needed before an author gets a verdict
+min_rr = 1.5                    # setups below this reward:risk are flagged
+near_entry_pct = 0.5            # within this % of entry counts as "At entry"
+tight_stop_atr = 0.5            # stop closer than this many ATRs is flagged as noise-tight
+velocity_spike = 3.0            # mentions vs 14-day daily baseline that count as a spike
+
 # Defaults for the Admin page's "Run now" form.
 [adhoc]
 max_posts = 100
