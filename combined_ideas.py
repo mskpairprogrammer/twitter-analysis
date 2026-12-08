@@ -19,8 +19,10 @@ import analytics
 import combined_rankings
 import dashboard
 import extractors
+import market_data
 import medallion
 import settings
+import setups
 import stocktwits_rankings
 import stocktwits_store
 
@@ -264,6 +266,12 @@ def _render_consolidated_results(
             f"Showing {len(frame)} of {total_items} consolidated ideas matching the active filters."
         )
     frame = analytics.format_timestamps(frame, ("created_at",), settings.display_timezone())
+    symbols = [s for s in map(setups.normalize_symbol, frame["ticker"]) if s]
+    cached_quotes = market_data.quotes(path, symbols)
+    if cached_quotes:
+        annotated = setups.annotate(frame, cached_quotes)
+        frame = annotated.drop(columns=["symbol", "progress_pct", "stop_atr", "dist_entry_pct"])
+        frame = frame.rename(columns={"state": "setup", "price": "last_price"})
     for column in ("ticker", "direction", "entry", "target", "stop", "thesis"):
         frame[column] = frame[column].fillna("Not extracted")
     dashboard.render_table(

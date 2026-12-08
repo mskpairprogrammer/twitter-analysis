@@ -24,8 +24,11 @@ import pandas as pd
 from pydantic import BaseModel
 
 import analytics
+import edge_store
 import extractors
+import market_data
 import medallion
+import scorecard
 import settings
 import stocktwits_rankings
 import stocktwits_store
@@ -110,7 +113,9 @@ _SYSTEM_PROMPT = (
     "the stated setup is. Do not invent details beyond what is given, do not give "
     "financial advice, and avoid near-duplicate picks of the same ticker and direction. "
     "For each pick, return its source and its 1-based index exactly as given in that "
-    "source's list, plus a one-sentence rationale grounded only in the fields provided."
+    "source's list, plus a one-sentence rationale grounded only in the fields provided. "
+    "When an item has author_record, it is that author's measured forward-return history: "
+    "prefer 'follow' authors and avoid 'fade' authors when setups are otherwise similar."
 )
 
 
@@ -119,11 +124,12 @@ def _render(ideas: list[dict], label: str) -> str:
         return f"{label} ideas: none.\n"
     lines = [f"{label} ideas ({len(ideas)}):"]
     for position, idea in enumerate(ideas, start=1):
+        record = f" author_record={idea['author_note']}" if idea.get("author_note") else ""
         lines.append(
             f"{position}. score={idea['score']} ticker={idea['ticker'] or 'unknown'} "
             f"direction={idea['direction'] or 'none'} entry={idea['entry'] or 'none'} "
             f"target={idea['target'] or 'none'} stop={idea['stop'] or 'none'} "
-            f"thesis={idea['thesis'] or 'none'}"
+            f"thesis={idea['thesis'] or 'none'}{record}"
         )
     return "\n".join(lines) + "\n"
 
@@ -215,6 +221,44 @@ def _row_tickers(item_ticker: object, x_ticker: object, st_symbols: object) -> s
     return found
 
 
+def _author_notes(path: Path) -> dict[tuple[str, str], str]:
+    """Track-record text per (source, author) from cached price history; best-effort, never raises."""
+    try:
+        bars = market_data.load_bars(path)
+        if bars.empty:
+            return {}
+        outcomes = scorecard.compute_outcomes(scorecard.collect_calls(path), bars)
+        card = scorecard.author_scorecard(outcomes)
+        return {
+            (row.source, row.author_key): note
+            for row in card.itertuples(index=False)
+            if (note := scorecard.author_note(row))
+        }
+    except Exception:  # noqa: BLE001 - enrichment must never block a consolidation
+        return {}
+
+
+def _top_unmuted(
+    path: Path,
+    *,
+    source: str,
+    limit: int,
+    muted: set[str],
+    notes: dict[tuple[str, str], str],
+    **filters: Any,
+) -> list[dict]:
+    """Top ideas for a source minus muted authors, each tagged with its author's track record."""
+    pool = limit * 4 if muted else limit
+    ideas = stocktwits_rankings.top_ideas(path, source=source, limit=pool, **filters)
+    if muted:
+        ideas = [i for i in ideas if edge_store.author_key(i.get("author")) not in muted][:limit]
+    for idea in ideas:
+        note = notes.get((source, edge_store.author_key(idea.get("author"))))
+        if note:
+            idea["author_note"] = note
+    return ideas
+
+
 def consolidate(
     path: Path,
     *,
@@ -247,14 +291,16 @@ def consolidate(
         ensure_schema(db)
     x_status = stocktwits_rankings.status(path, source="x")
     st_status = stocktwits_rankings.status(path, source="stocktwits")
-    x_ideas = stocktwits_rankings.top_ideas(
-        path, source="x", limit=x_limit,
+    muted = edge_store.muted_authors(path)
+    notes = _author_notes(path)
+    x_ideas = _top_unmuted(
+        path, source="x", limit=x_limit, muted=muted["x"], notes=notes,
         start_date=x_bounds[0] if x_bounds else None,
         end_date=x_bounds[1] if x_bounds else None,
         tickers=normalized_tickers or None,
     )
-    st_ideas = stocktwits_rankings.top_ideas(
-        path, source="stocktwits", limit=st_limit,
+    st_ideas = _top_unmuted(
+        path, source="stocktwits", limit=st_limit, muted=muted["stocktwits"], notes=notes,
         start_date=st_bounds[0] if st_bounds else None,
         end_date=st_bounds[1] if st_bounds else None,
         tickers=normalized_tickers or None,
@@ -710,12 +756,19 @@ def build_chat_context(
     if ideas_frame is not None and not ideas_frame.empty:
         lines = [f"Current consolidated trading suggestions ({len(ideas_frame)} shown):"]
         for _, row in ideas_frame.head(30).iterrows():
+            setup = ""
+            if row.get("setup") and pd.notna(row.get("setup")):
+                setup = f" setup_state={row.get('setup')}"
+                if pd.notna(row.get("last_price")):
+                    setup += f" last_price={float(row.get('last_price')):,.2f}"
+                if pd.notna(row.get("rr")):
+                    setup += f" reward_risk={float(row.get('rr')):.2f}"
             lines.append(
                 f"- #{row.get('rank')} [{row.get('source')}] ticker={row.get('ticker') or 'unknown'} "
                 f"direction={row.get('direction') or 'none'} entry={row.get('entry') or 'none'} "
                 f"target={row.get('target') or 'none'} stop={row.get('stop') or 'none'} "
                 f"score={row.get('score')} author={row.get('author') or 'unknown'} "
-                f"date={row.get('created_at') or 'unknown'} | thesis={row.get('thesis') or 'none'} "
+                f"date={row.get('created_at') or 'unknown'}{setup} | thesis={row.get('thesis') or 'none'} "
                 f"| rationale={row.get('rationale') or 'none'}"
             )
         sections.append("\n".join(lines))

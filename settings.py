@@ -128,6 +128,27 @@ def stocktwits() -> dict[str, Any]:
         return defaults
 
 
+def edge() -> dict[str, Any]:
+    """Price-validation / backtest settings with defaults, so older config.toml files keep working."""
+    defaults: dict[str, Any] = {
+        "bars_range": "1y",
+        "stale_hours": 12,
+        "max_symbols_per_refresh": 150,
+        "request_timeout_s": 8,
+        "horizons": [1, 3, 5, 20],
+        "scorecard_horizon": 5,
+        "min_calls": 5,
+        "min_rr": 1.5,
+        "near_entry_pct": 0.5,
+        "tight_stop_atr": 0.5,
+        "velocity_spike": 3.0,
+    }
+    try:
+        return {**defaults, **section("edge")}
+    except KeyError:
+        return defaults
+
+
 def display_timezone() -> str:
     try:
         return get("market.display_timezone")
