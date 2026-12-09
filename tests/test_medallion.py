@@ -213,7 +213,10 @@ class MedallionTests(unittest.TestCase):
                 statements = []
                 db.set_trace_callback(statements.append)
                 medallion.init_schema(db)
-                self.assertEqual(statements, ["PRAGMA user_version"])
+                self.assertEqual(statements[0], "PRAGMA user_version")
+                # Only the timezone check follows: plain reads, no DDL or writes.
+                self.assertLessEqual(len(statements), 3)
+                self.assertTrue(all(s.lstrip().upper().startswith("SELECT") for s in statements[1:]), statements)
 
     def test_run_log_records_success_and_failure(self):
         first = medallion.start_run(self.db, "feed", "m")
@@ -1275,6 +1278,36 @@ class DashboardTests(unittest.TestCase):
             finally:
                 del os.environ["DB_PATH"]
                 del os.environ["DASHBOARD_PREFS"]
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class MarketTimezoneTests(unittest.TestCase):
+    def test_changing_the_timezone_rebuckets_stored_posts_once(self):
+        # 05:30 UTC on Dec 9 is 11:30 PM Dec 8 in Chicago but already 12:30 AM Dec 9 in New York.
+        late = "2026-12-09T05:30:00+00:00"
+        with patch.object(medallion.settings, "market_timezone", return_value="America/New_York"):
+            db = sqlite3.connect(":memory:")
+            medallion.init_schema(db)
+            stocktwits_store.ensure_schema(db)
+            medallion.write_bronze(
+                db, tweet_id="1", author="@a", url="https://x.com/a/status/1", text="t",
+                feed_url="f", posted_at=late,
+            )
+            db.execute(
+                "INSERT INTO st_messages (message_id, username, body, url, created_at, market_date, fetched_at, raw) "
+                "VALUES ('9', 'u', 'b', 'https://stocktwits.com/u/message/9', ?, '2026-12-09', ?, '{}')",
+                (late, late),
+            )
+            db.commit()
+            self.assertEqual(db.execute("SELECT market_date FROM bronze_tweets").fetchone()[0], "2026-12-09")
+        with patch.object(medallion.settings, "market_timezone", return_value="America/Chicago"):
+            medallion.init_schema(db)
+            self.assertEqual(db.execute("SELECT market_date FROM bronze_tweets").fetchone()[0], "2026-12-08")
+            self.assertEqual(db.execute("SELECT market_date FROM st_messages").fetchone()[0], "2026-12-08")
+            self.assertEqual(medallion.sync_market_dates(db), 0)  # already applied: no work
 
 
 if __name__ == "__main__":

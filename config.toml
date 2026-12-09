@@ -42,8 +42,10 @@ google_account = ""                # Google account to pick when renewing (blank
 database = "seen_tweets.db"        # override: DB_PATH
 
 [market]
-# Posts are bucketed into calendar days in this timezone.
-timezone = "America/New_York"
+# Posts are bucketed into calendar days in this timezone, and "Today" / "Last 7 days" follow it.
+# Use your own timezone so a day ends at your midnight. Changing it re-buckets stored posts
+# automatically the next time the app or a run opens the database.
+timezone = "America/Chicago"
 # Timestamps in dashboard and Admin tables are displayed in this timezone (CST/CDT).
 display_timezone = "America/Chicago"
 
