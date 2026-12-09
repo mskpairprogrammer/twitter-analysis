@@ -9,7 +9,6 @@ rank a blended list.
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -18,6 +17,7 @@ import streamlit as st
 import analytics
 import combined_rankings
 import dashboard
+import date_window
 import extractors
 import market_data
 import medallion
@@ -132,6 +132,15 @@ def _format_window_label(start: str, end: str) -> str:
     return f"{start} → {end}"
 
 
+def _job_window(job: combined_rankings.CombinedStatus) -> str:
+    """The date window a ranking was made for, as one label (X and Stocktwits share a window)."""
+    x_label = _format_window_label(job.x_start_date, job.x_end_date) if job.x_start_date and job.x_end_date else "All time"
+    st_label = (
+        _format_window_label(job.st_start_date, job.st_end_date) if job.st_start_date and job.st_end_date else "All time"
+    )
+    return x_label if x_label == st_label else f"X: {x_label} | Stocktwits: {st_label}"
+
+
 @st.fragment
 def _sentiment_chart_section(
     path: Path,
@@ -213,6 +222,7 @@ def _render_consolidated_results(
     path: Path,
     current: combined_rankings.CombinedStatus,
     *,
+    latest: combined_rankings.CombinedStatus | None = None,
     x_start: str | None,
     x_end: str | None,
     st_start: str | None,
@@ -225,31 +235,42 @@ def _render_consolidated_results(
         st.info("Run a consolidation to see a combined ranking.")
         return empty
     stamp = analytics.format_timestamp(current.created_at, settings.display_timezone())
-    window_parts = []
-    if current.x_start_date and current.x_end_date:
-        window_parts.append(f"X: {_format_window_label(current.x_start_date, current.x_end_date)}")
-    if current.st_start_date and current.st_end_date:
-        window_parts.append(f"Stocktwits: {_format_window_label(current.st_start_date, current.st_end_date)}")
-    window_suffix = f" · Dates: {' | '.join(window_parts)}" if window_parts else ""
+    job_window = _job_window(current)
+    window_suffix = f" · Dates: {job_window}"
     ticker_suffix = (
         f" · Tickers: {', '.join('$' + t for t in current.tickers.split(',') if t)}"
         if current.tickers
         else ""
     )
     st.caption(
-        f"Last consolidated: {stamp} · Gemini model: {current.model} · "
+        f"Consolidated: {stamp} · Gemini model: {current.model} · "
         f"from {current.x_count} X and {current.st_count} Stocktwits ideas{window_suffix}{ticker_suffix}."
     )
+    if latest is not None and latest.job_id and latest.job_id != current.job_id:
+        if latest.status == "error":
+            st.warning(f"The newest consolidation failed ({latest.error}); showing the last good ranking for this period.")
+        else:
+            st.caption(f"A newer ranking exists for {_job_window(latest)}; this one matches the period you're viewing.")
     if current.status == "error":
         st.error(f"Last consolidation failed: {current.error}")
         return empty
+    viewing = _format_window_label(x_start, x_end) if x_start and x_end else "All time"
+    # An all-time ranking covers every period, so it is filtered to the one being viewed; a ranking
+    # for another specific period is shown whole (filtering it would usually leave nothing).
+    mismatch = _job_window(current) not in (viewing, "All time")
+    if mismatch:
+        # A ranking for another period: show it whole rather than filtering it down to nothing.
+        st.info(
+            f"This ranking was made for **{_job_window(current)}**, not the period you're viewing "
+            f"(**{viewing}**). Click **Consolidate with Gemini** above to rank this period's ideas."
+        )
     frame, total_items = _cached_items_frame(
         str(path),
         current.job_id,
-        x_start,
-        x_end,
-        st_start,
-        st_end,
+        None if mismatch else x_start,
+        None if mismatch else x_end,
+        None if mismatch else st_start,
+        None if mismatch else st_end,
         active_tickers,
     )
     if total_items == 0:
@@ -257,8 +278,8 @@ def _render_consolidated_results(
         return empty
     if frame.empty:
         st.info(
-            f"None of the {total_items} consolidated ideas match the active date/ticker filters. "
-            "Re-consolidate for these filters or adjust the sidebar filters."
+            f"None of the {total_items} ideas in this ranking match the active date/ticker filters. "
+            "Click **Consolidate with Gemini** above to rank this period's ideas, or adjust the sidebar filters."
         )
         return empty
     if is_filtered and len(frame) < total_items:
@@ -414,29 +435,6 @@ def _chat_section(
     st.rerun()
 
 
-def _resolve_source_window(
-    state_key: str,
-    review: stocktwits_rankings.RankingStatus,
-    source_name: str,
-) -> tuple[str, str, str, str]:
-    """Return `(start, end, label, origin)` from the source page's window, review job, or default."""
-    saved = st.session_state.get(state_key)
-    if isinstance(saved, dict) and saved.get("start") and saved.get("end"):
-        start, end = str(saved["start"]), str(saved["end"])
-        label = str(saved.get("label") or _format_window_label(start, end))
-        return start, end, label, f"from {source_name} window"
-    if review.start_date and review.end_date:
-        return (
-            review.start_date,
-            review.end_date,
-            _format_window_label(review.start_date, review.end_date),
-            f"from latest {source_name} review",
-        )
-    today = datetime.now(medallion.market_tz()).date()
-    start, end = analytics.resolve_range("Last 7 days", today)
-    return start, end, f"Last 7 days ({start} → {end})", f"default (visit {source_name} to change)"
-
-
 def main() -> None:
     if not st.session_state.get("_app_shell"):
         st.set_page_config(page_title="Combined trade ideas", page_icon="🧭", layout="wide")
@@ -457,34 +455,21 @@ def main() -> None:
     x_status = stocktwits_rankings.status(path, source="x")
     st_status = stocktwits_rankings.status(path, source="stocktwits")
     current = combined_rankings.latest(path)
-    x_win_start, x_win_end, x_win_label, x_origin = _resolve_source_window("x_date_window", x_status, "X")
-    st_win_start, st_win_end, st_win_label, st_origin = _resolve_source_window(
-        "st_date_window", st_status, "Stocktwits"
-    )
+
+    win_start, win_end, _label = date_window.choose_period(path)
+    # "All time" means no date filter, so ideas without a stored date still count.
+    filter_by_dates = (win_start, win_end) != date_window.ALL_TIME
+    x_start, x_end = (win_start, win_end) if filter_by_dates else (None, None)
+    st_start, st_end = x_start, x_end
+    # Prefer a ranking made for exactly this period; otherwise fall back to the latest one.
+    for_window = combined_rankings.latest_for_window(path, x_start, x_end)
+    shown = for_window if for_window.job_id else current
 
     with st.sidebar:
-        st.subheader("Filters")
-        filter_by_dates = st.checkbox(
-            "Filter by X & Stocktwits dates",
-            value=True,
-            key="combined_filter_by_source_dates",
-            help=(
-                "Filter both Gemini consolidation inputs and the consolidated table using the "
-                "date ranges set on the X Dashboard and Stocktwits Feed windows."
-            ),
-        )
-        st.caption(f"**X:** {x_win_label} ({x_origin})")
-        st.caption(f"**Stocktwits:** {st_win_label} ({st_origin})")
-        if not filter_by_dates:
-            st.caption("Date filter is off — using all reviewed posts from the latest review per source.")
-
-        x_start, x_end = (x_win_start, x_win_end) if filter_by_dates else (None, None)
-        st_start, st_end = (st_win_start, st_win_end) if filter_by_dates else (None, None)
-
         x_sig = (x_status.job_id, x_status.completed, x_status.failed)
         st_sig = (st_status.job_id, st_status.completed, st_status.failed)
         ticker_options = _cached_ticker_options(
-            str(path), x_sig, st_sig, current.job_id, x_start, x_end, st_start, st_end
+            str(path), x_sig, st_sig, shown.job_id, x_start, x_end, st_start, st_end
         )
         selected_tickers = st.multiselect(
             "Tickers",
@@ -536,6 +521,8 @@ def main() -> None:
         "Consolidate with Gemini",
         disabled=bool(missing) or no_reviews or no_matching_ideas,
         key="combined_consolidate",
+        # Highlight it when nothing has been ranked for the period being viewed.
+        type="secondary" if for_window.job_id else "primary",
     ):
         with st.spinner("Asking Gemini to consolidate the top ideas…"):
             try:
@@ -570,7 +557,8 @@ def main() -> None:
 
     ideas_frame = _render_consolidated_results(
         path,
-        current,
+        shown,
+        latest=current,
         x_start=x_start,
         x_end=x_end,
         st_start=st_start,

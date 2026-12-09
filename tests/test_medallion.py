@@ -872,8 +872,9 @@ class CombinedRankingTests(unittest.TestCase):
 
         fake_client = type("Client", (), {"models": FakeModels()})()
         models = combined_rankings.list_gemini_chat_models(client=fake_client, fetch_remote=True)
+        self.assertEqual(models[0], "gemini-4-neon")  # configured chat default is always first
         self.assertEqual(
-            models[:5],
+            models[1:6],
             ["gemini-3.5-pro", "gemini-2.5-pro", "gemini-pro-latest", "gemini-2.5-flash", "gemini-3.5-flash-lite"],
         )
         self.assertNotIn("text-embedding-004", models)
@@ -1120,7 +1121,7 @@ class DashboardTests(unittest.TestCase):
         for period in analytics.PERIODS:
             app = self.run_dashboard(True, period)
             self.assertFalse(app.exception, f"{period}: {app.exception}")
-            self.assertEqual(len(app.tabs), 6)
+            self.assertEqual(len(app.tabs), 7)
             self.assertEqual(len(app.metric), 5)
 
     def test_all_time_period_counts_every_day(self):
@@ -1142,7 +1143,7 @@ class DashboardTests(unittest.TestCase):
                 sentiment_box = next(m for m in app.multiselect if m.label == "Sentiment")
                 sentiment_box.set_value(["bullish"]).run()
                 self.assertFalse(app.exception, app.exception)
-                self.assertTrue(any("1 of 2 analyzed posts" in c.value for c in app.caption))
+                self.assertTrue(any("1 of 2 posts" in c.value for c in app.caption))
             finally:
                 del os.environ["DB_PATH"]
 
@@ -1257,20 +1258,20 @@ class DashboardTests(unittest.TestCase):
             try:
                 app = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
                 app.sidebar.radio[0].set_value("All time").run()
-                # Move the first column of silver_tips right, save, and verify reload persists it.
+                # Move the first column of silver_tips (posted) right, save, and verify reload persists it.
                 next(b for b in app.button if b.key == "col_right_silver_tips").click().run()
                 self.assertFalse(app.exception, app.exception)
-                self.assertEqual(app.session_state["col_order_silver_tips"][1], "market_date")
+                self.assertEqual(app.session_state["col_order_silver_tips"][1], "posted_at")
                 next(b for b in app.button if b.key == "col_save_silver_tips").click().run()
                 self.assertFalse(app.exception, app.exception)
 
                 reloaded = AppTest.from_file(str(DASHBOARD), default_timeout=30).run()
                 reloaded.sidebar.radio[0].set_value("All time").run()
-                self.assertEqual(reloaded.session_state["col_order_silver_tips"][1], "market_date")
+                self.assertEqual(reloaded.session_state["col_order_silver_tips"][1], "posted_at")
 
                 next(b for b in reloaded.button if b.key == "col_reset_silver_tips").click().run()
                 self.assertFalse(reloaded.exception, reloaded.exception)
-                self.assertEqual(reloaded.session_state["col_order_silver_tips"][0], "market_date")
+                self.assertEqual(reloaded.session_state["col_order_silver_tips"][0], "posted_at")
             finally:
                 del os.environ["DB_PATH"]
                 del os.environ["DASHBOARD_PREFS"]

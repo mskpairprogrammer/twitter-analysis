@@ -158,6 +158,64 @@ def evaluate(
     return Setup(side, entry_px, target_px, stop_px, price, rr, dist, progress, stop_atr, state, tuple(flags))
 
 
+@dataclass(frozen=True)
+class PlanResult:
+    outcome: str
+    exit_px: float | None = None
+    fill_date: str | None = None
+    bars_held: int = 0
+
+
+def replay_plan(
+    bars: pd.DataFrame | None,
+    side: str,
+    entry: float,
+    target: float | None,
+    stop: float | None,
+    start_date: str,
+    *,
+    fill_within: int | None = None,
+    hold_for: int | None = None,
+) -> PlanResult:
+    """Walk daily bars from `start_date`: fill at entry, then see whether stop or target is hit first.
+
+    A bar that touches both stop and target counts as a stop (daily bars can't order them). A plan
+    that isn't filled within `fill_within` bars is "Not triggered"; a filled plan still unresolved
+    after `hold_for` bars is "Timed out" at that bar's close.
+    """
+    if bars is None or bars.empty:
+        return PlanResult("No data")
+    since = bars[bars["bar_date"] >= start_date].sort_values("bar_date")
+    if since.empty:
+        return PlanResult("No data")
+    sign = 1 if side == "long" else -1
+    fill_index: int | None = None
+    outcome = "Not triggered"
+    exit_px: float | None = None
+    fill_date: str | None = None
+    held = 0
+    for index, bar in enumerate(since.itertuples(index=False)):
+        if pd.isna(bar.low) or pd.isna(bar.high):
+            continue
+        if fill_index is None:
+            if fill_within is not None and index >= fill_within:
+                break
+            if not (bar.low <= entry <= bar.high):
+                continue
+            fill_index, fill_date = index, str(bar.bar_date)
+        held = index - fill_index
+        stop_hit = stop is not None and (bar.low <= stop if sign > 0 else bar.high >= stop)
+        target_hit = target is not None and (bar.high >= target if sign > 0 else bar.low <= target)
+        if stop_hit:
+            return PlanResult("Stopped out", float(stop), fill_date, held)
+        if target_hit:
+            return PlanResult("Target hit", float(target), fill_date, held)
+        outcome = "Open"
+        if hold_for is not None and held >= hold_for:
+            return PlanResult("Timed out", float(bar.close), fill_date, held)
+    return PlanResult(outcome, exit_px, fill_date, held)
+
+
 def annotate(
     frame: pd.DataFrame,
     quotes: dict[str, dict[str, Any]],

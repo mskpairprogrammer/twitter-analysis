@@ -91,6 +91,14 @@ def gemini_chat_models() -> list[str]:
     return models
 
 
+def gemini_chat_default() -> str:
+    """Model preselected in the Combined chat (listed first); empty means strongest available."""
+    try:
+        return str(get("llm.gemini_chat_default")).strip()
+    except KeyError:
+        return ""
+
+
 def target_url() -> str:
     return _env("TARGET_URL") or get("scraper.target_url")
 
@@ -117,10 +125,17 @@ def stocktwits() -> dict[str, Any]:
         "url": "https://mcp.stocktwits.com/mcp",
         "token_file": "stocktwits_oauth.json",
         "callback_port": 8765,
+        "browser_profile": "stocktwits_browser_profile",
+        "auto_renew_login": True,
+        "login_headless": True,
+        "google_account": "",
         "lookback_days": 7,
         "max_pages": 100,
         "time_budget_s": 90,
         "max_price_symbols": 5,
+        "auto_task_name": "StocktwitsAutoSync",
+        "auto_interval_minutes": 30,
+        "auto_review_days": 7,
     }
     try:
         return {**defaults, **section("stocktwits")}
@@ -128,13 +143,37 @@ def stocktwits() -> dict[str, Any]:
         return defaults
 
 
+PIPELINE_DEFAULTS: dict[str, Any] = {
+    "task_name": "TradeIdeasPipeline",
+    "interval_minutes": 60,
+    "x_max_posts": 100,
+    "x_max_scrolls": 40,
+    "x_min_interval_minutes": 120,
+    "x_visible_login_retry": True,
+    "start_ollama": True,
+    "gemini_x_limit": 10,
+    "gemini_st_limit": 10,
+    "gemini_combined_limit": 10,
+    "step_timeout_minutes": 50,
+}
+
+
+def pipeline() -> dict[str, Any]:
+    """Unattended end-to-end pipeline settings (auto_pipeline.py) with defaults."""
+    try:
+        return {**PIPELINE_DEFAULTS, **section("pipeline")}
+    except KeyError:
+        return dict(PIPELINE_DEFAULTS)
+
+
 def edge() -> dict[str, Any]:
     """Price-validation / backtest settings with defaults, so older config.toml files keep working."""
     defaults: dict[str, Any] = {
         "bars_range": "1y",
         "stale_hours": 12,
-        "max_symbols_per_refresh": 150,
-        "request_timeout_s": 8,
+        "max_symbols_per_refresh": 400,
+        "download_workers": 12,
+        "request_timeout_s": 6,
         "horizons": [1, 3, 5, 20],
         "scorecard_horizon": 5,
         "min_calls": 5,
@@ -142,6 +181,11 @@ def edge() -> dict[str, Any]:
         "near_entry_pct": 0.5,
         "tight_stop_atr": 0.5,
         "velocity_spike": 3.0,
+        "benchmark": "SPY",
+        "cluster_days": 5,
+        "recent_fraction": 0.4,
+        "plan_fill_bars": 3,
+        "plan_hold_bars": 10,
     }
     try:
         return {**defaults, **section("edge")}
@@ -157,7 +201,9 @@ def display_timezone() -> str:
 
 
 if __name__ == "__main__":
-    data = config() if len(sys.argv) < 2 else section(sys.argv[1])
+    data = config() if len(sys.argv) < 2 or sys.argv[1] == "pipeline" else section(sys.argv[1])
+    if len(sys.argv) > 1 and sys.argv[1] == "pipeline":
+        data = pipeline()
     if len(sys.argv) > 1 and sys.argv[1] == "schedule":
         data = {**data, "task_name": task_name()}  # include the SCHEDULE_TASK_NAME override
     print(json.dumps(data))

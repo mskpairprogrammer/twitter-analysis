@@ -18,10 +18,10 @@ OUTCOME_ICONS = {
 def main() -> None:
     path = _common.page_setup("Journal", "📓")
     st.title("📓 Paper-trade journal")
-    st.caption(
-        "Log setups you want to follow without risking money. Each entry is replayed over daily bars since it "
-        "was logged: did price reach the entry, then the stop or the target first? When one daily bar touches "
-        "both, the stop is assumed to hit first. Not financial advice."
+    st.markdown(
+        "**Track setups you like without risking money — and see automatically whether entry, target, or stop hit first:**\n"
+        "1. Send setups here with one click from **🎯 Setups**, or add one manually below.\n"
+        "2. Click **🔄 Refresh prices** to update live P&L %, R-multiple, and entry/stop/target alerts."
     )
     entries = edge_store.journal(path)
     symbols = market_data.normalize_symbols(entries["ticker"]) if not entries.empty else []

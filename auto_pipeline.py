@@ -1,0 +1,375 @@
+"""One unattended run of everything, with no clicks:
+
+    Ollama -> X scrape (+ classify) -> Stocktwits sync -> Stocktwits classify
+           -> X review -> Stocktwits review -> Gemini combined ranking
+
+Reviews and the Gemini ranking cover the period chosen in the app's shared date panel (saved in the
+database by date_window.py; "Last 7 days" until you pick one). `--review-days N` overrides it.
+
+    python auto_pipeline.py [--skip STEP ...] [--review-days N] [--force-x] [--force-gemini]
+
+The Windows scheduled task from Combined > Automation runs it every [pipeline] interval_minutes.
+Sign-ins renew themselves: X from the Google session in `x_browser_profile/` (x_login.py) and
+Stocktwits from `stocktwits_browser_profile/` (stocktwits_browser.py). Ollama is started if it isn't
+running. Every step runs even when an earlier one fails, so stored posts still get reviewed and ranked.
+Results go to `logs/pipeline.log` and `logs/pipeline_status.json`; the exit code is non-zero when a
+step failed, so Task Scheduler shows it as the last result.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlsplit
+
+import combined_rankings
+import date_window
+import extractors
+import medallion
+import settings
+import stocktwits_auto
+import stocktwits_rankings
+import stocktwits_store
+import x_trade_scraper
+
+PROJECT_DIR = settings.ROOT
+LOG_PATH = PROJECT_DIR / "logs" / "pipeline.log"
+STATUS_PATH = PROJECT_DIR / "logs" / "pipeline_status.json"
+LOCK_PATH = PROJECT_DIR / "logs" / "pipeline.lock"
+SCRAPE_LOG = PROJECT_DIR / "logs" / "scrape.log"
+STEPS = ("ollama", "x_scrape", "st_sync", "st_classify", "x_review", "st_review", "gemini")
+STEP_LABELS = {
+    "ollama": "Ollama",
+    "x_scrape": "X scrape + classify",
+    "st_sync": "Stocktwits sync",
+    "st_classify": "Stocktwits classify",
+    "x_review": "X review",
+    "st_review": "Stocktwits review",
+    "gemini": "Gemini ranking",
+}
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class Skipped(Exception):
+    """A step had nothing to do (not a failure)."""
+
+
+def _log(message: str) -> None:
+    stocktwits_auto._log(message, LOG_PATH)
+
+
+# ------------------------------------------------------------------ Ollama
+
+
+def _ollama_root() -> str | None:
+    """`http://host:port` of the configured Ollama server, or None when it isn't on this computer."""
+    base = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+    parts = urlsplit(base)
+    if (parts.hostname or "").lower() not in ("localhost", "127.0.0.1", "::1"):
+        return None
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _ollama_up(root: str) -> bool:
+    try:
+        urllib.request.urlopen(f"{root}/api/tags", timeout=3).close()
+        return True
+    except OSError:
+        return False
+
+
+def _ollama_executable() -> str | None:
+    found = shutil.which("ollama")
+    if found:
+        return found
+    local = os.getenv("LOCALAPPDATA")
+    if local:
+        candidate = Path(local) / "Programs" / "Ollama" / "ollama.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def ensure_ollama(
+    *, start: bool = True, timeout_s: float = 60.0,
+    sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+) -> str:
+    root = _ollama_root()
+    if root is None:
+        raise Skipped("Ollama is on another computer; not managed here")
+    if _ollama_up(root):
+        return "already running"
+    if not start:
+        raise RuntimeError("Ollama isn't running (start_ollama = false)")
+    executable = _ollama_executable()
+    if executable is None:
+        raise RuntimeError("Ollama isn't running and the `ollama` program wasn't found")
+    flags = _NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(
+        [executable, "serve"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=flags, start_new_session=(sys.platform != "win32"),
+    )
+    deadline = clock() + timeout_s
+    while clock() < deadline:
+        sleep(1.0)
+        if _ollama_up(root):
+            return "started"
+    raise RuntimeError(f"Started Ollama but it didn't answer within {int(timeout_s)}s")
+
+
+# ------------------------------------------------------------------ X scrape
+
+
+def _last_x_run(path: Path) -> dict[str, Any] | None:
+    with closing(medallion.connect(path)) as db:
+        medallion.init_schema(db)
+        row = db.execute(
+            "SELECT started_at, finished_at, posts_captured, tips_found, status, error "
+            "FROM runs ORDER BY run_id DESC LIMIT 1"
+        ).fetchone()
+    if row is None:
+        return None
+    return dict(zip(("started_at", "finished_at", "posts_captured", "tips_found", "status", "error"), row))
+
+
+def _scrape_command(cfg: dict[str, Any], *, headless: bool) -> list[str]:
+    return [
+        sys.executable, "-u", str(PROJECT_DIR / "x_trade_scraper.py"),
+        "--max-posts", str(int(cfg["x_max_posts"])), "--max-scrolls", str(int(cfg["x_max_scrolls"])),
+        "--headless" if headless else "--no-headless", "--log-file", str(SCRAPE_LOG),
+    ]
+
+
+def run_x_scrape(
+    path: Path, cfg: dict[str, Any], *, force: bool = False,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+) -> str:
+    last = _last_x_run(path)
+    min_gap = timedelta(minutes=int(cfg["x_min_interval_minutes"]))
+    if not force and last and last["status"] == "ok" and last["started_at"]:
+        started = datetime.fromisoformat(last["started_at"])
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        if now() - started < min_gap:
+            raise Skipped(f"last X scrape was under {int(cfg['x_min_interval_minutes'])} min ago")
+
+    timeout_s = int(cfg["step_timeout_minutes"]) * 60
+
+    def scrape(headless: bool) -> int:
+        result = runner(
+            _scrape_command(cfg, headless=headless), cwd=str(PROJECT_DIR), stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW,
+            env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}, timeout=timeout_s,
+        )
+        return result.returncode
+
+    try:
+        code = scrape(headless=True)
+        if code == x_trade_scraper.LOGIN_REQUIRED_EXIT and cfg.get("x_visible_login_retry", True):
+            # Google sometimes refuses a hidden browser; one visible try usually gets through.
+            code = scrape(headless=False)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"X scrape still running after {int(cfg['step_timeout_minutes'])} min") from error
+    if code == x_trade_scraper.LOGIN_REQUIRED_EXIT:
+        raise RuntimeError(
+            "X login expired and couldn't be renewed automatically. "
+            "Run `python x_trade_scraper.py --login` once (sign in with Google). See logs/scrape.log."
+        )
+    latest = _last_x_run(path) or {}
+    if code != 0:
+        reason = latest.get("error") if latest.get("status") == "error" else None
+        raise RuntimeError(f"X scrape failed (exit {code}): {reason or 'see logs/scrape.log'}")
+    return f"{latest.get('posts_captured') or 0} new posts, {latest.get('tips_found') or 0} tips"
+
+
+# ------------------------------------------------------------------ reviews and Gemini
+
+
+def run_review(
+    path: Path, source: str, first: str, last: str, *, timeout_s: float, poll_s: float,
+    sleep: Callable[[float], None],
+) -> tuple[str, int]:
+    """Review the date range for one source; returns (detail, posts newly scored by Ollama)."""
+    try:
+        status = stocktwits_auto._run_worker_job(
+            lambda: stocktwits_rankings.start(path, first, last, source=source),
+            lambda: stocktwits_rankings.status(path, source=source),
+            timeout_s=timeout_s, interval_s=poll_s, sleep=sleep,
+        )
+    except ValueError as error:  # e.g. no actionable posts in the range
+        raise Skipped(str(error)) from error
+    if status.state == "error":
+        raise RuntimeError(status.error or "review worker failed")
+    fresh = max(status.completed - status.reused - status.failed, 0)
+    detail = f"{first} → {last}: {status.completed}/{status.total} reviewed ({fresh} new"
+    detail += f", {status.failed} failed)" if status.failed else ")"
+    return detail, fresh
+
+
+def run_gemini(path: Path, cfg: dict[str, Any], first: str, last: str, *, fresh: int, force: bool = False) -> str:
+    missing = extractors.missing_key("gemini")
+    if missing:
+        raise Skipped(f"set {missing} in .env to enable the Gemini ranking")
+    previous = combined_rankings.latest(path)
+    same_window = (previous.x_start_date, previous.x_end_date, previous.st_start_date, previous.st_end_date) == (
+        first, last, first, last,
+    )
+    if not force and fresh == 0 and previous.status == "completed" and same_window and not previous.tickers:
+        raise Skipped("no newly reviewed posts since the last ranking")
+    try:
+        combined_rankings.consolidate(
+            path,
+            x_limit=int(cfg["gemini_x_limit"]), st_limit=int(cfg["gemini_st_limit"]),
+            combined_limit=int(cfg["gemini_combined_limit"]),
+            x_start=first, x_end=last, st_start=first, st_end=last,
+        )
+    except ValueError as error:  # no reviewed ideas in the window
+        raise Skipped(str(error)) from error
+    current = combined_rankings.latest(path)
+    return f"{first} → {last}: ranked from {current.x_count} X + {current.st_count} Stocktwits ideas"
+
+
+# ------------------------------------------------------------------ the pipeline
+
+
+def run_pipeline(
+    path: Path,
+    *,
+    skip: tuple[str, ...] = (),
+    review_days: int | None = None,
+    force_x: bool = False,
+    force_gemini: bool = False,
+    poll_s: float = 5.0,
+    sleep: Callable[[float], None] = time.sleep,
+    log: Callable[[str], None] = _log,
+) -> dict[str, Any]:
+    cfg = settings.pipeline()
+    today = datetime.now(medallion.market_tz()).date()
+    if review_days:
+        days = max(int(review_days), 1)
+        first, last = (today - timedelta(days=days - 1)).isoformat(), today.isoformat()
+        window_label = f"Last {days} days ({first} → {last})"
+    else:
+        first, last, window_label = date_window.saved_window(path, today)
+    timeout_s = int(cfg["step_timeout_minutes"]) * 60
+    steps: dict[str, dict[str, str]] = {}
+    result: dict[str, Any] = {
+        "started_at": medallion.utc_now(), "window": [first, last], "window_label": window_label, "steps": steps,
+    }
+    log(f"Window: {window_label}")
+
+    def record(name: str, status: str, detail: str = "") -> None:
+        steps[name] = {"status": status, "detail": detail}
+        log(f"[{name}] {status}{': ' + detail if detail else ''}")
+
+    def attempt(name: str, action: Callable[[], str]) -> None:
+        if name in skip:
+            record(name, "skipped", "turned off for this run")
+            return
+        try:
+            record(name, "ok", action())
+        except Skipped as reason:
+            record(name, "skipped", str(reason))
+        except Exception as error:  # noqa: BLE001 - one failed step must not stop the others
+            record(name, "error", str(error) or type(error).__name__)
+
+    with closing(medallion.connect(path)) as db:
+        medallion.init_schema(db)
+        stocktwits_store.ensure_schema(db)
+        combined_rankings.ensure_schema(db)
+
+    attempt("ollama", lambda: ensure_ollama(start=bool(cfg["start_ollama"]), sleep=sleep))
+    attempt("x_scrape", lambda: run_x_scrape(path, cfg, force=force_x))
+
+    stocktwits_steps = {"sync": "st_sync", "classify": "st_classify"}
+    if {"st_sync", "st_classify"} <= set(skip):
+        record("st_sync", "skipped", "turned off for this run")
+        record("st_classify", "skipped", "turned off for this run")
+    else:
+        try:
+            st_result = stocktwits_auto.run_pipeline(
+                path, sync="st_sync" not in skip, classify="st_classify" not in skip, review=False,
+                wait_timeout_s=timeout_s, poll_s=poll_s, sleep=sleep, log=lambda _message: None,
+            )
+            for name, step in st_result["steps"].items():
+                record(stocktwits_steps[name], step["status"], step.get("detail", ""))
+            for name in ("st_sync", "st_classify"):
+                if name in skip:
+                    record(name, "skipped", "turned off for this run")
+        except Exception as error:  # noqa: BLE001
+            record("st_sync", "error", f"{type(error).__name__}: {error}")
+
+    fresh = 0
+
+    def review(source: str) -> str:
+        nonlocal fresh
+        detail, new = run_review(path, source, first, last, timeout_s=timeout_s, poll_s=poll_s, sleep=sleep)
+        fresh += new
+        return detail
+
+    attempt("x_review", lambda: review("x"))
+    attempt("st_review", lambda: review("stocktwits"))
+    attempt("gemini", lambda: run_gemini(path, cfg, first, last, fresh=fresh, force=force_gemini))
+
+    result["finished_at"] = medallion.utc_now()
+    result["ok"] = all(step["status"] != "error" for step in steps.values())
+    return result
+
+
+def write_status(result: dict[str, Any], status_path: Path | None = None) -> None:
+    stocktwits_auto.write_status(result, status_path or STATUS_PATH)
+
+
+def read_status(status_path: Path | None = None) -> dict[str, Any] | None:
+    return stocktwits_auto.read_status(status_path or STATUS_PATH)
+
+
+def run_in_background() -> None:
+    """Start one pipeline run as a detached process (the app's "Run now" button)."""
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve())],
+        cwd=str(PROJECT_DIR), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=flags, start_new_session=(sys.platform != "win32"),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("--skip", nargs="*", default=[], choices=STEPS, metavar="STEP",
+                        help=f"steps to leave out: {', '.join(STEPS)}")
+    parser.add_argument("--review-days", type=int, default=None, help="review the last N days instead of the app's date panel choice")
+    parser.add_argument("--force-x", action="store_true", help="scrape X even if it ran recently")
+    parser.add_argument("--force-gemini", action="store_true", help="re-rank with Gemini even if nothing is new")
+    args = parser.parse_args(argv)
+    try:
+        lock = x_trade_scraper.profile_lock(LOCK_PATH)
+        lock.__enter__()
+    except RuntimeError:
+        _log("Another pipeline run is still going; this one stops.")
+        return 0
+    try:
+        _log("Pipeline run started")
+        result = run_pipeline(
+            settings.database_path(), skip=tuple(args.skip), review_days=args.review_days,
+            force_x=args.force_x, force_gemini=args.force_gemini,
+        )
+        write_status(result)
+        _log(f"Pipeline run finished ({'ok' if result['ok'] else 'with errors'})")
+        return 0 if result["ok"] else 1
+    finally:
+        lock.__exit__(None, None, None)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

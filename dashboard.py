@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import os
 from contextlib import closing
-from datetime import date, datetime
 from pathlib import Path
 
 import altair as alt
@@ -16,27 +15,17 @@ import pandas as pd
 import streamlit as st
 
 import analytics
+import admin_ops
+import date_window
+import feed_ui
 import medallion
 import settings
 import trade_ideas_ui
 
-DB_PATH = settings.database_path()
 PREFS_PATH = settings.resolve_path(os.getenv("DASHBOARD_PREFS", "").strip() or "dashboard_prefs.json")
 SENTIMENT_COLORS = {"bullish": "#2ca02c", "bearish": "#d62728", "neutral": "#7f7f7f"}
 LINK_COLUMN = st.column_config.LinkColumn("post", display_text="open")
-X_AUTHOR_LINK = st.column_config.LinkColumn("author", display_text=r"https://x\.com/(.+)")
 BETWEEN = "market_date BETWEEN ? AND ?"
-
-
-def with_x_author_links(frame: pd.DataFrame, column: str = "author") -> pd.DataFrame:
-    if frame.empty or column not in frame.columns:
-        return frame
-    out = frame.copy()
-    out[column] = [
-        f"https://x.com/{h}" if (h := str(a or "").strip().lstrip("@")) else None
-        for a in out[column].tolist()
-    ]
-    return out
 
 
 _PREFS_CACHE: dict[Path, tuple[int, dict[str, list[str]]]] = {}
@@ -80,6 +69,8 @@ def save_column_order(table_id: str, order: list[str] | None, path: Path | None 
     tmp = target.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     tmp.replace(target)
+    # Two saves can land on the same mtime tick, so refresh the cache instead of trusting mtime alone.
+    _PREFS_CACHE[target] = (target.stat().st_mtime_ns, {table: list(cols) for table, cols in prefs.items()})
 
 
 def _column_label(name: str, column_config: dict | None) -> str:
@@ -188,14 +179,20 @@ def query(sql: str, params: tuple = ()) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=30)
-def _load_formatted_bronze(path: str, start: str, end: str, tz_name: str) -> pd.DataFrame:
+def _load_formatted_bronze(path: str, start: str, end: str, tz_name: str, rejected_only: bool = False) -> pd.DataFrame:
+    """Raw posts with their classification, including posts rejected from Silver."""
+    sql = (
+        "SELECT b.posted_at, b.author, b.text, b.url, "
+        "CASE WHEN s.tweet_id IS NULL THEN 'Unclassified' WHEN s.is_trading_tip = 1 THEN 'Actionable' "
+        "ELSE 'Rejected' END AS classification, s.model, b.scraped_at, b.feed_url "
+        "FROM bronze_tweets b LEFT JOIN silver_tips s ON s.tweet_id = b.tweet_id "
+        f"WHERE b.{BETWEEN} "
+    )
+    if rejected_only:
+        sql += "AND s.is_trading_tip = 0 "
+    sql += "ORDER BY COALESCE(b.posted_at, b.scraped_at) DESC"
     with closing(medallion.connect(path)) as database:
-        frame = pd.read_sql_query(
-            "SELECT market_date, posted_at, scraped_at, author, text, url, feed_url FROM bronze_tweets "
-            f"WHERE {BETWEEN} ORDER BY COALESCE(posted_at, scraped_at) DESC",
-            database,
-            params=(start, end),
-        )
+        frame = pd.read_sql_query(sql, database, params=(start, end))
     return analytics.format_timestamps(frame, ("posted_at", "scraped_at"), tz_name)
 
 
@@ -204,89 +201,46 @@ def prepare_database() -> None:
         medallion.init_schema(database)
 
 
-def _data_date_bounds(today: date) -> tuple[date, date]:
-    bounds = query(
-        "SELECT MIN(market_date) AS first_day, MAX(market_date) AS last_day FROM bronze_tweets"
-    ).iloc[0]
-    first = date.fromisoformat(bounds.first_day) if pd.notna(bounds.first_day) else today
-    last = date.fromisoformat(bounds.last_day) if pd.notna(bounds.last_day) else today
-    return first, last
+def x_links(frame: pd.DataFrame, column: str = "author") -> pd.DataFrame:
+    return feed_ui.profile_links(frame, column, feed_ui.X_PROFILE)
 
 
-def _preset_dates(period: str, today: date, bounds: tuple[date, date]) -> tuple[date, date]:
-    if period == "All time":
-        return bounds
-    start_s, end_s = analytics.resolve_range(period, today)
-    return date.fromisoformat(start_s), date.fromisoformat(end_s)
+X_AUTHOR = feed_ui.author_column("author", feed_ui.X_PROFILE)
+X_COLUMNS = {
+    "posted_at": feed_ui.POSTED,
+    "author": X_AUTHOR,
+    "ticker": feed_ui.TICKERS,
+    "url": LINK_COLUMN,
+    "thesis": st.column_config.TextColumn(width="large"),
+    "text": feed_ui.POST_TEXT,
+}
 
 
-def choose_period() -> tuple[str, str, str]:
-    tz_name = settings.market_timezone()
-    today = datetime.now(medallion.market_tz()).date()
-    bounds = _data_date_bounds(today)
-
-    if "period_preset" not in st.session_state:
-        saved_period = st.session_state.get("x_period_state")
-        if saved_period is not None:
-            st.session_state.period_preset, st.session_state.created_from, st.session_state.created_to = saved_period
-        else:
-            params = {k: str(v) for k, v in st.query_params.items()}
-            initial_period, initial_custom = analytics.parse_query_params(params, today, earliest=bounds[0])
-            st.session_state.period_preset = initial_period
-            if initial_custom is not None:
-                st.session_state.created_from, st.session_state.created_to = initial_custom
-            else:
-                st.session_state.created_from, st.session_state.created_to = _preset_dates(
-                    initial_period, today, bounds
-                )
-
-    def _on_preset_change() -> None:
-        chosen = st.session_state.period_preset
-        if chosen != "Custom":
-            st.session_state.created_from, st.session_state.created_to = _preset_dates(
-                chosen, today, bounds
-            )
-
-    def _on_date_change() -> None:
-        st.session_state.period_preset = "Custom"
-
-    period = st.sidebar.radio(
-        "Period",
-        analytics.PERIODS,
-        key="period_preset",
-        on_change=_on_preset_change,
+def scrape_bar() -> None:
+    last = query("SELECT MAX(finished_at) AS finished FROM runs WHERE status = 'ok'").finished.iloc[0]
+    stamp = analytics.format_timestamp(last, settings.display_timezone()) if pd.notna(last) else "never"
+    running = " · a scrape is running now" if admin_ops.active_lock() else ""
+    clicked = feed_ui.action_bar(
+        [
+            ("🔄 Sync new", "x_sync_new", "Read the newest posts in a hidden browser; each is classified as it's read", True),
+            ("⏪ Load older", "x_sync_older", "Keep scrolling past posts already stored to reach older ones", False),
+        ],
+        f"Last successful sync: **{stamp}**{running}",
     )
-    created_from = st.sidebar.date_input("Created from", key="created_from", on_change=_on_date_change)
-    created_to = st.sidebar.date_input("Created to", key="created_to", on_change=_on_date_change)
-
-    custom = (created_from, created_to) if period == "Custom" else None
-    start, end = analytics.resolve_range(period, today, custom)
-
-    if period == "Custom":
-        st.query_params["start"] = start
-        st.query_params["end"] = end
-        if "period" in st.query_params:
-            del st.query_params["period"]
-    else:
-        for key in ("start", "end"):
-            if key in st.query_params:
-                del st.query_params[key]
-        if period != "Last 7 days" or "period" in st.query_params:
-            st.query_params["period"] = period
-
-    st.sidebar.caption(
-        f"Filters by post creation date in {tz_name} (today is {today.isoformat()}). "
-        "Bookmarkable via `?start=YYYY-MM-DD&end=YYYY-MM-DD`."
+    if clicked is None:
+        return
+    cfg = settings.pipeline()
+    older = clicked == "x_sync_older"
+    scrolls = int(cfg["x_max_scrolls"]) * (3 if older else 1)
+    try:
+        admin_ops.launch_scrape(int(cfg["x_max_posts"]), scrolls, headless=True, older=older)
+    except (RuntimeError, ValueError) as error:
+        st.error(str(error))
+        return
+    feed_ui.flash(
+        f"{'Loading older' if older else 'Syncing new'} X posts in the background; refresh in a minute to see them."
     )
-    if period == "All time":
-        label = "All time"
-    elif period == "Custom":
-        label = f"{start} → {end}"
-    else:
-        label = f"{period} ({start} → {end})"
-    st.session_state["x_period_state"] = (period, created_from, created_to)
-    st.session_state["x_date_window"] = {"start": start, "end": end, "label": label, "period": period}
-    return start, end, label
+    st.rerun()
 
 
 def kpis(start: str, end: str, label: str) -> None:
@@ -296,13 +250,10 @@ def kpis(start: str, end: str, label: str) -> None:
         f"COALESCE(SUM(bearish), 0) AS bearish FROM gold_daily_overview WHERE {BETWEEN}",
         (start, end),
     ).iloc[0]
-    st.caption(f"Showing: **{label}**")
-    columns = st.columns(5)
-    columns[0].metric("🥉 Bronze posts", int(totals.posts))
-    columns[1].metric("🥈 Silver analyzed", int(totals.analyzed))
-    columns[2].metric("Trading tips", int(totals.tips))
-    columns[3].metric("Bullish", int(totals.bullish))
-    columns[4].metric("Bearish", int(totals.bearish))
+    feed_ui.kpi_row(
+        label, raw=int(totals.posts), analyzed=int(totals.analyzed), tips=int(totals.tips),
+        bullish=int(totals.bullish), bearish=int(totals.bearish),
+    )
 
 
 def build_sentiment_chart(top: pd.DataFrame, *, neutral_label: str = "neutral") -> alt.Chart:
@@ -361,242 +312,124 @@ def parse_bar_selection(event: object) -> list[tuple[str, str | None]]:
 
 def show_bar_details(picked: list[tuple[str, str | None]], start: str, end: str) -> None:
     """Display underlying trading tips for the clicked bar segment(s)."""
-    selected_tickers = sorted({ticker for ticker, _ in picked})
-    placeholders = ", ".join("?" for _ in selected_tickers)
+    selected = sorted({ticker for ticker, _ in picked})
+    placeholders = ", ".join("?" for _ in selected)
     details = query(
-        "SELECT market_date, author, ticker, sentiment, entry_or_level, thesis, text, url, model "
+        "SELECT posted_at, author, ticker, sentiment, entry_or_level, thesis, text, url, model "
         "FROM silver_tips "
         f"WHERE is_trading_tip = 1 AND {BETWEEN} AND ticker IN ({placeholders}) "
         "ORDER BY COALESCE(posted_at, processed_at) DESC",
-        (start, end, *selected_tickers),
+        (start, end, *selected),
     )
-
-    if len(picked) == 1:
-        ticker, sentiment = picked[0]
-        heading = f"Details · {ticker}" + (f" ({sentiment})" if sentiment else "")
-        toggle_label = f"Show all sentiments for {ticker}"
-    else:
-        heading = f"Details · {', '.join(selected_tickers)}"
-        toggle_label = "Show all sentiments for selected tickers"
-
-    left, right = st.columns([3, 2])
-    left.markdown(f"#### {heading}")
-    show_all = right.checkbox(toggle_label, value=False, key="bar_details_all_sentiments")
-
-    if not show_all:
+    if not feed_ui.details_header(picked, "x"):
         allowed = {(ticker, sentiment) for ticker, sentiment in picked if sentiment is not None}
         if allowed:
-            mask = details.apply(lambda row: (row["ticker"], row["sentiment"]) in allowed, axis=1)
-            details = details[mask]
-
-    render_table(
-        "bar_details",
-        with_x_author_links(details),
-        caption=(
-            f"{len(details)} matching trading tip{'s' if len(details) != 1 else ''} · "
-            "click empty chart space to clear"
-        ),
-        column_config={
-            "author": X_AUTHOR_LINK,
-            "url": LINK_COLUMN,
-            "thesis": st.column_config.TextColumn(width="large"),
-            "text": st.column_config.TextColumn("post text", width="large"),
-        },
-    )
+            details = details[details.apply(lambda row: (row["ticker"], row["sentiment"]) in allowed, axis=1)]
+    render_table("bar_details", x_links(details), caption=feed_ui.details_caption(len(details)), column_config=X_COLUMNS)
 
 
 def gold_tab(start: str, end: str) -> None:
-    tickers = analytics.ticker_summary(
-        query(f"SELECT * FROM gold_ticker_daily WHERE {BETWEEN}", (start, end))
+    feed_ui.gold_tab(
+        query(f"SELECT * FROM gold_ticker_daily WHERE {BETWEEN}", (start, end)),
+        query(f"SELECT * FROM gold_author_daily WHERE {BETWEEN}", (start, end)),
+        key="x",
+        show_details=lambda picked: show_bar_details(picked, start, end),
+        author_links=x_links,
+        author_config=X_AUTHOR,
+        note=(
+            "The LLM reads each post's direction (it may be wrong); posts without a clear direction count "
+            "as neutral."
+        ),
     )
-    if tickers.empty:
-        st.info("No trading tips in this period.")
-        return
-
-    st.subheader("Sentiment by ticker")
-    total = len(tickers)
-    if total > 1:
-        top_n = st.slider("Top N tickers", min_value=1, max_value=total, value=min(15, total))
-    else:
-        top_n = total
-    top = tickers.head(top_n)
-    event = st.altair_chart(
-        build_sentiment_chart(top),
-        width="stretch",
-        on_select="rerun",
-        key="sentiment_by_ticker",
-    )
-    picked = parse_bar_selection(event)
-    if picked:
-        show_bar_details(picked, start, end)
-    else:
-        st.caption("Click any bar segment to see the underlying trading tips (Shift+click for multiple).")
-
-    left, right = st.columns(2)
-    with left:
-        st.subheader("Ticker consensus")
-        render_table(
-            "ticker_consensus",
-            tickers,
-            caption="net sentiment = (bullish − bearish) / tips, from −1 to +1",
-            column_config={
-                "net_sentiment": st.column_config.ProgressColumn(
-                    "net sentiment", min_value=-1.0, max_value=1.0, format="%.2f"
-                )
-            },
-        )
-    with right:
-        st.subheader("Author activity")
-        authors = analytics.author_summary(
-            query(f"SELECT * FROM gold_author_daily WHERE {BETWEEN}", (start, end))
-        )
-        render_table(
-            "author_activity",
-            with_x_author_links(authors),
-            column_config={
-                "author": X_AUTHOR_LINK,
-                "tip_rate": st.column_config.ProgressColumn(
-                    "tip rate", min_value=0.0, max_value=1.0, format="%.2f"
-                ),
-            },
-        )
 
 
 def trends_tab(start: str, end: str) -> None:
-    daily = query(f"SELECT * FROM gold_ticker_daily WHERE {BETWEEN}", (start, end))
-    if daily.empty:
-        st.info("No trading tips in this period.")
-        return
-
-    st.subheader("Net sentiment over time")
-    ranked = analytics.ticker_summary(daily).ticker.tolist()
-    chosen = st.multiselect("Tickers", ranked, default=ranked[:5])
-    if not chosen:
-        st.info("Select at least one ticker.")
-    else:
-        pivot = daily[daily.ticker.isin(chosen)].pivot(
-            index="market_date", columns="ticker", values="net_sentiment"
-        )
-        if len(pivot) < 2:
-            st.info("Trend lines need at least two days of data in the selected period.")
-        else:
-            st.line_chart(pivot)
-
-    st.subheader("What changed")
     recent_days = query(
         "SELECT DISTINCT market_date FROM gold_ticker_daily WHERE market_date <= ? "
         "ORDER BY market_date DESC LIMIT 2",
         (end,),
     ).market_date.dropna().tolist()
-    if not recent_days:
-        return
-    latest = recent_days[0]
-    if len(recent_days) < 2:
-        st.info("Not enough history yet: movers compare against an earlier active day.")
-        return
-    marks = ", ".join("?" for _ in recent_days)
-    history = query(f"SELECT * FROM gold_ticker_daily WHERE market_date IN ({marks})", tuple(recent_days))
-    moved, previous = analytics.movers(history, latest)
-    if previous is None:
-        st.info("Not enough history yet: movers compare against an earlier active day.")
-    elif moved.empty:
-        st.info(f"No notable sentiment changes on {latest} versus {previous}.")
+
+    def history(days: list[str]) -> pd.DataFrame:
+        marks = ", ".join("?" for _ in days)
+        return query(f"SELECT * FROM gold_ticker_daily WHERE market_date IN ({marks})", tuple(days))
+
+    feed_ui.trends_tab(
+        query(f"SELECT * FROM gold_ticker_daily WHERE {BETWEEN}", (start, end)),
+        key="x", recent_days=recent_days, history=history,
+    )
+
+
+def classification_status(start: str, end: str) -> None:
+    """X posts are classified while they're scraped; show the same status line Stocktwits has."""
+    unclassified = int(query(
+        "SELECT COUNT(*) AS n FROM bronze_tweets b LEFT JOIN silver_tips s ON s.tweet_id = b.tweet_id "
+        f"WHERE s.tweet_id IS NULL AND b.{BETWEEN}",
+        (start, end),
+    ).n.iloc[0])
+    if unclassified:
+        st.caption(
+            f"{unclassified:,} posts in this period couldn't be classified while they were scraped "
+            "(LLM errors); they stay in Bronze as Unclassified."
+        )
     else:
-        st.caption(f"{latest} versus {previous}: new tickers, sign flips, and shifts of 0.5 or more")
-        st.dataframe(moved, hide_index=True, width="stretch")
+        st.caption("Every post is classified as it's scraped; none are waiting.")
 
 
 def silver_tab(start: str, end: str) -> None:
+    classification_status(start, end)
+    st.caption("Silver holds classified posts; rejected ones show when **Tips only** is off.")
     silver = query(
-        "SELECT market_date, author, ticker, sentiment, entry_or_level, thesis, url, "
+        "SELECT posted_at, author, ticker, sentiment, entry_or_level, thesis, url, "
         "is_trading_tip, model FROM silver_tips "
         f"WHERE {BETWEEN} ORDER BY COALESCE(posted_at, processed_at) DESC",
         (start, end),
     )
+    silver = analytics.format_timestamps(silver, ("posted_at",), settings.display_timezone())
     if silver.empty:
         st.info("No analyzed posts in this period.")
         return
-
-    left, middle, right = st.columns([2, 2, 1])
-    sentiments = left.multiselect("Sentiment", list(SENTIMENT_COLORS), default=list(SENTIMENT_COLORS))
-    tickers = middle.multiselect("Ticker", sorted(silver.ticker.dropna().unique()))
-    tips_only = right.checkbox("Tips only", value=True)
-
+    tips_only, authors, tickers, sentiments = feed_ui.silver_filters(
+        key="x",
+        authors=sorted(silver.author.dropna().unique()),
+        tickers=sorted(silver.ticker.dropna().unique()),
+        sentiments=feed_ui.SENTIMENTS,
+    )
     view = silver
     if tips_only:
         view = view[view.is_trading_tip == 1]
-    if sentiments:
-        if set(sentiments) == set(SENTIMENT_COLORS):
-            view = view[view.sentiment.isin(sentiments) | view.sentiment.isna()]
-        else:
-            view = view[view.sentiment.isin(sentiments)]
+    if authors:
+        view = view[view.author.isin(authors)]
     if tickers:
         view = view[view.ticker.isin(tickers)]
-
+    view = view[view.sentiment.fillna("neutral").isin(sentiments)]
     render_table(
         "silver_tips",
-        with_x_author_links(view.drop(columns=["is_trading_tip"])),
-        caption=f"{len(view)} of {len(silver)} analyzed posts",
-        column_config={
-            "author": X_AUTHOR_LINK,
-            "url": LINK_COLUMN,
-            "thesis": st.column_config.TextColumn(width="large"),
-        },
+        x_links(view.drop(columns=["is_trading_tip"])),
+        caption=f"{len(view)} of {len(silver)} posts",
+        column_config=X_COLUMNS,
     )
 
 
 def bronze_tab(start: str, end: str) -> None:
-    bronze = _load_formatted_bronze(str(db_path()), start, end, settings.display_timezone())
+    rejected_only = feed_ui.bronze_rejected_only("x")
+    bronze = _load_formatted_bronze(str(db_path()), start, end, settings.display_timezone(), rejected_only)
     if bronze.empty:
-        st.info("No raw posts in this period.")
+        st.info("No posts match this filter and date range.")
         return
-
-    search = st.text_input("Search raw post text or author")
-    if search:
-        mask = bronze.text.str.contains(search, case=False, regex=False) | bronze.author.str.contains(
-            search, case=False, regex=False
-        )
-        bronze = bronze[mask]
-    render_table(
-        "bronze_tweets",
-        with_x_author_links(bronze),
-        caption=f"{len(bronze)} raw posts",
-        column_config={
-            "author": X_AUTHOR_LINK,
-            "url": LINK_COLUMN,
-            "text": st.column_config.TextColumn(width="large"),
-        },
-    )
-
-
-def runs_tab() -> None:
-    runs = query("SELECT * FROM runs ORDER BY run_id DESC LIMIT 100")
-    if runs.empty:
-        st.info("No scraper runs recorded yet.")
-        return
-    failed = runs[runs.status == "error"]
-    if not failed.empty:
-        st.warning(f"{len(failed)} of the last {len(runs)} runs failed. Latest: {failed.iloc[0].error}")
-    display = analytics.format_timestamps(
-        runs, ("started_at", "finished_at"), settings.display_timezone()
-    )
-    render_table("runs", display)
+    bronze = feed_ui.search(bronze, ("text", "author"), key="x")
+    render_table("bronze_tweets", x_links(bronze), caption=f"{len(bronze)} raw posts", column_config=X_COLUMNS)
 
 
 def main() -> None:
     if not st.session_state.get("_app_shell"):
         st.set_page_config(page_title="X Trading Tips", page_icon="📈", layout="wide")
-    st.title("📈 X trading tips")
-    st.caption(
-        "Medallion pipeline: 🥉 bronze (raw posts) → 🥈 silver (LLM-parsed tips) → 🥇 gold (daily aggregates). "
-        "LLM output is not financial advice."
-    )
+    feed_ui.header("📈 X trading tips", "Your X feed, read in a browser and classified by your LLM:")
     prepare_database()
-    start, end, label = choose_period()
+    start, end, label = date_window.choose_period(db_path())
+    scrape_bar()
     kpis(start, end, label)
-    gold, ideas, trends, silver, bronze, runs = st.tabs(
-        ["🥇 Gold · insights", "💡 Top ideas", "📊 Trends", "🥈 Silver · parsed tips", "🥉 Bronze · raw posts", "⚙️ Runs"]
-    )
+    gold, ideas, trends, silver, bronze, prices, runs = st.tabs(feed_ui.TAB_LABELS)
     with gold:
         gold_tab(start, end)
     with ideas:
@@ -607,8 +440,12 @@ def main() -> None:
         silver_tab(start, end)
     with bronze:
         bronze_tab(start, end)
+    with prices:
+        feed_ui.prices_tab(
+            query(f"SELECT * FROM gold_ticker_daily WHERE {BETWEEN}", (start, end)), key="x", path=db_path()
+        )
     with runs:
-        runs_tab()
+        feed_ui.run_log(query("SELECT * FROM runs ORDER BY run_id DESC LIMIT 100"), key="runs", noun="scrape")
 
 
 if __name__ == "__main__":

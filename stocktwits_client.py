@@ -1,10 +1,14 @@
 """Stocktwits MCP client: OAuth sign-in, token storage and tool calls.
 
-No browser automation: tools are called directly over MCP (Streamable HTTP).
-Sign in once with `python stocktwits_client.py login`; tokens are saved to the
-git-ignored `token_file` from config.toml and refreshed automatically.
+Tools are called directly over MCP (Streamable HTTP). Sign in once with
+`python stocktwits_client.py login`; tokens are saved to the git-ignored
+`token_file` from config.toml and refreshed automatically.
 
-    python stocktwits_client.py login | status | logout
+When the refresh token itself expires, unattended calls renew the sign-in from a
+saved real-Chrome session (see stocktwits_browser.py) if you set one up with
+`python stocktwits_client.py login --browser` (or "Sign in with saved browser").
+
+    python stocktwits_client.py login [--browser] | status | logout
 """
 
 from __future__ import annotations
@@ -38,7 +42,12 @@ import settings
 
 CLIENT_NAME = "X Trade Scraper"
 LOGIN_TIMEOUT_S = 300
+AUTO_RENEW_TIMEOUT_S = 60
 RATE_LIMIT_RETRIES = 8
+# How a sign-in that needs the authorization page is handled.
+UNATTENDED = ""  # renew from the saved browser session if allowed, else raise NotConnectedError
+TAB = "tab"  # open the authorization page in your default browser
+SAVED_BROWSER = "browser"  # open a visible Chrome on the saved profile and let you finish there
 _SIGN_IN_PAGE = (
     "<html><body style='font-family:sans-serif;padding:2rem'><h3>{title}</h3>"
     "<p>You can close this tab and return to the app.</p></body></html>"
@@ -77,6 +86,17 @@ class FileTokenStorage:
     def _save(self, key: str, value: dict[str, Any]) -> None:
         data = self.load()
         data[key] = value
+        self._write(data)
+
+    def pop(self, key: str) -> dict[str, Any] | None:
+        """Remove one entry (e.g. the tokens) and return it."""
+        data = self.load()
+        value = data.pop(key, None)
+        if value is not None:
+            self._write(data)
+        return value
+
+    def _write(self, data: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.stem}.", suffix=".tmp")
         tmp_path = Path(tmp_name)
@@ -112,6 +132,45 @@ def is_connected() -> bool:
 
 def disconnect() -> None:
     token_path().unlink(missing_ok=True)
+
+
+def can_auto_renew() -> bool:
+    """True when unattended calls may renew an expired sign-in from the saved Chrome session."""
+    if not settings.stocktwits().get("auto_renew_login", True):
+        return False
+    import stocktwits_browser
+
+    return stocktwits_browser.has_session()
+
+
+def _saved_browser_signon(url: str, redirect_uri: str, *, human: bool) -> dict[str, str]:
+    """Run the authorization page in the saved Chrome profile and return the callback's parameters."""
+    import stocktwits_browser
+
+    cfg = settings.stocktwits()
+    account = str(cfg.get("google_account") or "")
+    try:
+        if human:
+            return stocktwits_browser.signon(
+                url, redirect_uri, headless=False, timeout_s=LOGIN_TIMEOUT_S,
+                wait_for_human=True, google_account=account,
+            )
+        # Hidden first; Google sometimes behaves differently headless, so retry once in a window.
+        modes = [True, False] if cfg.get("login_headless", True) else [False]
+        for index, headless in enumerate(modes):
+            try:
+                return stocktwits_browser.signon(
+                    url, redirect_uri, headless=headless, timeout_s=AUTO_RENEW_TIMEOUT_S,
+                    wait_for_human=False, google_account=account,
+                )
+            except stocktwits_browser.BrowserLoginError as error:
+                if error.needs_human or index == len(modes) - 1:
+                    raise
+        raise AssertionError("unreachable")  # pragma: no cover
+    except stocktwits_browser.BrowserLoginError as error:
+        if error.needs_human:
+            raise NotConnectedError(f"Stocktwits sign-in expired and couldn't renew automatically: {error}") from error
+        raise StocktwitsError(f"Stocktwits automatic sign-in failed: {error}") from error
 
 
 class _Loopback:
@@ -170,22 +229,30 @@ class _Loopback:
 
 
 def _provider(
-    storage: FileTokenStorage, *, interactive: bool, cleanup: list[_Loopback]
+    storage: FileTokenStorage, *, login: str, cleanup: list[_Loopback]
 ) -> OAuthClientProvider:
     cfg = settings.stocktwits()
     port = int(cfg["callback_port"])
+    redirect_uri = f"http://127.0.0.1:{port}/callback"
     metadata = OAuthClientMetadata(
         client_name=CLIENT_NAME,
-        redirect_uris=[f"http://127.0.0.1:{port}/callback"],
+        redirect_uris=[redirect_uri],
         grant_types=["authorization_code", "refresh_token"],
         response_types=["code"],
         token_endpoint_auth_method="none",
     )
     loopback: _Loopback | None = None
+    browser_params: dict[str, str] | None = None
 
     async def redirect(url: str) -> None:
-        nonlocal loopback
-        if not interactive:
+        nonlocal loopback, browser_params
+        if login == SAVED_BROWSER or (login == UNATTENDED and can_auto_renew()):
+            # Sync Playwright can't run inside this event loop, so drive Chrome from a worker thread.
+            browser_params = await asyncio.to_thread(
+                _saved_browser_signon, url, redirect_uri, human=(login == SAVED_BROWSER)
+            )
+            return
+        if login != TAB:
             raise NotConnectedError(
                 "Stocktwits sign-in expired. Reconnect on the Stocktwits > Connection page "
                 "or run `python stocktwits_client.py login`."
@@ -196,9 +263,12 @@ def _provider(
             print(f"Open this URL to sign in to Stocktwits:\n{url}", file=sys.stderr)
 
     async def callback() -> AuthorizationCodeResult:
-        if loopback is None:
+        if browser_params is not None:
+            params = browser_params
+        elif loopback is None:
             raise StocktwitsError("Sign-in redirect listener was not started.")
-        params = await asyncio.to_thread(loopback.wait, LOGIN_TIMEOUT_S)
+        else:
+            params = await asyncio.to_thread(loopback.wait, LOGIN_TIMEOUT_S)
         if "error" in params:
             raise StocktwitsError(f"Stocktwits sign-in was denied: {params.get('error_description') or params['error']}")
         if "code" not in params:
@@ -301,15 +371,15 @@ class Session:
 
 
 @asynccontextmanager
-async def open_session(*, interactive: bool = False):
-    if not interactive and not is_connected():
+async def open_session(*, login: str = UNATTENDED):
+    if login == UNATTENDED and not is_connected() and not can_auto_renew():
         raise NotConnectedError(
             "Stocktwits isn't connected. Use the Stocktwits > Connection page "
             "or run `python stocktwits_client.py login`."
         )
     storage = FileTokenStorage(token_path())
     cleanup: list[_Loopback] = []
-    http = create_mcp_http_client(auth=_provider(storage, interactive=interactive, cleanup=cleanup))
+    http = create_mcp_http_client(auth=_provider(storage, login=login, cleanup=cleanup))
     try:
         async with http:
             async with Client(streamable_http_client(settings.stocktwits()["url"], http_client=http)) as client:
@@ -325,11 +395,11 @@ def _unwrap(exc: BaseException) -> BaseException:
     return exc
 
 
-def run(work: Callable[[Session], Awaitable[Any]], *, interactive: bool = False) -> Any:
+def run(work: Callable[[Session], Awaitable[Any]], *, login: str = UNATTENDED) -> Any:
     """Run `work(session)` against Stocktwits from synchronous code (e.g. Streamlit)."""
 
     async def main() -> Any:
-        async with open_session(interactive=interactive) as session:
+        async with open_session(login=login) as session:
             return await work(session)
 
     try:
@@ -349,13 +419,27 @@ def call(tool: str, **arguments: Any) -> Any:
     return run(lambda session: session.call(tool, **arguments))
 
 
-def whoami(*, interactive: bool = False) -> dict[str, Any]:
-    return run(lambda session: session.call("whoami"), interactive=interactive)
+def whoami(*, login: str = UNATTENDED) -> dict[str, Any]:
+    return run(lambda session: session.call("whoami"), login=login)
 
 
-def login() -> dict[str, Any]:
-    """Open the browser sign-in (first time), then return your Stocktwits profile."""
-    return whoami(interactive=True)
+def login(*, saved_browser: bool = False) -> dict[str, Any]:
+    """Sign in (if needed), then return your Stocktwits profile.
+
+    `saved_browser` signs in inside a visible Chrome on the dedicated profile, so later expired sign-ins
+    can be renewed from it without you. Otherwise the page opens in your default browser.
+    """
+    if not saved_browser:
+        return whoami(login=TAB)
+    # Force the authorization page even when the tokens still work, so the profile gets the session.
+    storage = FileTokenStorage(token_path())
+    previous = storage.pop("tokens")
+    try:
+        return whoami(login=SAVED_BROWSER)
+    except BaseException:
+        if previous is not None and "tokens" not in storage.load():
+            storage._save("tokens", previous)  # abandoned: keep the sign-in that still worked
+        raise
 
 
 def main() -> int:
@@ -364,13 +448,17 @@ def main() -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("command", choices=["login", "status", "logout"])
+    parser.add_argument(
+        "--browser", action="store_true",
+        help="login: sign in inside the saved Chrome profile so expired sign-ins renew automatically",
+    )
     args = parser.parse_args()
     try:
         if args.command == "logout":
             disconnect()
             print("Stocktwits sign-in removed.")
         elif args.command == "login":
-            profile = login()
+            profile = login(saved_browser=args.browser)
             print(f"Connected as @{profile.get('username')} ({profile.get('following')} following).")
         else:
             profile = whoami()

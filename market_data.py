@@ -99,12 +99,15 @@ def parse_chart(payload: dict[str, Any]) -> tuple[pd.DataFrame, float | None]:
     return frame, float(price) if price is not None else None
 
 
-def fetch_bars(symbol: str, range_: str = "1y", timeout: float = 8.0) -> tuple[pd.DataFrame, float | None]:
+def fetch_bars(
+    symbol: str, range_: str = "1y", timeout: float = 8.0, *, session: Any = None
+) -> tuple[pd.DataFrame, float | None]:
     """Download daily bars for one symbol. Raises MarketDataError on any failure."""
     import requests
 
+    http = session if session is not None else requests
     try:
-        response = requests.get(
+        response = http.get(
             _YAHOO_URL.format(symbol=yahoo_symbol(symbol)),
             params={"range": range_, "interval": "1d", "includePrePost": "false"},
             headers={"User-Agent": "Mozilla/5.0 (x_trade_scraper)"},
@@ -137,58 +140,132 @@ def refresh(
     *,
     stale_hours: float | None = None,
     max_symbols: int | None = None,
+    workers: int | None = None,
     fetch: Callable[..., tuple[pd.DataFrame, float | None]] = fetch_bars,
+    on_progress: Callable[[int, int, str], None] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Download bars for symbols whose cache is stale. Returns fetched/skipped/failed counts."""
+    """Download bars in parallel for symbols whose cache is stale. Returns fetched/skipped/failed counts."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     cfg = settings.edge()
     stale_seconds = float(cfg["stale_hours"] if stale_hours is None else stale_hours) * 3600
     cap = int(cfg["max_symbols_per_refresh"] if max_symbols is None else max_symbols)
+    pool_size = max(1, int(cfg.get("download_workers", 12) if workers is None else workers))
     now = time.time() if now is None else now
     wanted = normalize_symbols(symbols)
     summary: dict[str, Any] = {"fetched": 0, "skipped": 0, "failed": {}, "deferred": 0}
+
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         known = {
             row[0]: (row[1], row[2])
             for row in db.execute("SELECT symbol, fetched_at, status FROM price_bar_fetches")
         }
-        todo: list[str] = []
-        for symbol in wanted:
-            fetched_at, state = known.get(symbol, (0.0, "none"))
-            age = now - fetched_at
-            if (state == "ok" and age < stale_seconds) or (state == "error" and age < _FAILED_RETRY_SECONDS):
-                summary["skipped"] += 1
+
+    todo: list[str] = []
+    for symbol in wanted:
+        fetched_at, state = known.get(symbol, (0.0, "none"))
+        age = now - fetched_at
+        if (state == "ok" and age < stale_seconds) or (state == "error" and age < _FAILED_RETRY_SECONDS):
+            summary["skipped"] += 1
+        else:
+            todo.append(symbol)
+
+    summary["deferred"] = max(len(todo) - cap, 0)
+    batch = todo[:cap]
+    if not batch:
+        return summary
+
+    bars_range = str(cfg["bars_range"])
+    req_timeout = float(cfg["request_timeout_s"])
+    session = None
+    if fetch is fetch_bars:
+        import requests
+        from requests.adapters import HTTPAdapter
+
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+
+    def _download_one(sym: str) -> tuple[str, pd.DataFrame | None, float | None, str | None]:
+        try:
+            if session is not None:
+                bars, price = fetch_bars(sym, bars_range, req_timeout, session=session)
             else:
-                todo.append(symbol)
-        summary["deferred"] = max(len(todo) - cap, 0)
-        for symbol in todo[:cap]:
-            try:
-                bars, price = fetch(symbol, cfg["bars_range"], float(cfg["request_timeout_s"]))
-            except MarketDataError as error:
-                summary["failed"][symbol] = str(error)
-                db.execute(
-                    "INSERT OR REPLACE INTO price_bar_fetches (symbol,fetched_at,status,last_price,error) "
-                    "VALUES (?,?,'error',NULL,?)",
-                    (symbol, now, str(error)),
+                bars, price = fetch(sym, bars_range, req_timeout)
+            return sym, bars, price, None
+        except MarketDataError as error:
+            return sym, None, None, str(error)
+
+    pending_bars: list[tuple] = []
+    pending_fetches: list[tuple] = []
+
+    def _flush() -> None:
+        if not pending_fetches:
+            return
+        with closing(medallion.connect(path)) as db:
+            ensure_schema(db)
+            if pending_bars:
+                db.executemany(
+                    "INSERT OR REPLACE INTO price_bars (symbol,bar_date,open,high,low,close,volume) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    pending_bars,
                 )
-                db.commit()
-                continue
             db.executemany(
-                "INSERT OR REPLACE INTO price_bars (symbol,bar_date,open,high,low,close,volume) "
-                "VALUES (?,?,?,?,?,?,?)",
-                [
-                    (symbol, r.bar_date, r.open, r.high, r.low, r.close, r.volume)
-                    for r in bars.itertuples(index=False)
-                ],
-            )
-            db.execute(
                 "INSERT OR REPLACE INTO price_bar_fetches (symbol,fetched_at,status,last_price,error) "
-                "VALUES (?,?,'ok',?,NULL)",
-                (symbol, now, price),
+                "VALUES (?,?,?,?,?)",
+                pending_fetches,
             )
             db.commit()
-            summary["fetched"] += 1
+        pending_bars.clear()
+        pending_fetches.clear()
+
+    total = len(batch)
+    try:
+        if pool_size == 1 or total == 1:
+            iterator = (_download_one(sym) for sym in batch)
+            for done, (symbol, bars, price, err) in enumerate(iterator, start=1):
+                if err is not None:
+                    summary["failed"][symbol] = err
+                    pending_fetches.append((symbol, now, "error", None, err))
+                else:
+                    assert bars is not None
+                    pending_bars.extend(
+                        (symbol, r.bar_date, r.open, r.high, r.low, r.close, r.volume)
+                        for r in bars.itertuples(index=False)
+                    )
+                    pending_fetches.append((symbol, now, "ok", price, None))
+                    summary["fetched"] += 1
+                if on_progress is not None:
+                    on_progress(done, total, symbol)
+                if len(pending_fetches) >= 25:
+                    _flush()
+        else:
+            with ThreadPoolExecutor(max_workers=min(pool_size, total)) as executor:
+                futures = {executor.submit(_download_one, sym): sym for sym in batch}
+                for done, future in enumerate(as_completed(futures), start=1):
+                    symbol, bars, price, err = future.result()
+                    if err is not None:
+                        summary["failed"][symbol] = err
+                        pending_fetches.append((symbol, now, "error", None, err))
+                    else:
+                        assert bars is not None
+                        pending_bars.extend(
+                            (symbol, r.bar_date, r.open, r.high, r.low, r.close, r.volume)
+                            for r in bars.itertuples(index=False)
+                        )
+                        pending_fetches.append((symbol, now, "ok", price, None))
+                        summary["fetched"] += 1
+                    if on_progress is not None:
+                        on_progress(done, total, symbol)
+                    if len(pending_fetches) >= 25:
+                        _flush()
+        _flush()
+    finally:
+        if session is not None:
+            session.close()
     return summary
 
 

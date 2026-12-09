@@ -186,7 +186,7 @@ def _scraper_profile_lock():
 
 
 def launch_scrape(
-    max_posts: int, max_scrolls: int, target_url: str = "", headless: bool | None = None
+    max_posts: int, max_scrolls: int, target_url: str = "", headless: bool | None = None, *, older: bool = False,
 ) -> tuple[int, Path]:
     """Start a detached scrape; `headless` defaults to config.toml [adhoc]."""
     validate_scrape_options(max_posts, max_scrolls, target_url)
@@ -204,6 +204,8 @@ def launch_scrape(
     if target_url:
         command += ["--target-url", target_url]
     command.append("--headless" if headless else "--no-headless")
+    if older:
+        command.append("--older")
 
     LOG_DIR.mkdir(exist_ok=True)
     log_path = LOG_DIR / f"adhoc_{datetime.now():%Y%m%d_%H%M%S}.log"
@@ -542,3 +544,131 @@ def set_schedule_enabled(enabled: bool) -> None:
 
 def delete_schedule() -> None:
     _powershell("-File", str(SCHEDULE_SCRIPT), "-Unregister", "-TaskName", task_name())
+
+
+# ------------------------------------------------------- Stocktwits auto-sync schedule
+
+STOCKTWITS_SCHEDULE_SCRIPT = PROJECT_DIR / "schedule_stocktwits.ps1"
+MIN_INTERVAL_MINUTES = 5
+MAX_INTERVAL_MINUTES = 1440
+
+
+def stocktwits_task_name() -> str:
+    name = str(settings.stocktwits()["auto_task_name"])
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        raise ValueError("The Stocktwits task name may only contain letters, digits, '_' and '-'")
+    return name
+
+
+def _interval_minutes(text: str | None) -> int | None:
+    """Parse a Task Scheduler repetition interval such as 'PT30M' or 'PT1H30M' into minutes."""
+    match = re.fullmatch(r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?", text or "")
+    if not match or not any(match.groups()):
+        return None
+    days, hours, minutes = (int(part or 0) for part in match.groups())
+    return days * 1440 + hours * 60 + minutes
+
+
+def _get_interval_schedule(name: str) -> dict:
+    script = f"""
+$ErrorActionPreference = 'Stop'
+$task = Get-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue
+if (-not $task) {{ '{{"exists":false}}'; return }}
+$info = Get-ScheduledTaskInfo -TaskName '{name}'
+function Stamp($value) {{ if ($value -and $value.Year -gt 2000) {{ $value.ToString('s') }} else {{ $null }} }}
+[pscustomobject]@{{
+    exists = $true
+    enabled = [bool]$task.Settings.Enabled
+    state = [string]$task.State
+    next_run = Stamp $info.NextRunTime
+    last_run = Stamp $info.LastRunTime
+    last_result = [int64]$info.LastTaskResult
+    interval = [string]$task.Triggers[0].Repetition.Interval
+}} | ConvertTo-Json -Compress
+"""
+    data = json.loads(_powershell("-Command", script))
+    if not data.get("exists"):
+        return {"exists": False}
+    return {
+        "exists": True,
+        "enabled": data["enabled"],
+        "state": data["state"],
+        "next_run": data["next_run"],
+        "last_run": data["last_run"],
+        "last_result": data["last_result"],
+        "interval_minutes": _interval_minutes(data.get("interval")),
+    }
+
+
+def _save_interval_schedule(name: str, script: Path, interval_minutes: int) -> None:
+    if not MIN_INTERVAL_MINUTES <= interval_minutes <= MAX_INTERVAL_MINUTES:
+        raise ValueError(f"Interval must be between {MIN_INTERVAL_MINUTES} and {MAX_INTERVAL_MINUTES} minutes.")
+    existing = _get_interval_schedule(name)
+    was_disabled = existing["exists"] and not existing["enabled"]
+    _powershell("-File", str(script), "-IntervalMinutes", str(interval_minutes), "-TaskName", name)
+    if was_disabled:
+        _set_task_enabled(name, False)
+
+
+def _set_task_enabled(name: str, enabled: bool) -> None:
+    verb = "Enable" if enabled else "Disable"
+    _powershell("-Command", f"{verb}-ScheduledTask -TaskName '{name}' | Out-Null")
+
+
+def get_stocktwits_schedule() -> dict:
+    return _get_interval_schedule(stocktwits_task_name())
+
+
+def save_stocktwits_schedule(interval_minutes: int) -> None:
+    _save_interval_schedule(stocktwits_task_name(), STOCKTWITS_SCHEDULE_SCRIPT, interval_minutes)
+
+
+def set_stocktwits_schedule_enabled(enabled: bool) -> None:
+    _set_task_enabled(stocktwits_task_name(), enabled)
+
+
+def delete_stocktwits_schedule() -> None:
+    _powershell("-File", str(STOCKTWITS_SCHEDULE_SCRIPT), "-Unregister", "-TaskName", stocktwits_task_name())
+
+
+# ------------------------------------------------------- full pipeline schedule
+
+PIPELINE_SCHEDULE_SCRIPT = PROJECT_DIR / "schedule_pipeline.ps1"
+
+
+def pipeline_task_name() -> str:
+    name = str(settings.pipeline()["task_name"])
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        raise ValueError("The pipeline task name may only contain letters, digits, '_' and '-'")
+    return name
+
+
+def get_pipeline_schedule() -> dict:
+    return _get_interval_schedule(pipeline_task_name())
+
+
+def save_pipeline_schedule(interval_minutes: int) -> list[str]:
+    """Register the pipeline task, then disable the separate X and Stocktwits tasks it replaces.
+
+    Returns the names of the tasks that were disabled (they are kept, so they can be turned back on).
+    """
+    _save_interval_schedule(pipeline_task_name(), PIPELINE_SCHEDULE_SCRIPT, interval_minutes)
+    return retire_separate_schedules()
+
+
+def retire_separate_schedules() -> list[str]:
+    disabled = []
+    for name, lookup in ((task_name(), get_schedule), (stocktwits_task_name(), get_stocktwits_schedule)):
+        info = lookup()
+        if info.get("exists") and info.get("enabled"):
+            _set_task_enabled(name, False)
+            disabled.append(name)
+    return disabled
+
+
+def set_pipeline_schedule_enabled(enabled: bool) -> None:
+    _set_task_enabled(pipeline_task_name(), enabled)
+
+
+def delete_pipeline_schedule() -> None:
+    _powershell("-File", str(PIPELINE_SCHEDULE_SCRIPT), "-Unregister", "-TaskName", pipeline_task_name())

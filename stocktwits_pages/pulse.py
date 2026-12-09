@@ -142,6 +142,28 @@ def show_pulse(pulse: dict) -> None:
     st.dataframe(ui.with_author_links(table), hide_index=True, width="stretch", column_config=ui.MESSAGE_COLUMNS)
 
 
+def snapshots_section() -> None:
+    """Stocktwits' own price snapshots, taken at every sync (the feed's Prices tab uses Yahoo closes)."""
+    with st.expander("💲 Stocktwits price snapshots from your syncs"):
+        prices = dashboard.query(
+            "SELECT p.symbol, p.price, p.change_pct, p.quoted_at, p.captured_at FROM st_prices p "
+            "JOIN (SELECT symbol, MAX(captured_at) AS captured_at FROM st_prices GROUP BY symbol) latest "
+            "ON latest.symbol = p.symbol AND latest.captured_at = p.captured_at ORDER BY p.symbol"
+        )
+        if prices.empty:
+            st.info("No price snapshots yet. They are taken for the most-mentioned symbols on every sync.")
+            return
+        prices = analytics.format_timestamps(prices, ("quoted_at", "captured_at"), settings.display_timezone())
+        st.caption("Latest Stocktwits snapshot per symbol. Snapshots accumulate so calls can be scored later.")
+        dashboard.render_table(
+            "st_prices", prices,
+            column_config={
+                "price": st.column_config.NumberColumn(format="%.2f"),
+                "change_pct": st.column_config.NumberColumn("change %", format="%.2f"),
+            },
+        )
+
+
 def main() -> None:
     st.title("💓 Symbol pulse")
     st.caption("Live Stocktwits snapshot for any ticker, straight from MCP. Community sentiment is not financial advice.")
@@ -162,8 +184,10 @@ def main() -> None:
             pulse = fetch_pulse(active)
     except stocktwits_client.StocktwitsError as error:
         st.error(str(error))
+        snapshots_section()
         return
     show_pulse(pulse)
+    snapshots_section()
 
 
 main()

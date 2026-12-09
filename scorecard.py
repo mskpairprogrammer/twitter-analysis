@@ -1,9 +1,16 @@
-"""Author track records (forward-return backtests) and ticker-level confluence.
+"""Author track records (forward-return backtests), trade-plan results, signal testing and confluence.
 
 A "call" is a dated, directional mention of one ticker by one author: a trading tip on X, or a
-self-tagged Bullish/Bearish Stocktwits message about exactly one symbol. Each call is scored by
-the signed forward return of the stock's daily close over several trading-day horizons, so an
-author's hit rate and average return measure whether following them would actually have paid.
+self-tagged Bullish/Bearish Stocktwits message about exactly one symbol.
+
+Honesty rules the backtest follows:
+- **Entry timing.** A post is "entered" at the first price someone could have acted on: the open if it
+  was posted before the bell (or on a non-trading day), the close if posted during the session, and the
+  next open if posted after the close. Never a price that already reflected the move.
+- **Market-adjusted.** Returns are reported in excess of a benchmark (SPY) over the same window, so a
+  rising market doesn't make every bullish author look skilled.
+- **Repeat calls count once.** Re-posting the same ticker/direction within a few days is one idea.
+- **Persistence.** A Follow/Fade verdict also needs the author's most recent calls to agree.
 """
 
 from __future__ import annotations
@@ -11,7 +18,7 @@ from __future__ import annotations
 import json
 import math
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,10 +31,55 @@ import settings
 import setups
 import stocktwits_store
 
-CALL_COLUMNS = ["source", "author", "ticker", "direction", "call_date", "url"]
+CALL_COLUMNS = ["source", "author", "ticker", "direction", "call_date", "url", "message_id", "posted_at"]
+_MARKET_OPEN, _MARKET_CLOSE = 9 * 60 + 30, 16 * 60
 
 
-def collect_calls(path: Path, since: str | None = None, until: str | None = None) -> pd.DataFrame:
+def entry_timing(posted_at: object, call_date: str) -> tuple[str, str]:
+    """Return ``(entry_date, mode)`` where mode is ``open`` or ``close`` of that day's bar."""
+    if not posted_at or (not isinstance(posted_at, str) and pd.isna(posted_at)):
+        return call_date, "close"
+    try:
+        moment = datetime.fromisoformat(str(posted_at).replace("Z", "+00:00"))
+    except ValueError:
+        return call_date, "close"
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    local = moment.astimezone(medallion.market_tz())
+    day = local.date()
+    if day.weekday() >= 5:
+        return day.isoformat(), "open"  # the next bar found is Monday's open
+    minutes = local.hour * 60 + local.minute
+    if minutes < _MARKET_OPEN:
+        return day.isoformat(), "open"
+    if minutes < _MARKET_CLOSE:
+        return day.isoformat(), "close"
+    return (day + timedelta(days=1)).isoformat(), "open"
+
+
+def _cluster(frame: pd.DataFrame, days: int) -> pd.DataFrame:
+    """Keep one call per (author, ticker, direction) per `days`-day span."""
+    if days <= 1 or frame.empty:
+        return frame
+    keep: list[int] = []
+    last: dict[tuple, date] = {}
+    ordered = frame.sort_values("call_date", kind="stable")
+    for index, source, key, ticker, direction, day in zip(
+        ordered.index, ordered["source"], ordered["author_key"], ordered["ticker"],
+        ordered["direction"], ordered["call_date"],
+    ):
+        stamp = date.fromisoformat(str(day))
+        ident = (source, key, ticker, direction)
+        if ident in last and (stamp - last[ident]).days < days:
+            continue
+        last[ident] = stamp
+        keep.append(index)
+    return frame.loc[sorted(keep)].reset_index(drop=True)
+
+
+def collect_calls(
+    path: Path, since: str | None = None, until: str | None = None, cluster_days: int = 0
+) -> pd.DataFrame:
     """Directional single-ticker calls from X tips and Stocktwits messages, de-duplicated per day."""
     bounds, params = "", []
     if since:
@@ -40,17 +92,18 @@ def collect_calls(path: Path, since: str | None = None, until: str | None = None
     with closing(medallion.connect(path)) as db:
         medallion.init_schema(db)
         stocktwits_store.ensure_schema(db)
-        for author, ticker, sentiment, day, url in db.execute(
-            "SELECT author, ticker, sentiment, market_date, url FROM silver_tips "
+        for author, ticker, sentiment, day, url, tweet_id, posted_at in db.execute(
+            "SELECT author, ticker, sentiment, market_date, url, tweet_id, posted_at FROM silver_tips "
             "WHERE is_trading_tip=1 AND LOWER(sentiment) IN ('bullish','bearish') "
             f"AND ticker IS NOT NULL AND market_date IS NOT NULL{bounds}",
             params,
         ):
             symbol = setups.normalize_symbol(ticker)
             if symbol:
-                rows.append(("x", author, symbol, 1 if sentiment.lower() == "bullish" else -1, day, url))
-        for username, symbols, sentiment, day, url in db.execute(
-            "SELECT username, symbols, sentiment, market_date, url FROM st_messages "
+                rows.append(("x", author, symbol, 1 if sentiment.lower() == "bullish" else -1, day, url,
+                             str(tweet_id), posted_at))
+        for username, symbols, sentiment, day, url, message_id, created_at in db.execute(
+            "SELECT username, symbols, sentiment, market_date, url, message_id, created_at FROM st_messages "
             f"WHERE LOWER(sentiment) IN ('bullish','bearish') AND symbols != '[]'{bounds}",
             params,
         ):
@@ -62,46 +115,87 @@ def collect_calls(path: Path, since: str | None = None, until: str | None = None
                 continue
             symbol = setups.normalize_symbol(listed[0])
             if symbol:
-                rows.append(("stocktwits", username, symbol, 1 if sentiment.lower() == "bullish" else -1, day, url))
+                rows.append(("stocktwits", username, symbol, 1 if sentiment.lower() == "bullish" else -1, day,
+                             url, str(message_id), created_at))
     frame = pd.DataFrame(rows, columns=CALL_COLUMNS)
     if frame.empty:
         return frame
     frame["author_key"] = frame["author"].map(edge_store.author_key)
     frame = frame[frame["author_key"] != ""]
-    return frame.drop_duplicates(["source", "author_key", "ticker", "direction", "call_date"]).reset_index(drop=True)
+    frame = frame.drop_duplicates(["source", "author_key", "ticker", "direction", "call_date"]).reset_index(drop=True)
+    return _cluster(frame, cluster_days)
 
 
-def compute_outcomes(calls: pd.DataFrame, bars: pd.DataFrame, horizons: list[int] | None = None) -> pd.DataFrame:
-    """Add ``ret_<h>d`` (signed % return from the call-day close) for each horizon; NaN if unknown."""
+def backtest_calls(path: Path) -> pd.DataFrame:
+    """Calls prepared for backtesting: repeat calls clustered per the configured span."""
+    return collect_calls(path, cluster_days=int(settings.edge()["cluster_days"]))
+
+
+def _forward_returns(
+    bars: pd.DataFrame, entry_dates: list[str], modes: list[str], horizons: list[int]
+) -> tuple[np.ndarray, dict[int, np.ndarray]]:
+    """Unsigned % return from the entry price to the close ``h`` sessions later, per entry."""
+    dates = np.array(bars["bar_date"].tolist(), dtype=str)
+    opens = bars["open"].to_numpy(dtype=float)
+    closes = bars["close"].to_numpy(dtype=float)
+    wanted = np.array(entry_dates, dtype=str)
+    start = np.searchsorted(dates, wanted)
+    # An entry before the cached history begins (or after its last bar) has no valid price.
+    usable = (start < len(dates)) & (wanted >= str(dates[0]))
+    safe = np.where(start < len(dates), start, len(dates) - 1)
+    open_px = opens[safe]
+    open_mode = (np.array([m == "open" for m in modes]) | (dates[safe] != wanted)) & np.isfinite(open_px)
+    base = np.where(open_mode, open_px, closes[safe])
+    out: dict[int, np.ndarray] = {}
+    for horizon in horizons:
+        end = start + horizon - open_mode.astype(int)
+        ok = usable & (end >= 0) & (end < len(dates))
+        values = np.full(len(start), np.nan)
+        values[ok] = (closes[end[ok]] / base[ok] - 1) * 100
+        out[horizon] = values
+    return usable, out
+
+
+def compute_outcomes(
+    calls: pd.DataFrame,
+    bars: pd.DataFrame,
+    horizons: list[int] | None = None,
+    benchmark: str | None = None,
+) -> pd.DataFrame:
+    """Add ``ret_<h>d`` (direction-signed %) and ``exc_<h>d`` (signed excess over the benchmark)."""
     horizons = [int(h) for h in (horizons or settings.edge()["horizons"])]
+    benchmark = (benchmark or settings.edge()["benchmark"] or "").upper()
     out = calls.copy()
     for horizon in horizons:
         out[f"ret_{horizon}d"] = np.nan
+        out[f"exc_{horizon}d"] = np.nan
     out["has_bars"] = False
     if calls.empty or bars.empty:
         return out
     by_symbol = {s: g.sort_values("bar_date") for s, g in bars.groupby("symbol")}
-    for symbol, group in calls.groupby("ticker"):
+    bench_bars = by_symbol.get(benchmark) if benchmark else None
+    posted = calls["posted_at"] if "posted_at" in calls else pd.Series([None] * len(calls), index=calls.index)
+    timings = [entry_timing(p, d) for p, d in zip(posted, calls["call_date"])]
+    out["entry_date"] = [t[0] for t in timings]
+    out["entry_mode"] = [t[1] for t in timings]
+    for symbol, group in out.groupby("ticker"):
         symbol_bars = by_symbol.get(symbol)
         if symbol_bars is None or symbol_bars.empty:
             continue
-        dates = np.array(symbol_bars["bar_date"].tolist(), dtype=str)
-        closes = symbol_bars["close"].to_numpy(dtype=float)
-        first = str(dates[0])
-        call_dates = np.array(group["call_date"].tolist(), dtype=str)
-        starts = np.searchsorted(dates, call_dates)
-        # A call before the cached history begins (or after its last bar) has no valid entry price.
-        usable = (starts < len(dates)) & (call_dates >= first)
-        base_idx = np.where(starts < len(dates), starts, len(dates) - 1)
-        base = closes[base_idx]
+        usable, raw = _forward_returns(
+            symbol_bars, group["entry_date"].tolist(), group["entry_mode"].tolist(), horizons
+        )
         direction = group["direction"].to_numpy(dtype=float)
+        bench_raw: dict[int, np.ndarray] = {}
+        if bench_bars is not None and not bench_bars.empty:
+            _, bench_raw = _forward_returns(
+                bench_bars, group["entry_date"].tolist(), group["entry_mode"].tolist(), horizons
+            )
         out.loc[group.index, "has_bars"] = usable
         for horizon in horizons:
-            target = starts + horizon
-            ok = usable & (target < len(dates))
-            values = np.full(len(group), np.nan)
-            values[ok] = (closes[target[ok]] / base[ok] - 1) * 100 * direction[ok]
-            out.loc[group.index, f"ret_{horizon}d"] = values
+            out.loc[group.index, f"ret_{horizon}d"] = raw[horizon] * direction
+            if horizon in bench_raw:
+                out.loc[group.index, f"exc_{horizon}d"] = (raw[horizon] - bench_raw[horizon]) * direction
     return out
 
 
@@ -115,33 +209,50 @@ def wilson(successes: int, total: int, z: float = 1.96) -> tuple[float, float]:
     return max(centre - margin, 0.0), min(centre + margin, 1.0)
 
 
-def verdict_for(scored: int, hit_low: float, hit_high: float, avg_ret: float, min_calls: int) -> str:
+def verdict_for(
+    scored: int, hit_low: float, hit_high: float, avg_ret: float, min_calls: int,
+    recent_avg: float | None = None,
+) -> str:
     if scored < min_calls:
         return "Insufficient data"
-    if hit_low > 0.5 and avg_ret > 0:
+    if hit_low > 0.5 and avg_ret > 0 and (recent_avg is None or recent_avg > 0):
         return "Follow"
-    if hit_high < 0.5 and avg_ret < 0:
+    if hit_high < 0.5 and avg_ret < 0 and (recent_avg is None or recent_avg < 0):
         return "Fade"
     return "Neutral"
 
 
-def author_scorecard(outcomes: pd.DataFrame, horizon: int | None = None, min_calls: int | None = None) -> pd.DataFrame:
+def pick_basis(outcomes: pd.DataFrame, horizon: int, basis: str = "excess") -> tuple[str, str]:
+    """Return ``(column, label)``: excess returns when a benchmark is available, else raw."""
+    excess, raw = f"exc_{horizon}d", f"ret_{horizon}d"
+    if basis == "excess" and excess in outcomes and outcomes[excess].notna().any():
+        return excess, "excess vs benchmark"
+    return raw, "raw (no benchmark prices)"
+
+
+def author_scorecard(
+    outcomes: pd.DataFrame, horizon: int | None = None, min_calls: int | None = None, basis: str = "excess"
+) -> pd.DataFrame:
     """Per-author hit rate, average return and a Follow / Fade / Neutral verdict at one horizon."""
     cfg = settings.edge()
     horizon = int(cfg["scorecard_horizon"] if horizon is None else horizon)
     min_calls = int(cfg["min_calls"] if min_calls is None else min_calls)
-    column = f"ret_{horizon}d"
+    recent_fraction = float(cfg["recent_fraction"])
     cols = ["source", "author", "calls", "scored", "hit_rate", "avg_return_pct", "median_return_pct",
-            "hit_low", "verdict", "tickers", "author_key"]
-    if outcomes.empty or column not in outcomes:
+            "recent_avg_pct", "hit_low", "verdict", "tickers", "basis", "author_key"]
+    if outcomes.empty or f"ret_{horizon}d" not in outcomes:
         return pd.DataFrame(columns=cols)
+    column, label = pick_basis(outcomes, horizon, basis)
     rows = []
     for (source, key), group in outcomes.groupby(["source", "author_key"]):
-        returns = group[column].dropna()
+        ordered = group.sort_values("call_date", kind="stable")
+        returns = ordered[column].dropna()
         scored = len(returns)
         wins = int((returns > 0).sum())
         low, high = wilson(wins, scored)
         avg = float(returns.mean()) if scored else 0.0
+        recent_n = max(3, math.ceil(scored * recent_fraction))
+        recent_avg = float(returns.iloc[-recent_n:].mean()) if scored >= recent_n + 2 else None
         rows.append(
             {
                 "source": source,
@@ -151,17 +262,24 @@ def author_scorecard(outcomes: pd.DataFrame, horizon: int | None = None, min_cal
                 "hit_rate": wins / scored if scored else None,
                 "avg_return_pct": round(avg, 2) if scored else None,
                 "median_return_pct": round(float(returns.median()), 2) if scored else None,
+                "recent_avg_pct": None if recent_avg is None else round(recent_avg, 2),
                 "hit_low": round(low, 3),
-                "verdict": verdict_for(scored, low, high, avg, min_calls),
+                "verdict": verdict_for(scored, low, high, avg, min_calls, recent_avg),
                 "tickers": group["ticker"].nunique(),
+                "basis": label,
                 "author_key": key,
             }
         )
     frame = pd.DataFrame(rows, columns=cols)
     order = {"Follow": 0, "Neutral": 1, "Insufficient data": 2, "Fade": 3}
     frame["_o"] = frame["verdict"].map(order)
-    frame = frame.sort_values(["_o", "hit_low", "scored"], ascending=[True, False, False]).drop(columns="_o")
-    return frame.reset_index(drop=True)
+    frame = frame.sort_values(
+        ["_o", "hit_low", "avg_return_pct", "scored"],
+        ascending=[True, False, False, False],
+    ).drop(columns="_o")
+    frame = frame.reset_index(drop=True)
+    frame.attrs["basis"] = label
+    return frame
 
 
 def verdict_map(scorecard: pd.DataFrame) -> dict[tuple[str, str], str]:
@@ -174,10 +292,257 @@ def author_note(scorecard_row: Any) -> str | None:
     """Short prompt text describing an author's track record, or None without enough data."""
     if scorecard_row is None or scorecard_row.verdict == "Insufficient data":
         return None
+    basis = "excess" if "excess" in str(getattr(scorecard_row, "basis", "")) else "raw"
     return (
         f"{scorecard_row.verdict.lower()}: {scorecard_row.hit_rate:.0%} hit rate, "
-        f"{scorecard_row.avg_return_pct:+.2f}% avg over {int(scorecard_row.scored)} calls"
+        f"{scorecard_row.avg_return_pct:+.2f}% avg {basis} return over {int(scorecard_row.scored)} calls"
     )
+
+
+# ------------------------------------------------------------------ trade-plan results
+
+
+def collect_plans(path: Path) -> pd.DataFrame:
+    """Reviewed ideas that state an entry plus a target or stop (latest review per post)."""
+    cols = ["source", "author", "author_key", "ticker", "side", "entry", "target", "stop", "score",
+            "call_date", "posted_at", "url", "message_id"]
+    rows: list[dict[str, Any]] = []
+    with closing(medallion.connect(path)) as db:
+        medallion.init_schema(db)
+        stocktwits_store.ensure_schema(db)
+        raw_rows = [
+            ("x", *r) for r in db.execute(
+                "SELECT q.message_id, m.author, COALESCE(NULLIF(q.ticker_quote,''), m.ticker), "
+                "COALESCE(NULLIF(q.direction_quote,''), m.sentiment), q.entry_quote, q.target_quote, "
+                "q.stop_quote, q.score, m.market_date, m.posted_at, m.url, MAX(q.rowid) "
+                "FROM x_ranking_queue q JOIN silver_tips m ON m.tweet_id=q.message_id "
+                "WHERE q.status='scored' AND q.entry_quote IS NOT NULL GROUP BY q.message_id"
+            )
+        ] + [
+            ("stocktwits", *r) for r in db.execute(
+                "SELECT q.message_id, m.username, COALESCE(NULLIF(q.ticker_quote,''), "
+                "CASE WHEN json_array_length(m.symbols)=1 THEN json_extract(m.symbols,'$[0]') END), "
+                "COALESCE(NULLIF(q.direction_quote,''), m.sentiment), q.entry_quote, q.target_quote, "
+                "q.stop_quote, q.score, m.market_date, m.created_at, m.url, MAX(q.rowid) "
+                "FROM st_ranking_queue q JOIN st_messages m ON m.message_id=q.message_id "
+                "WHERE q.status='scored' AND q.entry_quote IS NOT NULL GROUP BY q.message_id"
+            )
+        ]
+    for source, message_id, author, ticker, direction, entry, target, stop, score, day, posted, url, _ in raw_rows:
+        symbol = setups.normalize_symbol(ticker)
+        parsed = setups.evaluate(direction, entry, target, stop, None)
+        if not symbol or not day or parsed.entry_px is None or parsed.side is None:
+            continue
+        if parsed.state == "Bad levels" or (parsed.target_px is None and parsed.stop_px is None):
+            continue
+        rows.append(
+            {
+                "source": source, "author": author, "author_key": edge_store.author_key(author),
+                "ticker": symbol, "side": parsed.side, "entry": parsed.entry_px, "target": parsed.target_px,
+                "stop": parsed.stop_px, "score": score, "call_date": day, "posted_at": posted,
+                "url": url, "message_id": str(message_id),
+            }
+        )
+    return pd.DataFrame(rows, columns=cols)
+
+
+def plan_outcomes(plans: pd.DataFrame, bars: pd.DataFrame) -> pd.DataFrame:
+    """Replay each plan: fill within a few bars, then stop/target first (or time out)."""
+    cfg = settings.edge()
+    out = plans.copy()
+    for column in ("outcome", "pnl_pct", "r_multiple", "filled", "resolved"):
+        out[column] = pd.Series(dtype=object)
+    if plans.empty:
+        return out
+    by_symbol = {s: g.sort_values("bar_date") for s, g in bars.groupby("symbol")} if not bars.empty else {}
+    results = []
+    for plan in plans.itertuples(index=False):
+        entry_date, mode = entry_timing(plan.posted_at, plan.call_date)
+        start = entry_date if mode == "open" else (date.fromisoformat(entry_date) + timedelta(days=1)).isoformat()
+        result = setups.replay_plan(
+            by_symbol.get(plan.ticker), plan.side, plan.entry,
+            None if pd.isna(plan.target) else plan.target, None if pd.isna(plan.stop) else plan.stop, start,
+            fill_within=int(cfg["plan_fill_bars"]), hold_for=int(cfg["plan_hold_bars"]),
+        )
+        sign = 1 if plan.side == "long" else -1
+        mark = result.exit_px
+        if result.outcome == "Open":
+            group = by_symbol.get(plan.ticker)
+            mark = float(group["close"].iloc[-1]) if group is not None and not group.empty else None
+        pnl = (mark / plan.entry - 1) * sign * 100 if mark else None
+        risk_pct = (
+            (plan.entry - plan.stop) * sign / plan.entry * 100
+            if not pd.isna(plan.stop) and (plan.entry - plan.stop) * sign > 0 else None
+        )
+        results.append(
+            {
+                "outcome": result.outcome,
+                "pnl_pct": None if pnl is None else round(pnl, 2),
+                "r_multiple": round(pnl / risk_pct, 2) if pnl is not None and risk_pct else None,
+                "filled": result.outcome in ("Target hit", "Stopped out", "Timed out", "Open"),
+                "resolved": result.outcome in ("Target hit", "Stopped out", "Timed out"),
+            }
+        )
+    out[["outcome", "pnl_pct", "r_multiple", "filled", "resolved"]] = pd.DataFrame(results, index=out.index)
+    return out
+
+
+def plan_scorecard(plans: pd.DataFrame, min_plans: int | None = None) -> pd.DataFrame:
+    """Per author: how often their stated plans fill and what a trader following them would earn."""
+    min_plans = int(settings.edge()["min_calls"] if min_plans is None else min_plans)
+    cols = ["source", "author", "plans", "filled", "fill_rate", "resolved", "win_rate", "avg_r",
+            "total_r", "win_low", "author_key"]
+    if plans.empty:
+        return pd.DataFrame(columns=cols)
+    rows = []
+    for (source, key), group in plans.groupby(["source", "author_key"]):
+        filled = int(group["filled"].astype(bool).sum())
+        done = group[group["resolved"].astype(bool) & group["pnl_pct"].notna()]
+        wins = int((done["pnl_pct"].astype(float) > 0).sum())
+        r_values = done["r_multiple"].dropna().astype(float)
+        rows.append(
+            {
+                "source": source, "author": group["author"].iloc[0], "plans": len(group), "filled": filled,
+                "fill_rate": filled / len(group), "resolved": len(done),
+                "win_rate": wins / len(done) if len(done) else None,
+                "avg_r": round(float(r_values.mean()), 2) if len(r_values) else None,
+                "total_r": round(float(r_values.sum()), 2) if len(r_values) else None,
+                "win_low": round(wilson(wins, len(done))[0], 3) if len(done) else None,
+                "author_key": key,
+            }
+        )
+    frame = pd.DataFrame(rows, columns=cols)
+    frame = frame[frame["resolved"] >= min_plans]
+    return frame.sort_values(["avg_r", "resolved"], ascending=False).reset_index(drop=True)
+
+
+# ------------------------------------------------------------------ signal lab
+
+
+def collect_scores(path: Path) -> pd.DataFrame:
+    """Local setup-detail score and quoted levels per reviewed post (latest review)."""
+    cols = ["source", "message_id", "score", "entry", "target", "stop", "direction_quote"]
+    with closing(medallion.connect(path)) as db:
+        medallion.init_schema(db)
+        stocktwits_store.ensure_schema(db)
+        rows = [
+            ("x", str(r[0]), *r[1:]) for r in db.execute(
+                "SELECT message_id, score, entry_quote, target_quote, stop_quote, direction_quote, MAX(rowid) "
+                "FROM x_ranking_queue WHERE status='scored' GROUP BY message_id"
+            )
+        ] + [
+            ("stocktwits", str(r[0]), *r[1:]) for r in db.execute(
+                "SELECT message_id, score, entry_quote, target_quote, stop_quote, direction_quote, MAX(rowid) "
+                "FROM st_ranking_queue WHERE status='scored' GROUP BY message_id"
+            )
+        ]
+    return pd.DataFrame([r[:7] for r in rows], columns=cols)
+
+
+FEATURES = {
+    "source": "Source",
+    "detail_score": "Setup-detail score",
+    "plan": "Trade plan stated",
+    "rr_bucket": "Reward:risk of stated plan",
+    "confluence": "Other authors agreeing (prior 3 days)",
+    "velocity": "Mention velocity",
+}
+
+
+def _bucket_score(value: Any) -> str:
+    if value is None or pd.isna(value):
+        return "not reviewed"
+    value = float(value)
+    return "0-39" if value < 40 else "40-59" if value < 60 else "60-79" if value < 80 else "80-100"
+
+
+def _bucket_rr(rr: float | None) -> str:
+    if rr is None:
+        return "n/a"
+    return "<1" if rr < 1 else "1-1.5" if rr < 1.5 else "1.5-2" if rr < 2 else "2-3" if rr < 3 else "3+"
+
+
+def add_features(calls: pd.DataFrame, universe: pd.DataFrame, scores: pd.DataFrame) -> pd.DataFrame:
+    """Tag each call with signals known at call time: detail score, plan, R:R, confluence, velocity."""
+    out = calls.copy()
+    if out.empty:
+        for column in FEATURES:
+            out[column] = None
+        return out
+    spike = float(settings.edge()["velocity_spike"])
+    score_map = {(r.source, r.message_id): r for r in scores.itertuples(index=False)} if not scores.empty else {}
+    detail, plan, rr_bucket = [], [], []
+    for source, message_id, direction in zip(out["source"], out["message_id"], out["direction"]):
+        row = score_map.get((source, str(message_id)))
+        detail.append(_bucket_score(row.score) if row is not None else "not reviewed")
+        if row is None:
+            plan.append("not reviewed")
+            rr_bucket.append("n/a")
+            continue
+        parsed = setups.evaluate("long" if direction > 0 else "short", row.entry, row.target, row.stop, None)
+        has_entry = parsed.entry_px is not None
+        has_exit = parsed.target_px is not None or parsed.stop_px is not None
+        plan.append("entry + target/stop" if has_entry and has_exit else "partial levels" if has_entry or has_exit else "no levels")
+        rr_bucket.append(_bucket_rr(parsed.rr))
+    out["detail_score"], out["plan"], out["rr_bucket"] = detail, plan, rr_bucket
+
+    groups: dict[tuple[str, int], tuple[np.ndarray, list[str]]] = {}
+    base_groups: dict[str, np.ndarray] = {}
+    if not universe.empty:
+        ordinals = universe["call_date"].map(lambda d: date.fromisoformat(str(d)).toordinal())
+        for (ticker, direction), idx in universe.groupby(["ticker", "direction"]).groups.items():
+            order = np.argsort(ordinals.loc[idx].to_numpy())
+            groups[(ticker, int(direction))] = (
+                ordinals.loc[idx].to_numpy()[order], universe.loc[idx, "author_key"].to_numpy()[order].tolist()
+            )
+        for ticker, idx in universe.groupby("ticker").groups.items():
+            base_groups[ticker] = np.sort(ordinals.loc[idx].to_numpy())
+    confluence, velocity = [], []
+    for ticker, direction, day, key in zip(out["ticker"], out["direction"], out["call_date"], out["author_key"]):
+        ordinal = date.fromisoformat(str(day)).toordinal()
+        dates, authors = groups.get((ticker, int(direction)), (np.array([]), []))
+        lo, hi = np.searchsorted(dates, ordinal - 3), np.searchsorted(dates, ordinal, side="right")
+        others = {a for a in authors[lo:hi] if a != key}
+        confluence.append("alone" if not others else "+1 author" if len(others) == 1 else "+2 or more")
+        all_dates = base_groups.get(ticker, np.array([]))
+        recent = int(np.searchsorted(all_dates, ordinal, side="left") - np.searchsorted(all_dates, ordinal - 3))
+        baseline = int(np.searchsorted(all_dates, ordinal - 3) - np.searchsorted(all_dates, ordinal - 17))
+        expected = baseline / 14 * 3
+        velocity.append("spike" if recent >= 3 and recent >= spike * max(expected, 0.5) else "normal")
+    out["confluence"], out["velocity"] = confluence, velocity
+    return out
+
+
+def signal_table(outcomes: pd.DataFrame, horizon: int, basis: str = "excess") -> pd.DataFrame:
+    """Hit rate and average return per bucket of each feature, with lift over the overall hit rate."""
+    cols = ["feature", "bucket", "n", "hit_rate", "avg_return_pct", "hit_low", "lift_pp"]
+    if outcomes.empty or f"ret_{horizon}d" not in outcomes:
+        return pd.DataFrame(columns=cols)
+    column, label = pick_basis(outcomes, horizon, basis)
+    scored = outcomes[outcomes[column].notna()]
+    if scored.empty:
+        return pd.DataFrame(columns=cols)
+    overall = float((scored[column] > 0).mean())
+    rows = []
+    for feature, title in FEATURES.items():
+        if feature not in scored:
+            continue
+        for bucket, group in scored.groupby(feature, sort=True):
+            returns = group[column]
+            wins = int((returns > 0).sum())
+            rows.append(
+                {
+                    "feature": title, "bucket": bucket, "n": len(group), "hit_rate": wins / len(group),
+                    "avg_return_pct": round(float(returns.mean()), 2),
+                    "hit_low": round(wilson(wins, len(group))[0], 3),
+                    "lift_pp": round((wins / len(group) - overall) * 100, 1),
+                }
+            )
+    frame = pd.DataFrame(rows, columns=cols)
+    frame.attrs["basis"] = label
+    frame.attrs["overall_hit_rate"] = overall
+    frame.attrs["scored"] = len(scored)
+    return frame
 
 
 # ------------------------------------------------------------------ confluence

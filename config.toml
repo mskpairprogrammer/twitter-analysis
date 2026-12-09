@@ -9,7 +9,9 @@
 provider = "ollama"
 # Gemini models offered in the Combined page's scenario chat (live models from your API key are
 # also discovered automatically when available).
+gemini_chat_default = "gemini-4-neon"  # preselected in the chat; always listed first
 gemini_chat_models = [
+  "gemini-4-neon",
   "gemini-3.5-pro",
   "gemini-2.5-pro",
   "gemini-2.5-flash",
@@ -35,6 +37,8 @@ max_scrolls = 10
 channel = "chrome"                 # installed browser; "" uses bundled Chromium
 headless = false                   # override: --headless / --no-headless
 profile_dir = "x_browser_profile"  # saved X login (treat as sensitive)
+auto_relogin = true                # renew an expired X login via the Google sign-in saved in that profile
+google_account = ""                # Google account to pick when renewing (blank: [stocktwits] google_account)
 database = "seen_tweets.db"        # override: DB_PATH
 
 [market]
@@ -43,24 +47,48 @@ timezone = "America/New_York"
 # Timestamps in dashboard and Admin tables are displayed in this timezone (CST/CDT).
 display_timezone = "America/Chicago"
 
-# Stocktwits source (MCP over HTTP, no browser automation). Sign in once with
-# `python stocktwits_client.py login` or the Connection page.
+# Stocktwits source (MCP over HTTP). Sign in once with `python stocktwits_client.py login --browser`
+# or the Connection page; expired sign-ins then renew from the saved Chrome profile below.
 [stocktwits]
 url = "https://mcp.stocktwits.com/mcp"
 token_file = "stocktwits_oauth.json"  # OAuth tokens (sensitive, git-ignored)
 callback_port = 8765                  # loopback port used for the sign-in redirect
+browser_profile = "stocktwits_browser_profile"  # real-Chrome profile holding your saved Google/Stocktwits session (git-ignored)
+auto_renew_login = true               # scheduled runs renew an expired sign-in from that saved session
+login_headless = true                 # try renewing in a hidden Chrome first; a window only shows if that fails
+google_account = ""                   # email to pick on Google's account chooser (only needed with several accounts)
 lookback_days = 7                     # how far back a sync reaches into your following feed
 max_pages = 100                       # hard cap on feed pages (~30 messages each) per sync
 time_budget_s = 90                    # a sync stops fetching after this long; "Sync new"/"Load older" continues
 max_price_symbols = 5                 # extra per-symbol quotes per sync, beyond the one-call trending list
+# Unattended pipeline (stocktwits_auto.py): sync new posts -> classify -> review, on a Windows schedule.
+auto_task_name = "StocktwitsAutoSync" # Windows scheduled task name
+auto_interval_minutes = 30            # how often the scheduled pipeline runs
+auto_review_days = 7                  # the automatic review covers the most recent N days (incl. today)
 
 # Edge tools: live price validation, author backtests, confluence and the trade journal.
 # Daily bars come from Yahoo Finance's public chart endpoint and are cached in the database.
+# One unattended run of everything: X scrape -> Stocktwits sync + classify -> X and Stocktwits
+# reviews -> Gemini combined ranking (auto_pipeline.py, scheduled from Combined > Automation).
+[pipeline]
+task_name = "TradeIdeasPipeline"  # Windows scheduled task name
+interval_minutes = 60             # how often the whole pipeline runs
+x_max_posts = 150                 # X scrape limits per run
+x_max_scrolls = 40
+x_min_interval_minutes = 120      # scrape X at most this often, even when the pipeline runs more often
+x_visible_login_retry = true      # if a hidden X login renewal fails, retry once in a visible window
+start_ollama = true               # start `ollama serve` when the local Ollama server isn't running
+gemini_x_limit = 30               # ideas sent to Gemini from X / Stocktwits, and the combined list size
+gemini_st_limit = 30
+gemini_combined_limit = 30
+step_timeout_minutes = 50         # give up waiting on one step (scrape, classify, a review) after this long
+
 [edge]
 bars_range = "1y"               # history requested per symbol: 1mo | 3mo | 6mo | 1y | 2y
 stale_hours = 12                # cached bars younger than this are not re-downloaded
-max_symbols_per_refresh = 150   # cap on symbols downloaded per "Refresh prices" click
-request_timeout_s = 8
+max_symbols_per_refresh = 400   # cap on symbols downloaded per "Refresh prices" click
+download_workers = 12           # parallel Yahoo Finance connections during price refresh
+request_timeout_s = 6
 horizons = [1, 3, 5, 20]        # trading days for forward-return backtests
 scorecard_horizon = 5           # horizon used for hit rate / Follow-Fade verdicts
 min_calls = 5                   # calls with outcomes needed before an author gets a verdict
@@ -68,11 +96,16 @@ min_rr = 1.5                    # setups below this reward:risk are flagged
 near_entry_pct = 0.5            # within this % of entry counts as "At entry"
 tight_stop_atr = 0.5            # stop closer than this many ATRs is flagged as noise-tight
 velocity_spike = 3.0            # mentions vs 14-day daily baseline that count as a spike
+benchmark = "SPY"               # backtests report returns in excess of this symbol
+cluster_days = 5                # repeat calls by one author on one ticker/direction count once per N days
+recent_fraction = 0.4           # share of an author's latest calls that must also be profitable to earn Follow
+plan_fill_bars = 3              # a trade plan must fill within this many daily bars or it is "not triggered"
+plan_hold_bars = 10             # a filled plan still unresolved after this many bars is closed at that close
 
 # Defaults for the Admin page's "Run now" form.
 [adhoc]
-max_posts = 100
-max_scrolls = 40
+max_posts = 1000
+max_scrolls = 400
 headless = true
 stale_run_minutes = 90  # a run older than this is treated as dead
 

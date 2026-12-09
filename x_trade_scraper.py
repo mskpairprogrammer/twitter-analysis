@@ -20,6 +20,7 @@ from playwright.sync_api import sync_playwright
 
 import medallion
 import settings
+import x_login
 from extractors import ExtractionError, TipExtractor, TradeTip, build_extractor, missing_key, resolve_settings
 
 
@@ -28,6 +29,12 @@ STATUS_PATH = re.compile(r"^/([A-Za-z0-9_]+)/status/(\d+)/?$")
 STAGNANT_SCROLL_LIMIT = 5
 MAX_LOG_BYTES = 5 * 1024 * 1024
 PROFILE_LOCK_PATH = settings.ROOT / "logs" / "scraper.lock"
+# Exit code when the X login expired and couldn't be renewed without you (auto_pipeline.py reads it).
+LOGIN_REQUIRED_EXIT = 3
+
+
+class LoginRequired(RuntimeError):
+    """The X session is gone and needs `--login` (or the automatic renewal failed)."""
 
 
 @dataclass(frozen=True)
@@ -213,8 +220,11 @@ class FeedProcessor:
         model_name: str = "unknown",
         max_retries: int = 3,
         retry_delay: float = 1.0,
+        stop_at_seen: bool = True,
     ) -> None:
         self.database = database
+        # False = "load older": keep scrolling past posts already stored (max_scrolls still applies).
+        self.stop_at_seen = stop_at_seen
         self.extractor = extractor
         self.max_posts = max_posts
         self.feed_url = feed_url
@@ -255,7 +265,7 @@ class FeedProcessor:
             ).fetchone()
             if seen:
                 self.consecutive_seen += 1
-                if self.consecutive_seen >= 3:
+                if self.stop_at_seen and self.consecutive_seen >= 3:
                     print("Stopping after 3 consecutive previously processed posts.")
                     return True
                 continue
@@ -319,11 +329,38 @@ def is_home_url(url: str) -> bool:
     return urlsplit(url).path.rstrip("/") == "/home"
 
 
+def _on_login_page(page: Page) -> bool:
+    return "login" in page.url or "/i/flow" in page.url
+
+
 def _check_login_redirect(page: Page, exc: Exception) -> None:
-    if "login" in page.url or "/i/flow" in page.url:
-        raise RuntimeError(
+    if _on_login_page(page):
+        raise LoginRequired(
             "The X session has expired (redirected to login). Run with --login again."
         ) from exc
+
+
+def open_feed(
+    context: BrowserContext, page: Page, target_url: str, *, auto_relogin: bool, wait_ms: int = 30000
+) -> None:
+    """Open the feed, renewing an expired X login from the saved Google session when allowed."""
+    page.goto(target_url, wait_until="domcontentloaded")
+    if x_login.logged_in(context):
+        try:
+            page.locator(TWEET_SELECTOR).first.wait_for(state="attached", timeout=wait_ms)
+            return
+        except PlaywrightTimeoutError:
+            if not _on_login_page(page):
+                return  # not a login problem: scrape() reports what went wrong
+    if not auto_relogin:
+        raise LoginRequired("The X session has expired. Run with --login again.")
+    print("X session expired; renewing it from the saved Google sign-in...", flush=True)
+    try:
+        x_login.renew(context, page)
+    except x_login.BrowserLoginError as exc:
+        raise LoginRequired(f"The X session has expired and couldn't be renewed automatically: {exc}") from exc
+    print("X login renewed.", flush=True)
+    page.goto(target_url, wait_until="domcontentloaded")
 
 
 def select_feed_tab(page: Page, name: str, timeout_ms: int = 20000) -> None:
@@ -506,6 +543,17 @@ def main() -> int:
         help="Skip parent posts shown above a followed account's reply to another user (default from config.toml)",
     )
     parser.add_argument(
+        "--older",
+        action="store_true",
+        help="Load older posts: keep scrolling past posts already stored instead of stopping at them",
+    )
+    parser.add_argument(
+        "--auto-relogin",
+        action=argparse.BooleanOptionalAction,
+        default=x_login.enabled(),
+        help="Renew an expired X login via the saved Google sign-in (default: [scraper] auto_relogin)",
+    )
+    parser.add_argument(
         "--log-file",
         help="Append all output to this file (used by windowless scheduled runs)",
     )
@@ -578,11 +626,12 @@ def main() -> int:
                     else:
                         with closing(medallion.connect(settings.database_path())) as database:
                             processor = FeedProcessor(
-                                database, extractor, args.max_posts, args.target_url, extractor.label
+                                database, extractor, args.max_posts, args.target_url, extractor.label,
+                                stop_at_seen=not args.older,
                             )
                             run_id = medallion.start_run(database, args.target_url, extractor.label)
                             try:
-                                page.goto(args.target_url, wait_until="domcontentloaded")
+                                open_feed(context, page, args.target_url, auto_relogin=args.auto_relogin)
                                 if args.feed_tab and is_home_url(args.target_url):
                                     select_feed_tab(page, args.feed_tab)
                                 scrape(
@@ -616,6 +665,9 @@ def main() -> int:
                         except PlaywrightError:
                             pass
                     context.close()
+        except LoginRequired as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return LOGIN_REQUIRED_EXIT
         except (PlaywrightError, sqlite3.Error, OSError, RuntimeError, EOFError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1

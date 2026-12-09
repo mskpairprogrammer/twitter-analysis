@@ -61,12 +61,20 @@ def symbols_of(frame: pd.DataFrame, column: str = "ticker") -> list[str]:
 
 
 def refresh_prices(path: Path, symbols: list[str], key: str) -> None:
-    """Download stale daily bars for `symbols` and report what happened."""
-    with st.spinner(f"Downloading daily bars for up to {len(symbols)} symbols…"):
-        summary = market_data.refresh(path, symbols)
-    parts = [f"{summary['fetched']} downloaded", f"{summary['skipped']} already fresh"]
+    """Download stale daily bars in parallel with a live progress bar and report what happened."""
+    bar = st.progress(0.0, text="Checking cached price history…")
+
+    def _progress(done: int, total: int, symbol: str) -> None:
+        bar.progress(done / max(total, 1), text=f"Downloading prices: {done} / {total} ({symbol})…")
+
+    summary = market_data.refresh(path, symbols, on_progress=_progress)
+    bar.empty()
+    if summary["fetched"] == 0 and not summary["failed"] and summary["skipped"] > 0:
+        parts = [f"all {summary['skipped']} symbols already up to date"]
+    else:
+        parts = [f"{summary['fetched']} downloaded", f"{summary['skipped']} already cached"]
     if summary["deferred"]:
-        parts.append(f"{summary['deferred']} deferred (cap reached — click again to continue)")
+        parts.append(f"{summary['deferred']} remaining (click Refresh again)")
     st.session_state[f"{key}_refresh_msg"] = (", ".join(parts), summary["failed"])
 
 

@@ -37,10 +37,11 @@ def _regime(path) -> None:
 def main() -> None:
     path = _common.page_setup("Setups", "🎯")
     st.title("🎯 Setups")
-    st.caption(
-        "The latest Gemini-ranked ideas checked against current prices: is price still near the entry, "
-        "already extended, or past the stop? Levels are parsed from the quoted entry/target/stop text and "
-        "are only as good as those quotes — verify the original post. Not financial advice."
+    st.markdown(
+        "**Check which of your Gemini-ranked ideas are still actionable right now:**\n"
+        "1. Click **🔄 Refresh prices** to check current market prices and SPY/QQQ trend.\n"
+        "2. Focus on **At entry**, **Waiting**, and **Triggered** ideas — skip **Extended** or **Invalidated** ones.\n"
+        "3. Pick any setup below and click **➕ Add to journal** to paper-trade and track it."
     )
     current = combined_rankings.latest(path)
     if current.job_id is None or current.status == "error":
