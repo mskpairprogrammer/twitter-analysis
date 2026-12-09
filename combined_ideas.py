@@ -15,6 +15,7 @@ import pandas as pd
 import streamlit as st
 
 import analytics
+import chat_store
 import combined_rankings
 import dashboard
 import date_window
@@ -329,9 +330,17 @@ def _chat_section(
     header_left, header_right = st.columns([4, 1], vertical_alignment="bottom")
     header_left.subheader("💬 Gemini scenario & impact chat")
     history: list[dict] = st.session_state.setdefault("combined_chat_messages", [])
-    if header_right.button("Clear chat", disabled=not history, key="combined_chat_clear"):
+    if header_right.button("New chat", disabled=not history, key="combined_chat_clear",
+                           help="Start a fresh conversation. This one stays saved in Chat history."):
         st.session_state["combined_chat_messages"] = []
+        st.session_state.pop("combined_chat_id", None)
         st.rerun()
+    saved_id = st.session_state.get("combined_chat_id")
+    this_chat, all_chats, keep_note = st.columns([1.3, 1.3, 3], vertical_alignment="center")
+    if saved_id and history:
+        chat_store.show_link(this_chat, "💾 Saved: open this chat", saved_id)
+    chat_store.show_link(all_chats, "🗂️ All saved chats")
+    keep_note.caption(f"Chats are saved for {chat_store.retention_days()} days after their last message.")
 
     model_options = st.session_state.get("combined_live_models") or combined_rankings.list_gemini_chat_models(
         fetch_remote=False
@@ -379,6 +388,8 @@ def _chat_section(
         f"**{len(sentiment_summary)}** sentiment tickers."
     )
 
+    if (save_error := st.session_state.pop("combined_chat_save_error", None)):
+        st.warning(f"The reply is shown but couldn't be saved to Chat history: {save_error}")
     if history:
         with st.container(height=420, border=True):
             for turn in history:
@@ -439,6 +450,15 @@ def _chat_section(
             st.error(f"Gemini chat failed: {error}")
             return
     history.append({"role": "assistant", "text": reply_text, "images": [], "model": model_used})
+    try:
+        chat_id = chat_store.save_turn(path, st.session_state.get("combined_chat_id"), role="user",
+                                       text=user_text, images=attached_images, model=model_used)
+        st.session_state["combined_chat_id"] = chat_store.save_turn(
+            path, chat_id, role="assistant", text=reply_text, model=model_used
+        )
+        chat_store.purge(path)
+    except Exception as error:  # noqa: BLE001 - saving must never lose the reply on screen
+        st.session_state["combined_chat_save_error"] = str(error)
     st.rerun()
 
 

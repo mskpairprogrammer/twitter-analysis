@@ -125,6 +125,10 @@ hype_window_days = 3            # mention burst window for the coordinated-hype 
 hype_new_author_days = 14       # an author first seen this recently counts as "new"
 hype_min_authors = 3
 
+# Gemini chats on Combined ideas are saved and readable at Combined > Chat history.
+[chat]
+retention_days = 30             # delete a saved chat this many days after its last message
+
 # Position sizing and exposure (Setups and Journal pages).
 [risk]
 account_size = 25000            # paper account size in $

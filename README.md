@@ -2,93 +2,70 @@
 
 # Trading-idea finder for X and Stocktwits
 
-This tool reads the posts of the people you follow on **X** and **Stocktwits**. It
-picks out the posts that contain real trade ideas (a ticker, a direction, an entry,
-a stop or a target) and scores them. **Google Gemini** then merges the best ideas
-into one ranked list.
+Reads the posts of the people you follow on **X** and **Stocktwits**, finds the ones that contain a
+real trade idea, ranks them by **how well each author's past calls actually did**, and checks every
+idea against live prices before you act on it.
 
-Everything runs on your own computer, and one scheduled task can keep it up to date
-with no clicks.
+It runs on your own PC. Once set up, one scheduled task keeps everything current with no clicks.
 
-> ⚠️ The results are an AI's reading of social media posts. They are **not financial advice**.
+> ⚠️ Results are an AI's reading of social media posts, not financial advice. Check the original
+> post and the chart yourself before trading.
 
 ---
 
-## How it works
+## What you get
+
+- **One ranked list** of trade ideas from both networks (Combined ideas). Each idea shows its entry,
+  stop and target, an **evidence** score and safety flags.
+- **A track record** that shows whether the top picks beat a random idea from the same feed. If they
+  don't, the app says so.
+- **Checks before you trade:** whether price is still at the entry, reward:risk, upcoming earnings,
+  penny stocks and thin volume, position size, and a take/pass checklist.
+- **Alerts** (Windows pop-up, optionally email or phone) when a strong setup appears that hasn't
+  triggered yet.
+- **A Gemini chat** about your ideas, charts and scenarios. Every conversation is saved for 30 days,
+  each with its own link.
+
+---
+
+## The big picture
 
 ```mermaid
 flowchart LR
     subgraph Collect["1 · Collect"]
-        X["𝕏 X feed<br/>(Chrome + Playwright)"]
+        X["𝕏 X feed<br/>(your Chrome)"]
         ST["💬 Stocktwits feed<br/>(MCP API)"]
     end
-
-    subgraph Understand["2 · Understand (local Ollama)"]
-        C["Classify each post<br/>is it a trade idea?<br/>ticker · bullish/bearish"]
-        R["Review & score ideas<br/>entry · stop · target ·<br/>direction · thesis"]
+    subgraph Read["2 · Read (local Ollama, free)"]
+        C["Is it a trade idea?<br/>ticker · bullish / bearish"]
+        R["Score the setup detail<br/>entry · stop · target"]
     end
-
     subgraph Rank["3 · Rank"]
-        G["✨ Gemini<br/>merges both lists into<br/>one ranked top list"]
+        E["Evidence<br/>author track record vs SPY"]
+        G["✨ Gemini<br/>final combined list"]
     end
-
-    subgraph Use["4 · Use"]
-        UI["🧭 Streamlit app<br/>Combined ideas · Feeds ·<br/>Edge tools"]
+    subgraph Act["4 · Decide"]
+        UI["🧭 App: ideas, setups,<br/>journal, track record, chat"]
+        A["🔔 Alerts"]
     end
-
     X --> C
     ST --> C
-    C --> R --> G --> UI
+    C --> R --> E --> G --> UI
+    G --> A
     DB[("SQLite<br/>seen_tweets.db")]
-    C -.saves.-> DB
-    R -.saves.-> DB
-    G -.saves.-> DB
-    DB -.reads.-> UI
+    C -.-> DB
+    R -.-> DB
+    G -.-> DB
+    DB -.-> UI
 ```
 
-The data is kept in three layers inside one SQLite file:
+Posts are stored in three layers in one local SQLite file:
 
-| Layer | What it holds |
+| Layer | Holds |
 |---|---|
-| 🥉 **Bronze** | Raw posts, exactly as collected |
-| 🥈 **Silver** | Each post after the AI read it: trade tip or not, ticker, sentiment |
-| 🥇 **Gold** | Daily totals per ticker and per author, used for the charts |
-
----
-
-## The automatic pipeline
-
-A single Windows scheduled task (`auto_pipeline.py`) runs every step in order. It
-needs no clicks after the one-time setup below.
-
-```mermaid
-flowchart TD
-    S([⏱️ Scheduled run<br/>every 15 min in market hours,<br/>hourly otherwise]) --> O{Ollama running?}
-    O -- no --> OS[Start ollama serve] --> XS
-    O -- yes --> XS
-    XS{X scraped in the<br/>last 2 hours?}
-    XS -- yes --> STS
-    XS -- no --> XL{X session valid?}
-    XL -- no --> XR[Auto re-login with<br/>saved Google account] --> XG
-    XL -- yes --> XG[Scrape + classify X posts]
-    XG --> STS
-    STS{Stocktwits sign-in valid?}
-    STS -- no --> SR[Auto renew from<br/>saved Chrome session] --> SY
-    STS -- yes --> SY[Sync + classify Stocktwits posts]
-    SY --> RV[Review X and Stocktwits ideas<br/>for the period chosen in the app]
-    RV --> PR[💲 Prices, 5-min bars,<br/>earnings dates]
-    PR --> N{Anything new<br/>reviewed?}
-    N -- yes --> EV[Order candidates by evidence,<br/>flag unsafe ones]
-    EV --> GM[✨ Gemini combined ranking<br/>+ record the pool for the track record]
-    N -- no --> AL
-    GM --> AL[🔔 Alert strong setups<br/>not yet triggered]
-    AL --> D([✅ Done · results in<br/>Combined › Automation])
-```
-
-- During US market hours (9:30–16:00 New York) it runs every 15 minutes and scrapes X every 30. Otherwise it runs hourly.
-- A step that fails does not stop the steps after it.
-- The review window is the **date period selected in the app** (for example "Last 7 days"). It is shared by every page.
-- Sign-ins renew themselves. The tool **never types a password or solves a CAPTCHA**. If Google asks for one, that step reports it and you sign in again once.
+| 🥉 Bronze | Raw posts, exactly as collected |
+| 🥈 Silver | Each post after the AI read it: trade idea or not, ticker, sentiment |
+| 🥇 Gold | Daily totals per ticker and per author, used for the charts |
 
 ---
 
@@ -100,112 +77,192 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 playwright install chromium
-copy .env.example .env            # then put your GEMINI_API_KEY in .env
+copy .env.example .env                       # put your GEMINI_API_KEY in .env
 
 # 2. Local AI (free, runs on your PC)
 ollama pull llama3.2:latest
 
-# 3. One-time sign-ins
-python x_trade_scraper.py --login                 # sign in to X with Google
-python stocktwits_client.py login --browser       # sign in to Stocktwits with Google
+# 3. One-time sign-ins (both with Google)
+python x_trade_scraper.py --login
+python stocktwits_client.py login --browser
 
 # 4. Open the app
-streamlit run app.py                              # http://localhost:8501
+streamlit run app.py                         # http://localhost:8501
 ```
 
-Then go to **Combined › Automation** and click **Save schedule** to turn on the hourly pipeline.
+Then:
+
+1. On **Combined › Automation**, check the setup list and click **Save schedule**.
+2. In `config.toml`, set `[risk] account_size` and `risk_per_trade_pct` to match your account.
+3. Optional: add email or phone alert settings to `.env` (see `.env.example`).
+
+`.\install_shortcut.ps1` adds a desktop shortcut that opens the app in its own window.
+
+---
+
+## Day-to-day use
+
+```mermaid
+flowchart LR
+    A[🧭 Combined ideas<br/>read the ranked list] --> B[🎯 Setups<br/>still at entry? flags? size?]
+    B --> C{Checklist}
+    C -- Take --> D[📓 Journal<br/>paper trade + exposure]
+    C -- Pass --> E[Logged pass]
+    D --> F[📈 Track record<br/>is the ranking any good?]
+    E --> F
+    A --> G[💬 Ask Gemini<br/>about a chart or scenario]
+    G --> H[🗂️ Chat history]
+```
+
+1. **Combined ideas:** the ranked list for the period chosen in the sidebar. The `evidence` column
+   is the expected 5-day return vs SPY, from measured history. `flags` lists any safety warnings.
+2. **Edge › Setups:** live price check. Prefer setups that are **At entry** or **Waiting**, have no
+   flags, and have a sensible size. Then click **Take** (journals it) or **Pass**.
+3. **Edge › Journal:** your paper trades, total risk, correlated positions, and whether your
+   take/pass decisions were right in hindsight.
+4. **Edge › Track record:** after a few weeks of data, this tells you whether the top ranks beat a
+   random idea. Until they do, treat the list as reading material, not signals.
+
+---
+
+## The automatic pipeline
+
+One Windows scheduled task (`auto_pipeline.py`) does everything:
+
+```mermaid
+flowchart TD
+    S([⏱️ Every 15 min in market hours,<br/>hourly otherwise]) --> O[Start Ollama if needed]
+    O --> X[X: renew login if needed →<br/>scrape + classify]
+    X --> T[Stocktwits: renew sign-in if needed →<br/>sync + classify]
+    T --> R[Review ideas for the period<br/>chosen in the app]
+    R --> P[💲 Prices, 5-minute bars,<br/>earnings dates]
+    P --> N{Anything new?}
+    N -- yes --> G[Order by evidence, flag unsafe ideas →<br/>✨ Gemini ranking → track record]
+    N -- no --> A
+    G --> A[🔔 Alerts for strong,<br/>untriggered setups]
+    A --> D([✅ Status on Combined › Automation])
+```
+
+- Market hours are 9:30–16:00 New York time. In market hours X is scraped every 30 minutes,
+  otherwise every 2 hours.
+- A failed step never stops the later steps.
+- Sign-ins renew themselves from your saved Google sessions. The tool **never types a password or
+  solves a CAPTCHA**: if Google asks for one, that step says so and you sign in once more.
+- An alert fires once per idea. It needs a top-10 rank, a proven author, a full plan (entry plus
+  stop or target), no flags, and price still at or before the entry.
+
+---
+
+## How ideas are ranked
+
+```mermaid
+flowchart LR
+    P[Reviewed ideas] --> G1{Setup detail<br/>≥ 40?}
+    G1 -- no --> X1[left out]
+    G1 -- yes --> E[Evidence score]
+    E --> F[Safety flags]
+    F --> GM[✨ Gemini picks<br/>the final list]
+```
+
+| Step | What it means |
+|---|---|
+| **Detail is only a bar** | A post must state enough (entry, stop, target, thesis) to be considered, but more detail doesn't make an idea rank higher. |
+| **Evidence** | The author's average past return vs SPY. Few calls are pulled toward the average, and one huge move is capped. Signal-lab patterns are added only if they also held up on newer calls. |
+| **Safety flags** | Penny stock, thin volume, earnings within 14 days, setup already ran or got stopped out, possible hype. Flagged ideas go to the bottom and never alert. |
+| **Variety** | One slot per author and ticker, at most 2 per author. |
+| **Honest scoring** | Outcomes use the first 5-minute bar after the post, slippage on both sides, and returns vs SPY. Options ideas are counted separately. |
 
 ---
 
 ## The app at a glance
 
-The app opens on **Combined ideas**. The sidebar has a source switcher and **one
-shared date panel** that every page uses.
+The app opens on **Combined ideas**. The sidebar has the section switcher and **one date panel**
+shared by every page and by the pipeline.
 
-| Section | Page | What you do there |
+| Section | Page | What it's for |
 |---|---|---|
-| 🧭 **Combined** | Combined ideas | The Gemini-ranked top ideas from X and Stocktwits, plus a chat about them |
-| | Automation | Setup checklist, last pipeline run, schedule on/off |
-| 𝕏 **X** | Feed | Gold · Top ideas · Trends · Silver · Bronze · Prices · Runs tabs |
-| | Admin | Start or stop a scrape, schedule it, reset the data |
-| 💬 **Stocktwits** | Feed | The same tabs and layout as the X feed |
+| 🧭 **Combined** | Combined ideas | The ranked list, a sentiment chart and the Gemini chat |
+| | Automation | Setup checklist, last run, schedule, alerts (with a test button) |
+| | Chat history | Saved Gemini chats with search. Each has its own link (`/chat-history?id=…`) and can be continued |
+| 𝕏 **X** | Feed | Gold · Top ideas · Trends · Silver · Bronze · Prices · Runs |
+| | Admin | Run a scrape now, schedule it, reset the data |
+| 💬 **Stocktwits** | Feed | The same tabs and layout as X |
 | | Symbol pulse | Live price, sentiment and recent posts for any ticker |
 | | Connection | Your account and the saved-browser sign-in |
-| 🎯 **Edge** | Setups | Ranked ideas checked against live prices (state, R:R, ATR) |
-| | Author scorecard | Backtests showing which authors' calls actually worked |
-| | Signal lab | Tests which features predict future returns |
-| | Confluence | Tickers where several people agree |
-| | Journal | Paper trades, exposure and correlation warnings, and your take/pass decisions in hindsight |
-| | Track record | Whether the top-ranked ideas actually beat a random idea from the same feed |
+| 🎯 **Edge** | Setups | Live price check, flags, position size, take/pass checklist |
+| | Author scorecard | Which authors' calls actually worked (Follow / Fade) |
+| | Signal lab | Which signals predict returns, and whether they hold up on newer data |
+| | Confluence | Tickers where several people agree, or disagree |
+| | Journal | Paper trades, exposure warnings, decisions in hindsight |
+| | Track record | Do the top-ranked ideas beat a random idea? |
 
 ---
 
-## How ideas are ranked, and checked before you trade
+## Settings
 
-```mermaid
-flowchart LR
-    P[Reviewed ideas] --> G1{Detail score ≥ 40?}
-    G1 -- no --> X1[dropped]
-    G1 -- yes --> E[Evidence score<br/>author's record vs SPY, shrunk<br/>+ signals that held up on newer data]
-    E --> F[Safety flags<br/>penny · thin volume · earnings ·<br/>stale · possible hype]
-    F --> GM[Gemini picks the final list]
-    GM --> T[📈 Track record<br/>picks vs a random idea]
-    GM --> S[🎯 Setups<br/>size · checklist · take / pass]
-    S --> J[📓 Journal<br/>exposure · hindsight]
-```
-
-- **Evidence, not detail.** Ideas are ordered by measured history. That means the author's average return vs SPY, shrunk toward the average when they have few calls. Signal-lab effects count only if they also held up on the newest 30% of calls. Setup detail is only a minimum bar.
-- **Honest outcomes.** The entry is the first 5-minute bar after the post. Slippage is charged on both sides, and results are measured against SPY. Options ideas are counted separately.
-- **Prove it first.** **Edge › Track record** shows whether the top picks beat a random reviewed idea. Until they do, treat the ranking as a reading list.
-- **Risk.** Position size comes from your `[risk]` account size and the post's stop (or 1.5×ATR). The Journal warns about too many trades, all-one-direction books and correlated positions.
-- **Alerts** go to a Windows pop-up on this PC. Optionally they also go to email (SMTP settings in `.env`) or your phone via ntfy.sh (`ALERT_NTFY_TOPIC`). An alert fires once, for a top-10 idea from a proven author with a full plan, no flags, and price still at or before the entry.
-
-Tune all of it in `config.toml`: `[edge]`, `[safety]`, `[risk]`, `[alerts]`.
-
----
-
-## Configuration
-
-| File | Holds | In git? |
-|---|---|---|
-| `config.toml` | All the defaults: models, feed URL, schedule, pipeline limits | ✅ yes (no secrets) |
-| `.env` | API keys (`GEMINI_API_KEY`, optional `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`), `ADMIN_PASSWORD` | ❌ never |
+| Where | What |
+|---|---|
+| `config.toml` (in git, no secrets) | Every default, by section: `[llm]` models · `[scraper]` X feed · `[stocktwits]` · `[pipeline]` schedule and limits · `[market]` timezone · `[edge]` ranking and backtests · `[safety]` flags · `[risk]` account size and risk per trade · `[alerts]` · `[chat]` retention days |
+| `.env` (never committed) | `GEMINI_API_KEY`, optional `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`, `ADMIN_PASSWORD`, optional alert channels (`SMTP_*`, `ALERT_EMAIL_TO`, `ALERT_NTFY_TOPIC`) |
 
 `python settings.py` prints the active settings.
+
+---
+
+## What stays on your PC
+
+| Data | Goes to |
+|---|---|
+| Every post's text | Local **Ollama** only |
+| Top ideas (ticker, levels, short quotes), your chat questions and images | **Google Gemini** |
+| Tickers | Yahoo Finance (prices) and Nasdaq (earnings dates) |
+| Alert text | ntfy.sh or your email provider, **only if you set them up** |
+| Logins, tokens, database, saved chats, logs | Stay local and are git-ignored |
+
+Automated scraping may be restricted by X's terms of service. You are responsible for how you use
+this tool.
+
+---
 
 ## Useful commands
 
 ```powershell
-python auto_pipeline.py                       # run the whole pipeline once, now
-python auto_pipeline.py --skip x_scrape       # leave out a step
-python x_trade_scraper.py --max-posts 50      # scrape X only
-python stocktwits_client.py status            # check the Stocktwits sign-in
-.\.venv\Scripts\python.exe -m unittest discover -s tests    # run the tests
+python auto_pipeline.py                        # run the whole pipeline once, now
+python auto_pipeline.py --skip x_scrape        # leave out a step
+python auto_pipeline.py --force-gemini         # re-rank even if nothing is new
+python x_trade_scraper.py --max-posts 50       # scrape X only
+python stocktwits_client.py status             # check the Stocktwits sign-in
+python settings.py pipeline                    # show one settings section
+.\.venv\Scripts\python.exe -m unittest discover -s tests   # run the tests
 ```
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| A step on Automation says the X login expired | Run `python x_trade_scraper.py --login` and sign in with Google |
+| Stocktwits says it isn't connected | Stocktwits › Connection › **Sign in with saved browser** |
+| No evidence scores or flags | Edge › Setups › **Refresh prices** (or wait for the next pipeline run) |
+| Track record says "not enough data" | Normal at first. It needs about 30 top-10 ideas that are at least 5 trading days old |
+| "Page not found" pop-up on the first visit to a direct link | Close it. A Streamlit quirk right after the app starts; the right page is already open behind it |
 
 ## Project map
 
 ```
-app.py                  → app entry point (sidebar and page switcher)
-x_trade_scraper.py      → X scraper           x_login.py          → X auto re-login
-stocktwits_client.py    → Stocktwits API      stocktwits_browser.py → Stocktwits auto sign-in
-extractors.py           → LLM providers (Ollama, Gemini, OpenAI, Claude)
-auto_pipeline.py        → the scheduled end-to-end run
-evidence.py, safety.py  → evidence ranking and safety flags
-idea_tracker.py         → track record of every ranking
-risk.py, alerts.py      → position sizing, exposure, decisions; strong-setup alerts
-earnings.py             → upcoming earnings dates (Nasdaq calendar)
-combined_rankings.py    → Gemini combined ranking
-date_window.py          → the shared date panel
-feed_ui.py              → layout shared by the X and Stocktwits feeds
-medallion.py, stocktwits_store.py → database schema
-edge_pages/             → Edge tools        tests/ → test suite
+app.py                     app entry point: sidebar, sections, pages
+auto_pipeline.py           the scheduled end-to-end run
+x_trade_scraper.py         X scraper          x_login.py             X auto re-login
+stocktwits_client.py       Stocktwits API     stocktwits_browser.py  Stocktwits auto sign-in
+extractors.py              LLM providers (Ollama, Gemini, OpenAI, Claude)
+combined_rankings.py       Gemini ranking and chat
+evidence.py · safety.py    evidence score · safety flags
+idea_tracker.py            track record of every ranking
+risk.py · alerts.py        sizing, exposure, decisions · alerts
+earnings.py · market_data.py   earnings calendar · daily and 5-minute prices
+chat_store.py              saved Gemini chats
+date_window.py · feed_ui.py    shared date panel · shared feed layout
+medallion.py · stocktwits_store.py   database schema
+edge_pages/ · stocktwits_pages/      pages          tests/   test suite
 ```
 
-## Privacy
-
-- `.env`, the browser profiles, `stocktwits_oauth.json`, the database and `logs/` are git-ignored. Never commit them.
-- Post text goes to local Ollama. Only the top-ranked ideas are sent to Gemini.
-- Automated scraping may be restricted by X's terms of service. You are responsible for how you use this tool.
-
-📖 **Full details:** [docs/REFERENCE.md](docs/REFERENCE.md) covers every flag, setting, table and troubleshooting tip.
+📖 Every flag, setting, table and edge case is in [docs/REFERENCE.md](docs/REFERENCE.md).
