@@ -22,6 +22,7 @@ SOURCES: dict[str, list[st.Page]] = {
             "combined_ideas.py", title="Combined ideas", icon="🧭", url_path="combined", default=True
         ),
         st.Page("automation_page.py", title="Automation", icon="⏱️", url_path="automation"),
+        st.Page("chat_history_page.py", title="Chat history", icon="🗂️", url_path="chat-history"),
     ],
     "Edge": [
         st.Page("edge_pages/setups_page.py", title="Setups", icon="🎯", url_path="edge-setups"),

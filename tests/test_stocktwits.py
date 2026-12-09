@@ -19,6 +19,7 @@ import pandas as pd
 from mcp import MCPError
 from streamlit.testing.v1 import AppTest
 
+import chat_store
 import combined_rankings
 import dashboard
 import medallion
@@ -1682,10 +1683,18 @@ class PageTests(unittest.TestCase):
                 self.assertEqual(len(at.chat_message), 2)
                 self.assertTrue(any("downside risk" in m.value for m in at.chat_message[1].markdown))
 
-                clear_btn = next(b for b in at.button if b.label == "Clear chat")
+                saved_id = at.session_state["combined_chat_id"]
+                self.assertTrue(any(f"/chat-history?id={saved_id}" in m.value for m in at.markdown))
+
+                clear_btn = next(b for b in at.button if b.label == "New chat")
                 clear_btn.click().run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 self.assertEqual(len(at.chat_message), 0)
+                # The conversation stays saved after starting a new one.
+                head, messages = chat_store.load(db_path, saved_id)
+                self.assertEqual(head["title"], "What if SPY drops 10% on this fractal?")
+                self.assertEqual([m["role"] for m in messages], ["user", "assistant"])
+                self.assertEqual(messages[1]["model"], "gemini-2.5-pro")
 
     def test_feed_page_renders_with_custom_date_query_params(self):
         with tempfile.TemporaryDirectory() as directory:

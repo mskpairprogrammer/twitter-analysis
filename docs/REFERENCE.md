@@ -411,6 +411,10 @@ result is kept (`combined_ranking_jobs`, `combined_ranking_items`). It requires
 Gemini may pick fewer ideas than requested if it finds duplicates or invalid picks. This is
 not personalized financial advice.
 
+### Saved Gemini chats
+
+Every chat on **Combined ideas** is saved in the database (`chat_conversations`, `chat_messages`, `chat_images`), together with attached chart images and the model used. **Combined › Chat history** lists the chats with search. Each chat opens at its own bookmarkable link, `/chat-history?id=<id>`, and **Continue this chat** reloads it into the Combined chat. **New chat** starts a fresh conversation and keeps the old one saved. A chat is deleted `[chat] retention_days` (default 30) after its last message. Chats are stored only in the local database.
+
 ## Fully automatic pipeline (no clicks)
 
 `auto_pipeline.py` runs everything in one go, on one Windows scheduled task:
