@@ -186,32 +186,18 @@ def evaluate_journal(entries: pd.DataFrame, bars: pd.DataFrame, quotes: dict[str
     for entry in entries.itertuples(index=False):
         sign = 1 if entry.side == "long" else -1
         group = by_symbol.get(entry.ticker)
-        since = group[group["bar_date"] >= str(entry.created_at)[:10]] if group is not None else None
         price = (quotes.get(entry.ticker) or {}).get("price")
         if entry.status == "closed" and pd.notna(entry.exit_price):
             outcome, exit_px = "Closed", float(entry.exit_price)
         else:
             outcome, exit_px = "No data", None
-            if since is not None and not since.empty:
-                outcome = "Not triggered"
-                entered = False
-                for bar in since.itertuples(index=False):
-                    if not entered:
-                        if bar.low is not None and bar.high is not None and bar.low <= entry.entry <= bar.high:
-                            entered = True
-                        else:
-                            continue
-                    stop_hit = pd.notna(entry.stop) and (bar.low <= entry.stop if sign > 0 else bar.high >= entry.stop)
-                    target_hit = pd.notna(entry.target) and (
-                        bar.high >= entry.target if sign > 0 else bar.low <= entry.target
-                    )
-                    if stop_hit:
-                        outcome, exit_px = "Stopped out", float(entry.stop)
-                        break
-                    if target_hit:
-                        outcome, exit_px = "Target hit", float(entry.target)
-                        break
-                    outcome = "Open"
+            result = setups.replay_plan(
+                group, entry.side, entry.entry,
+                None if pd.isna(entry.target) else float(entry.target),
+                None if pd.isna(entry.stop) else float(entry.stop),
+                str(entry.created_at)[:10],
+            )
+            outcome, exit_px = result.outcome, result.exit_px
         mark = exit_px if exit_px is not None else (price if outcome == "Open" else None)
         pnl = (mark / entry.entry - 1) * sign * 100 if mark else None
         risk_pct = (entry.entry - entry.stop) * sign / entry.entry * 100 if pd.notna(entry.stop) else None

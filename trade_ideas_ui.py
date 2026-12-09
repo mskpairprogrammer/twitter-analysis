@@ -9,20 +9,10 @@ import streamlit as st
 
 import analytics
 import dashboard
+import feed_ui
 import medallion
 import settings
 import stocktwits_rankings
-
-
-def _with_profile_links(frame: pd.DataFrame, column: str, base_url: str) -> pd.DataFrame:
-    if frame.empty or column not in frame.columns:
-        return frame
-    out = frame.copy()
-    out[column] = [
-        f"{base_url}/{h}" if (h := str(a or "").strip().lstrip("@")) else None
-        for a in out[column].tolist()
-    ]
-    return out
 
 
 @st.fragment(run_every=3)
@@ -159,9 +149,9 @@ def trade_ideas_tab(
     for column in ("ticker", "direction", "entry", "target", "stop", "thesis"):
         frame[column] = frame[column].fillna("Not extracted")
     display = (
-        _with_profile_links(frame, "author", "https://x.com")
+        feed_ui.profile_links(frame, "author", feed_ui.X_PROFILE)
         if source == "x"
-        else _with_profile_links(frame, "username", "https://stocktwits.com")
+        else feed_ui.profile_links(frame, "username", feed_ui.STOCKTWITS_PROFILE)
     )
     render_table(
         f"{key}_top_trade_ideas", display,

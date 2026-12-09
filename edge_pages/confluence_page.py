@@ -17,7 +17,7 @@ from edge_pages import _common
 def _verdicts(db_path: str, version: tuple) -> dict:
     del version
     path = Path(db_path)
-    outcomes = scorecard.compute_outcomes(scorecard.collect_calls(path), market_data.load_bars(path))
+    outcomes = scorecard.compute_outcomes(scorecard.backtest_calls(path), market_data.load_bars(path))
     return scorecard.verdict_map(scorecard.author_scorecard(outcomes))
 
 
@@ -33,11 +33,11 @@ def _dossier(db_path: str, version: tuple, days: int, today: str):
 def main() -> None:
     path = _common.page_setup("Confluence", "🧩")
     st.title("🧩 Ticker confluence")
-    st.caption(
-        "Recent directional calls grouped by ticker. Each author gets one vote per ticker (spam from a single "
-        "account can't fake consensus). **Follow net** counts only authors whose backtest earned a Follow verdict "
-        "(minus Fade authors); a divergence flag means that smart-money group disagrees with the Stocktwits crowd. "
-        "Muted authors are excluded."
+    st.markdown(
+        "**Spot tickers where multiple independent authors agree — or where proven winners disagree with the crowd:**\n"
+        "- **unique authors**: each account gets 1 vote per ticker so spam can't fake consensus.\n"
+        "- **Follow net**: net bullish minus bearish votes from **✅ Follow** authors on your Author Scorecard.\n"
+        "- **flags**: highlights **Smart vs crowd divergence**, **Unanimous** setups, and **Mention spikes**."
     )
     days = st.radio("Window", [1, 3, 7], index=1, horizontal=True, format_func=lambda d: f"Last {d} day{'s' if d > 1 else ''}",
                     key="confluence_days")

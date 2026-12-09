@@ -1,8 +1,4 @@
 {
   "servers": {
-    "Stocktwits": {
-      "type": "http",
-      "url": "https://mcp.stocktwits.com/mcp"
-    }
   }
 }

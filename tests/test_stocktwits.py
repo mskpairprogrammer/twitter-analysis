@@ -11,7 +11,7 @@ import unittest
 import urllib.error
 import urllib.request
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -632,7 +632,9 @@ class ClientTests(unittest.TestCase):
                     asyncio.run(stocktwits_client.Session(self.Client([outcome])).call("get_symbol"))
 
     def test_not_connected_without_saved_tokens(self):
-        with patch.object(stocktwits_client, "is_connected", return_value=False):
+        with patch.object(stocktwits_client, "is_connected", return_value=False), patch.object(
+            stocktwits_client, "can_auto_renew", return_value=False
+        ):
             with self.assertRaises(stocktwits_client.NotConnectedError):
                 stocktwits_client.call("whoami")
 
@@ -690,6 +692,82 @@ class ClientTests(unittest.TestCase):
             self.assertEqual((params.get("code"), params.get("state")), ("abc123", "xyz"))
         finally:
             loopback.close()
+
+    def test_unattended_sign_in_renews_from_saved_browser(self):
+        calls = []
+
+        def fake_signon(url, redirect_uri, *, human):
+            calls.append((url, redirect_uri, human))
+            return {"code": "abc", "state": "s1"}
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            stocktwits_client, "can_auto_renew", return_value=True
+        ), patch.object(stocktwits_client, "_saved_browser_signon", side_effect=fake_signon):
+            storage = stocktwits_client.FileTokenStorage(Path(directory) / "oauth.json")
+            provider = stocktwits_client._provider(storage, login=stocktwits_client.UNATTENDED, cleanup=[])
+            asyncio.run(provider.context.redirect_handler("https://auth.example/authorize?x=1"))
+            result = asyncio.run(provider.context.callback_handler())
+        self.assertEqual((result.code, result.state), ("abc", "s1"))
+        self.assertEqual(calls[0][0], "https://auth.example/authorize?x=1")
+        self.assertTrue(calls[0][1].endswith("/callback"))
+        self.assertFalse(calls[0][2])
+
+    def test_unattended_sign_in_without_saved_browser_raises_not_connected(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            stocktwits_client, "can_auto_renew", return_value=False
+        ):
+            storage = stocktwits_client.FileTokenStorage(Path(directory) / "oauth.json")
+            provider = stocktwits_client._provider(storage, login=stocktwits_client.UNATTENDED, cleanup=[])
+            with self.assertRaises(stocktwits_client.NotConnectedError):
+                asyncio.run(provider.context.redirect_handler("https://auth.example/authorize"))
+
+    def test_saved_browser_retries_in_a_window_but_never_when_a_person_is_needed(self):
+        import stocktwits_browser
+
+        def run(outcomes):
+            modes = []
+
+            def signon(url, redirect_uri, *, headless, timeout_s, wait_for_human, google_account):
+                modes.append(headless)
+                outcome = outcomes.pop(0)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+
+            with patch.object(stocktwits_browser, "signon", side_effect=signon):
+                try:
+                    return stocktwits_client._saved_browser_signon("u", "r", human=False), modes
+                except stocktwits_client.StocktwitsError as error:
+                    return error, modes
+
+        result, modes = run([stocktwits_browser.BrowserLoginError("timed out"), {"code": "c"}])
+        self.assertEqual((result, modes), ({"code": "c"}, [True, False]))
+        result, modes = run([stocktwits_browser.BrowserLoginError("password", needs_human=True)])
+        self.assertIsInstance(result, stocktwits_client.NotConnectedError)
+        self.assertEqual(modes, [True])
+        result, modes = run([stocktwits_browser.BrowserLoginError("a"), stocktwits_browser.BrowserLoginError("b")])
+        self.assertIsInstance(result, stocktwits_client.StocktwitsError)
+        self.assertNotIsInstance(result, stocktwits_client.NotConnectedError)
+
+    def test_saved_browser_login_restores_working_tokens_when_abandoned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "oauth.json"
+            storage = stocktwits_client.FileTokenStorage(path)
+            storage._save("tokens", {"access_token": "old"})
+            storage._save("client_info", {"client_id": "id"})
+            seen = []
+
+            def fake_whoami(*, login):
+                seen.append((login, stocktwits_client.FileTokenStorage(path).load()))
+                raise stocktwits_client.StocktwitsError("closed the window")
+
+            with patch.object(stocktwits_client, "token_path", return_value=path), patch.object(
+                stocktwits_client, "whoami", side_effect=fake_whoami
+            ):
+                with self.assertRaises(stocktwits_client.StocktwitsError):
+                    stocktwits_client.login(saved_browser=True)
+            self.assertEqual(seen, [(stocktwits_client.SAVED_BROWSER, {"client_info": {"client_id": "id"}})])
+            self.assertEqual(storage.load()["tokens"], {"access_token": "old"})
 
     def test_file_token_storage_persists_atomically(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1391,6 +1469,8 @@ class PageTests(unittest.TestCase):
             with patch.dict(os.environ, {"DB_PATH": str(db_path)}):
                 at = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
             self.assertEqual(len(at.exception), 0, at.exception)
+            # The app opens on the Combined ideas page.
+            self.assertEqual(at.title[0].value, "🧭 Combined top ideas")
 
     def test_combined_page_disables_consolidate_without_gemini_key(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1407,7 +1487,7 @@ class PageTests(unittest.TestCase):
             button = next(b for b in at.button if b.label == "Consolidate with Gemini")
             self.assertTrue(button.disabled)
 
-    def test_combined_page_filters_by_x_and_stocktwits_session_windows(self):
+    def test_combined_page_filters_by_the_shared_date_window(self):
         with tempfile.TemporaryDirectory() as directory:
             db_path = Path(directory) / "app.db"
             with closing(medallion.connect(db_path)) as db:
@@ -1485,15 +1565,11 @@ class PageTests(unittest.TestCase):
                 combined_rankings, "list_gemini_chat_models", return_value=["gemini-2.5-pro", "gemini-2.5-flash"]
             ):
                 at = AppTest.from_file(str(ROOT / "combined_ideas.py"))
-                at.session_state["x_date_window"] = {
-                    "start": "2026-11-29", "end": "2026-11-29", "label": "2026-11-29 → 2026-11-29", "period": "Custom",
-                }
-                at.session_state["st_date_window"] = {
-                    "start": "2026-12-03", "end": "2026-12-03", "label": "2026-12-03 → 2026-12-03", "period": "Custom",
-                }
+                # One shared window for both sources: X keeps x2 (11-29), Stocktwits keeps 101 and 102.
+                at.session_state["date_window_state"] = ("Custom", date(2026, 11, 29), date(2026, 12, 3))
                 at.run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
-                self.assertEqual((at.metric[0].value, at.metric[1].value), ("1", "1"))
+                self.assertEqual((at.metric[0].value, at.metric[1].value), ("1", "2"))
                 self.assertEqual(
                     at.dataframe[0].value.columns.tolist(),
                     [
@@ -1501,14 +1577,14 @@ class PageTests(unittest.TestCase):
                         "created_at", "entry", "target", "stop", "score", "rationale",
                     ],
                 )
-                self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["NEWX", "NEWST"])
+                self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["NEWX", "OLDST", "NEWST"])
                 self.assertEqual(
                     at.dataframe[0].value["author"].tolist(),
-                    ["https://x.com/bob", "https://stocktwits.com/dave"],
+                    ["https://x.com/bob", "https://stocktwits.com/carol", "https://stocktwits.com/dave"],
                 )
 
-                # Turning off the sidebar date filter restores all 4 consolidated items and full counts.
-                at.sidebar.checkbox[0].set_value(False).run(timeout=30)
+                # "All time" in the shared picker removes the date filter: all 4 items and full counts.
+                at.sidebar.radio[0].set_value("All time").run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 self.assertEqual((at.metric[0].value, at.metric[1].value), ("2", "2"))
                 self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["OLDX", "NEWX", "OLDST", "NEWST"])
@@ -1519,6 +1595,47 @@ class PageTests(unittest.TestCase):
                 self.assertEqual((at.metric[0].value, at.metric[1].value), ("1", "0"))
                 self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["NEWX"])
                 self.assertTrue(any("Sentiment by ticker" in h.value for h in at.subheader))
+
+    def test_combined_page_picks_the_ranking_for_the_viewed_period(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "app.db"
+            with closing(medallion.connect(db_path)) as db:
+                medallion.init_schema(db)
+                stocktwits_store.ensure_schema(db)
+                combined_rankings.ensure_schema(db)
+                db.executemany(
+                    "INSERT INTO combined_ranking_jobs (job_id,created_at,model,x_job_id,st_job_id,x_count,st_count,"
+                    "status,error,x_start_date,x_end_date,st_start_date,st_end_date,tickers) "
+                    "VALUES (?,?,'gemini-test',NULL,NULL,1,0,'completed',NULL,?,?,?,?,NULL)",
+                    [
+                        ("week", "2026-12-08T17:00:00+00:00", "2026-12-02", "2026-12-08", "2026-12-02", "2026-12-08"),
+                        ("day", "2026-12-08T15:00:00+00:00", "2026-12-08", "2026-12-08", "2026-12-08", "2026-12-08"),
+                    ],
+                )
+                db.executemany(
+                    "INSERT INTO combined_ranking_items (job_id,rank,source,message_id,score,ticker,direction,url,"
+                    "author,created_at,rationale) VALUES (?,1,'x',?,80,?,'long','https://x.com/a/status/1','@a',?,'r')",
+                    [("week", "w1", "WEEK", "2026-12-03T15:00:00Z"), ("day", "d1", "DAY", "2026-12-08T15:00:00Z")],
+                )
+                db.commit()
+            dashboard.load.clear()
+            with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
+                combined_rankings.extractors, "missing_key", return_value=None
+            ), patch.object(combined_rankings, "list_gemini_chat_models", return_value=["gemini-2.5-flash"]):
+                at = AppTest.from_file(str(ROOT / "combined_ideas.py"))
+                # The older single-day ranking wins when that day is the period being viewed.
+                at.session_state["date_window_state"] = ("Custom", date(2026, 12, 8), date(2026, 12, 8))
+                at.run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["DAY"])
+                self.assertTrue(any("newer ranking exists" in c.value for c in at.caption))
+
+                # No ranking for this period: the latest one is shown whole, with a note, not filtered to nothing.
+                at.session_state["date_window_state"] = ("Custom", date(2026, 12, 1), date(2026, 12, 1))
+                at.run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["WEEK"])
+                self.assertTrue(any("made for **2026-12-02 → 2026-12-08**" in i.value for i in at.info))
 
     def test_combined_page_chat_sends_question_renders_reply_and_clears(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1621,7 +1738,7 @@ class PageTests(unittest.TestCase):
                 rejected = next(table.value for table in at.dataframe if "classification" in table.value.columns)
                 self.assertEqual(rejected.username.tolist(), ["https://stocktwits.com/carol"])
                 self.assertEqual(rejected.classification.tolist(), ["Rejected"])
-                next(box for box in at.selectbox if box.label == "Bronze classification").select("All messages")
+                next(box for box in at.selectbox if box.label == "Bronze classification").select("All posts")
                 at.run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 all_messages = next(table.value for table in at.dataframe if "classification" in table.value.columns)
@@ -1765,6 +1882,74 @@ class PageTests(unittest.TestCase):
             finally:
                 release.set()
 
+    def test_shared_feed_module_imports_cleanly_in_any_order(self):
+        # The live app imports dashboard -> feed_ui first; a module-level cycle once left
+        # trade_ideas_ui holding a half-initialised feed_ui (tests import in a different order).
+        for order in ("feed_ui, dashboard, trade_ideas_ui", "dashboard, feed_ui, trade_ideas_ui", "trade_ideas_ui"):
+            with self.subTest(order=order):
+                result = subprocess.run(
+                    [sys.executable, "-c", f"import {order}; import trade_ideas_ui as t; t.feed_ui.profile_links"],
+                    cwd=ROOT, capture_output=True, text=True, timeout=120,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+
+    def test_x_and_stocktwits_pages_share_the_same_layout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = self._seed_db(directory)
+            dashboard.load.clear()
+            with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
+                stocktwits_client, "is_connected", return_value=True
+            ):
+                at = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
+                at.switch_page("dashboard.py").run(timeout=30)
+                x_metrics = [m.label for m in at.metric]
+                x_tabs = [t.label for t in at.tabs]
+                x_buttons = [b.label for b in at.button if "sync" in b.key or "refresh_prices" in b.key]
+                x_selects = [s.label for s in at.selectbox]
+                at.switch_page("stocktwits_pages/feed.py").run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                st_metrics = [m.label for m in at.metric]
+                st_tabs = [t.label for t in at.tabs]
+                st_buttons = [b.label for b in at.button if "sync" in b.key or "refresh_prices" in b.key]
+                st_selects = [s.label for s in at.selectbox]
+        self.assertEqual(x_metrics, ["🥉 Raw posts", "🥈 Analyzed", "💡 Trading tips", "Bullish", "Bearish"])
+        self.assertEqual(st_metrics, x_metrics)
+        self.assertEqual(st_tabs, x_tabs)
+        self.assertEqual(x_tabs[-2:], ["💲 Prices", "⚙️ Runs"])
+        self.assertEqual(st_buttons, x_buttons)
+        self.assertEqual(st_selects, x_selects)
+
+    def test_date_window_is_shared_by_x_stocktwits_and_combined_pages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = self._seed_db(directory)
+            dashboard.load.clear()
+            with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
+                stocktwits_client, "is_connected", return_value=True
+            ):
+                at = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                at.sidebar.radio[0].set_value("Last 30 days").run(timeout=30)
+                for page in ("stocktwits_pages/feed.py", "combined_ideas.py", "dashboard.py"):
+                    with self.subTest(page=page):
+                        at.switch_page(page).run(timeout=30)
+                        self.assertEqual(len(at.exception), 0, at.exception)
+                        radios = [r for r in at.sidebar.radio if r.label == "Period"]
+                        self.assertEqual(len(radios), 1)
+                        self.assertEqual(radios[0].value, "Last 30 days")
+                next(d for d in at.sidebar.date_input if d.label == "Created from").set_value(date(2026, 11, 1))
+                at.run(timeout=30)
+                at.switch_page("stocktwits_pages/feed.py").run(timeout=30)
+                self.assertEqual(next(r for r in at.sidebar.radio if r.label == "Period").value, "Custom")
+                self.assertEqual(
+                    next(d for d in at.sidebar.date_input if d.label == "Created from").value, date(2026, 11, 1)
+                )
+                # A new browser session reopens with the saved choice (the pipeline reads the same one).
+                fresh = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
+                self.assertEqual(next(r for r in fresh.sidebar.radio if r.label == "Period").value, "Custom")
+                self.assertEqual(
+                    next(d for d in fresh.sidebar.date_input if d.label == "Created from").value, date(2026, 11, 1)
+                )
+
     def test_pulse_page_handles_missing_bull_pct_price_and_post_username(self):
         pulse_payload = {
             "symbol": "SPY",
@@ -1815,7 +2000,7 @@ class PageTests(unittest.TestCase):
 
         with patch.object(stocktwits_client, "is_connected", return_value=True), patch.object(
             stocktwits_client, "whoami", side_effect=fake_whoami
-        ):
+        ), patch("admin_ops.get_stocktwits_schedule", return_value={"exists": False}):
             at = AppTest.from_file(str(ROOT / "stocktwits_pages" / "connection.py"))
             at.run(timeout=30)
             at.run(timeout=30)

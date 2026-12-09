@@ -9,7 +9,7 @@ import streamlit as st
 
 SOURCES: dict[str, list[st.Page]] = {
     "X": [
-        st.Page("dashboard.py", title="Dashboard", icon="📈", url_path="x", default=True),
+        st.Page("dashboard.py", title="Feed", icon="📈", url_path="x"),
         st.Page("pages/Admin.py", title="Admin", icon="⚙️", url_path="x-admin"),
     ],
     "Stocktwits": [
@@ -18,11 +18,15 @@ SOURCES: dict[str, list[st.Page]] = {
         st.Page("stocktwits_pages/connection.py", title="Connection", icon="🔌", url_path="stocktwits-connection"),
     ],
     "Combined": [
-        st.Page("combined_ideas.py", title="Combined ideas", icon="🧭", url_path="combined"),
+        st.Page(
+            "combined_ideas.py", title="Combined ideas", icon="🧭", url_path="combined", default=True
+        ),
+        st.Page("automation_page.py", title="Automation", icon="⏱️", url_path="automation"),
     ],
     "Edge": [
         st.Page("edge_pages/setups_page.py", title="Setups", icon="🎯", url_path="edge-setups"),
         st.Page("edge_pages/authors_page.py", title="Author scorecard", icon="🏆", url_path="edge-authors"),
+        st.Page("edge_pages/signal_lab_page.py", title="Signal lab", icon="🧪", url_path="edge-signal-lab"),
         st.Page("edge_pages/confluence_page.py", title="Confluence", icon="🧩", url_path="edge-confluence"),
         st.Page("edge_pages/journal_page.py", title="Journal", icon="📓", url_path="edge-journal"),
     ],

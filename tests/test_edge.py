@@ -275,6 +275,76 @@ class ScorecardTests(unittest.TestCase):
         self.assertEqual(frame.loc["TSLA", "authors"], 1)
         self.assertTrue(scorecard.ticker_dossier(window.iloc[0:0], baseline, days=3).empty)
 
+    def test_entry_timing_excess_returns_clustering_and_persistence(self):
+        # 2026-12-01 is Tuesday in America/New_York (EST = UTC-5)
+        self.assertEqual(scorecard.entry_timing("2026-12-01T13:00:00Z", "2026-12-01"), ("2026-12-01", "open"))   # 08:00 ET
+        self.assertEqual(scorecard.entry_timing("2026-12-01T16:00:00Z", "2026-12-01"), ("2026-12-01", "close"))  # 11:00 ET
+        self.assertEqual(scorecard.entry_timing("2026-12-01T22:30:00Z", "2026-12-01"), ("2026-12-02", "open"))   # 17:30 ET
+        self.assertEqual(scorecard.entry_timing("2026-12-05T18:00:00Z", "2026-12-05"), ("2026-12-05", "open"))   # Saturday
+
+        # Benchmark SPY rises +4% over 2 days while stock rises +10% -> excess = +6%
+        bars = pd.concat([
+            make_bars("NVDA", [100.0, 105.0, 110.0, 115.0], start="2026-12-01"),
+            make_bars("SPY", [500.0, 510.0, 520.0, 530.0], start="2026-12-01"),
+        ])
+        calls = self.calls([("x", "@a", "NVDA", 1, "2026-12-01", "u1")])
+        out = scorecard.compute_outcomes(calls, bars, [2], benchmark="SPY")
+        self.assertAlmostEqual(out.loc[0, "ret_2d"], 10.0)
+        self.assertAlmostEqual(out.loc[0, "exc_2d"], 6.0)
+
+        # Persistence check: early wins followed by recent losses downgrades Follow -> Neutral
+        early_wins = [("x", "@fading", f"T{i}", 1, f"2026-12-0{1 + (i % 3)}", f"u{i}") for i in range(10)]
+        p_calls = self.calls(early_wins)
+        p_calls["exc_3d"] = [5.0] * 7 + [-4.0] * 3
+        p_calls["ret_3d"] = p_calls["exc_3d"]
+        p_card = scorecard.author_scorecard(p_calls, horizon=3, min_calls=5).set_index("author")
+        self.assertEqual(p_card.loc["@fading", "verdict"], "Neutral")
+
+        # Repeat calls within cluster_days collapse to one call
+        clustered = scorecard._cluster(
+            self.calls([
+                ("x", "@a", "NVDA", 1, "2026-12-01", "u1"),
+                ("x", "@a", "NVDA", 1, "2026-12-03", "u2"),
+                ("x", "@a", "NVDA", 1, "2026-12-08", "u3"),
+            ]),
+            days=5,
+        )
+        self.assertEqual(clustered["call_date"].tolist(), ["2026-12-01", "2026-12-08"])
+
+    def test_plan_outcomes_and_signal_table(self):
+        bars = make_bars("NVDA", [100.0, 104.0, 112.0, 115.0], start="2026-12-01", spread=0.01)
+        plans = pd.DataFrame([
+            {
+                "source": "x", "author": "@alice", "author_key": "alice", "ticker": "NVDA",
+                "side": "long", "entry": 100.0, "target": 110.0, "stop": 95.0, "score": 90,
+                "call_date": "2026-12-01", "posted_at": "2026-12-01T13:00:00Z", "url": "u1", "message_id": "1",
+            }
+        ])
+        replayed = scorecard.plan_outcomes(plans, bars)
+        self.assertEqual(replayed.loc[0, "outcome"], "Target hit")
+        self.assertAlmostEqual(replayed.loc[0, "r_multiple"], 2.0)
+        p_card = scorecard.plan_scorecard(replayed, min_plans=1)
+        self.assertEqual(p_card.loc[0, "win_rate"], 1.0)
+
+        calls = pd.DataFrame([
+            {"source": "x", "author": "@a", "author_key": "a", "ticker": "NVDA", "direction": 1,
+             "call_date": "2026-12-01", "url": "u1", "message_id": "1", "posted_at": None},
+            {"source": "stocktwits", "author": "b", "author_key": "b", "ticker": "NVDA", "direction": 1,
+             "call_date": "2026-12-01", "url": "u2", "message_id": "2", "posted_at": None},
+        ])
+        scores = pd.DataFrame([
+            {"source": "x", "message_id": "1", "score": 85, "entry": "100", "target": "110", "stop": "95", "direction_quote": "long"},
+        ])
+        out = scorecard.compute_outcomes(calls, bars, [2])
+        featured = scorecard.add_features(out, calls, scores)
+        self.assertEqual(featured.loc[0, "detail_score"], "80-100")
+        self.assertEqual(featured.loc[0, "plan"], "entry + target/stop")
+        self.assertEqual(featured.loc[0, "rr_bucket"], "2-3")
+        self.assertEqual(featured.loc[0, "confluence"], "+1 author")
+        sig = scorecard.signal_table(featured, 2, basis="raw")
+        self.assertFalse(sig.empty)
+        self.assertEqual(sig.attrs["overall_hit_rate"], 1.0)
+
 
 class EdgeStoreTests(unittest.TestCase):
     def test_author_tiers_mute_list_and_validation(self):
@@ -463,7 +533,7 @@ class EdgePageTests(unittest.TestCase):
             with contextlib.closing(medallion.connect(path)) as db:
                 db.execute("UPDATE trade_journal SET created_at='2026-12-01T00:00:00+00:00'")
                 db.commit()
-            for name in ("confluence_page.py", "journal_page.py"):
+            for name in ("confluence_page.py", "journal_page.py", "signal_lab_page.py"):
                 at = self.run_page(name, path)
                 self.assertEqual(len(at.exception), 0, (name, at.exception))
             journal = self.run_page("journal_page.py", path)

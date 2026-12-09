@@ -227,7 +227,7 @@ def _author_notes(path: Path) -> dict[tuple[str, str], str]:
         bars = market_data.load_bars(path)
         if bars.empty:
             return {}
-        outcomes = scorecard.compute_outcomes(scorecard.collect_calls(path), bars)
+        outcomes = scorecard.compute_outcomes(scorecard.backtest_calls(path), bars)
         card = scorecard.author_scorecard(outcomes)
         return {
             (row.source, row.author_key): note
@@ -401,6 +401,21 @@ def latest(path: Path) -> CombinedStatus:
     if row is None:
         return CombinedStatus()
     return CombinedStatus(*row)
+
+
+def latest_for_window(path: Path, start: str | None, end: str | None) -> CombinedStatus:
+    """Newest completed, ticker-unfiltered ranking made for exactly this date window (None = all time)."""
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        row = db.execute(
+            "SELECT job_id,created_at,model,x_count,st_count,status,error,"
+            "x_start_date,x_end_date,st_start_date,st_end_date,tickers "
+            "FROM combined_ranking_jobs WHERE status='completed' AND COALESCE(tickers,'')='' "
+            "AND x_start_date IS ? AND x_end_date IS ? AND st_start_date IS ? AND st_end_date IS ? "
+            "ORDER BY created_at DESC LIMIT 1",
+            (start, end, start, end),
+        ).fetchone()
+    return CombinedStatus(*row) if row else CombinedStatus()
 
 
 def job_tickers(path: Path, job_id: str) -> list[str]:
@@ -974,7 +989,8 @@ def list_gemini_chat_models(*, client: Any = None, fetch_remote: bool = True) ->
             discovered = []
 
     merged: list[str] = []
-    for name in sorted(set(discovered), key=_model_rank_key) + configured:
+    preferred = settings.gemini_chat_default()
+    for name in [preferred, *sorted(set(discovered), key=_model_rank_key), *configured]:
         if name and name not in merged:
             merged.append(name)
     return merged
