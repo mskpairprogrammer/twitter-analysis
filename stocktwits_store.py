@@ -230,6 +230,11 @@ _SYNC_LOCK = threading.Lock()
 
 def ensure_schema(database: sqlite3.Connection) -> None:
     """Create or upgrade the Stocktwits tables/views once; later calls are a cheap read."""
+    _ensure_tables(database)
+    medallion.sync_market_dates(database)
+
+
+def _ensure_tables(database: sqlite3.Connection) -> None:
     found = {
         row[0]
         for row in database.execute(

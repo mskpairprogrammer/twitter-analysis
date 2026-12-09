@@ -244,6 +244,71 @@ def _migrate(database: sqlite3.Connection) -> None:
             database.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+_TZ_SETTING = "market_timezone"
+# (table, id column, post-time column, capture-time fallback) for every table holding a market_date.
+_DATED_TABLES = (
+    ("bronze_tweets", "tweet_id", "posted_at", "scraped_at"),
+    ("silver_tips", "tweet_id", "posted_at", "processed_at"),
+    ("st_messages", "message_id", "created_at", "fetched_at"),
+)
+
+
+def sync_market_dates(database: sqlite3.Connection) -> int:
+    """Re-bucket stored posts into days when `[market] timezone` changed; returns rows moved.
+
+    Each post's market_date is computed once, when it is saved, so switching the timezone
+    (e.g. New York -> Chicago) would otherwise leave old posts on their old days while
+    "Today" follows the new zone. The zone last applied is kept in `app_settings`; the
+    normal call is one cheap SELECT.
+    """
+    zone = settings.market_timezone()
+    tables = {
+        row[0]
+        for row in database.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+            "('app_settings','bronze_tweets','silver_tips','st_messages')"
+        )
+    }
+    if "app_settings" in tables:
+        row = database.execute("SELECT value FROM app_settings WHERE key=?", (_TZ_SETTING,)).fetchone()
+        if row and row[0] == zone:
+            return 0
+    moved = 0
+    for table, key, posted, fallback in _DATED_TABLES:
+        if table not in tables:
+            continue
+        if table == "silver_tips" and "bronze_tweets" in tables:
+            # Silver follows its bronze row's day, as write_silver does.
+            moved += database.execute(
+                "UPDATE silver_tips SET market_date = (SELECT b.market_date FROM bronze_tweets b "
+                "WHERE b.tweet_id = silver_tips.tweet_id) WHERE EXISTS (SELECT 1 FROM bronze_tweets b "
+                "WHERE b.tweet_id = silver_tips.tweet_id AND b.market_date IS NOT silver_tips.market_date)"
+            ).rowcount
+            where = " WHERE NOT EXISTS (SELECT 1 FROM bronze_tweets b WHERE b.tweet_id = silver_tips.tweet_id)"
+        else:
+            where = ""
+        changes = []
+        for ident, stamp, captured, current in database.execute(
+            f"SELECT {key}, {posted}, {fallback}, market_date FROM {table}{where}"
+        ).fetchall():
+            try:
+                day = market_date(stamp, captured)
+            except ValueError:
+                continue
+            if day != current:
+                changes.append((day, ident))
+        database.executemany(f"UPDATE {table} SET market_date = ? WHERE {key} = ?", changes)
+        moved += len(changes)
+    database.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    database.execute(
+        "INSERT INTO app_settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (_TZ_SETTING, zone),
+    )
+    database.commit()
+    return moved
+
+
 def init_schema(database: sqlite3.Connection) -> None:
     """Create/upgrade the schema once; later calls are read-only and cheap.
 
@@ -251,15 +316,15 @@ def init_schema(database: sqlite3.Connection) -> None:
     the auto-refreshing dashboard call this often, and DDL on every call could
     collide with a scraper that is writing.
     """
-    if database.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
-        return
-    database.execute("PRAGMA journal_mode = WAL")  # readers never block the scraper's writes
-    database.executescript(_TABLES)
-    _migrate(database)
-    database.executescript(_INDEXES)
-    database.executescript(_VIEWS)
-    database.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-    database.commit()
+    if database.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+        database.execute("PRAGMA journal_mode = WAL")  # readers never block the scraper's writes
+        database.executescript(_TABLES)
+        _migrate(database)
+        database.executescript(_INDEXES)
+        database.executescript(_VIEWS)
+        database.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        database.commit()
+    sync_market_dates(database)
 
 
 def write_bronze(
