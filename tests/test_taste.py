@@ -1,0 +1,298 @@
+import json
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+import auto_pipeline
+import likes
+import medallion
+import settings
+import stocktwits_store
+import taste
+
+NOW = datetime(2026, 12, 9, 12, tzinfo=timezone.utc)
+
+
+def stamp(days_ago: float) -> str:
+    return (NOW - timedelta(days=days_ago)).isoformat(timespec="seconds")
+
+
+def cfg(**overrides):
+    return {**settings.TASTE_DEFAULTS, "min_likes": 3, "use_embeddings": False, "max_negatives": 200, **overrides}
+
+
+class TempDb(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "t.db"
+        with closing(medallion.connect(self.path)) as db:
+            medallion.init_schema(db)
+            stocktwits_store.ensure_schema(db)
+            taste.ensure_schema(db)
+        patcher = patch.object(settings, "taste", side_effect=lambda: cfg(**getattr(self, "overrides", {})))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def db(self):
+        return closing(medallion.connect(self.path))
+
+    def add_x(self, tweet_id, author, text, days_ago):
+        with self.db() as db:
+            db.execute("INSERT INTO bronze_tweets(tweet_id, author, url, text, feed_url, scraped_at, posted_at, market_date) "
+                       "VALUES (?, ?, ?, ?, 'home', ?, ?, '2026-12-01')",
+                       (tweet_id, f"@{author}", f"https://x.com/{author}/status/{tweet_id}", text,
+                        stamp(days_ago), stamp(days_ago).replace("+00:00", ".000Z")))
+            db.commit()
+
+    def add_st(self, message_id, user, body, days_ago, symbols=(), sentiment=None):
+        with self.db() as db:
+            db.execute("INSERT INTO st_messages(message_id, username, body, sentiment, symbols, url, created_at, market_date, "
+                       "fetched_at, raw) VALUES (?, ?, ?, ?, ?, ?, ?, '2026-12-01', ?, '{}')",
+                       (message_id, user, body, sentiment, json.dumps(list(symbols)),
+                        f"https://stocktwits.com/{user}/message/{message_id}",
+                        stamp(days_ago).replace("+00:00", "Z"), stamp(0)))
+            db.commit()
+
+    def like(self, source, post_id, author, text, days_ago, symbols=()):
+        with self.db() as db:
+            likes.save(db, [likes.LikedPost(source, str(post_id), author, text, f"https://e/{post_id}",
+                                            stamp(days_ago), tuple(symbols))])
+
+    def taste_world(self):
+        """You like chart breakdowns of $AAA by 'chartguy'; the feed is mostly other chatter."""
+        for i in range(12):
+            self.like("stocktwits", 1000 + i, "chartguy", f"$AAA weekly chart breakout above 50 resistance #{i}",
+                      days_ago=40 - i, symbols=["AAA"])
+        for i in range(60):
+            self.add_st(2000 + i, f"noise{i % 7}", f"lol moon soon rocket {i} $ZZZ", days_ago=30 - i * 0.4, symbols=["ZZZ"])
+        self.add_x("x1", "someone", "unrelated X post", days_ago=1)
+
+
+class StocktwitsCollectionTests(TempDb):
+    def payload(self, ids, more=True, user="pat"):
+        return {
+            "cursor": {"more": more, "max": ids[-1] - 1 if ids else None},
+            "messages": [{"id": i, "body": "It&#39;s $AAA &amp; $BBB", "created_at": "2026-12-08T10:00:00Z",
+                          "user": {"username": user}, "symbols": [{"symbol": "AAA"}, {"symbol": "BBB"}],
+                          "entities": {"sentiment": {"basic": "Bullish"}}} for i in ids],
+        }
+
+    def test_parse_unescapes_html_and_builds_links(self):
+        [post] = likes.parse_stocktwits(self.payload([7]))
+        self.assertEqual(post.text, "It's $AAA & $BBB")
+        self.assertEqual(post.url, "https://stocktwits.com/pat/message/7")
+        self.assertEqual(post.symbols, ("AAA", "BBB"))
+        self.assertEqual(post.sentiment, "Bullish")
+
+    def test_collection_stops_at_the_first_page_with_nothing_new_unless_full(self):
+        self.overrides = {"stocktwits_username": "me"}
+        pages = {"": [5, 4], "?max=3": [3, 2], "?max=1": [1]}
+        calls = []
+
+        def fetch(url):
+            calls.append(url)
+            key = url.split(".json", 1)[1]
+            return self.payload(pages[key], more=key != "?max=1")
+
+        with self.db() as db:
+            likes.ensure_schema(db)
+            self.assertEqual(likes.collect_stocktwits(db, fetch=fetch, pause=lambda _s: None), (5, 5))
+            self.assertTrue(calls[0].endswith("/liked/me.json"))
+            calls.clear()
+            self.assertEqual(likes.collect_stocktwits(db, fetch=fetch, pause=lambda _s: None), (0, 2))
+            self.assertEqual(len(calls), 1)  # nothing new on page one: stop
+            calls.clear()
+            likes.collect_stocktwits(db, fetch=fetch, pause=lambda _s: None, full=True)
+            self.assertEqual(len(calls), 3)
+
+    def test_collected_copy_replaces_a_marked_one_and_clears_a_dismissal(self):
+        with self.db() as db:
+            db.execute("INSERT INTO taste_feedback VALUES ('x', '9', 'dismiss', 'now')")
+            post = likes.LikedPost("x", "9", "a", "hi", "u", "2026-12-08T10:00:00.000Z")
+            self.assertEqual(likes.save(db, [post], origin="marked"), 1)
+            self.assertEqual(likes.save(db, [post]), 0)
+            self.assertEqual(db.execute("SELECT origin, posted_at FROM liked_posts").fetchone(),
+                             ("collected", "2026-12-08T10:00:00+00:00"))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM taste_feedback").fetchone()[0], 0)
+            self.assertEqual(likes.counts(db), {"x": 1, "stocktwits": 0})
+
+
+class MathTests(unittest.TestCase):
+    def test_sparse_products_match_dense(self):
+        rows = [{0: 1.0, 3: 2.0}, {}, {1: 0.5, 3: -1.0}]
+        X = taste.Sparse(rows, dim=4)
+        dense = np.array([[1, 0, 0, 2], [0, 0, 0, 0], [0, 0.5, 0, -1]])
+        w = np.array([0.1, 0.2, 0.3, 0.4])
+        g = np.array([1.0, 2.0, 3.0])
+        np.testing.assert_allclose(X.dot(w), dense @ w)
+        np.testing.assert_allclose(X.tdot(g), dense.T @ g)
+        np.testing.assert_allclose(X.take(np.array([2])).dot(w), dense[[2]] @ w)
+
+    def test_fit_separates_and_metrics_are_exact(self):
+        X = taste.Sparse([{0: 1.0}] * 10 + [{1: 1.0}] * 30, dim=4)
+        y = np.array([1] * 10 + [0] * 30)
+        params = taste.fit(X, y)
+        scores = taste.predict(params, X)
+        self.assertGreater(scores[0], 0.8)
+        self.assertLess(scores[-1], 0.2)
+        self.assertEqual(taste.auc(y, scores), 1.0)
+        self.assertEqual(taste.auc(np.array([1, 0]), np.array([0.5, 0.5])), 0.5)  # ties count half
+        self.assertEqual(taste.precision_at(y, scores, 10), 1.0)
+
+    def test_tokens_cover_author_tickers_and_shape(self):
+        post = taste.Post("x", "1", "@Pat", "Watching $AAA &amp; $bbb at 12.50 support, up 5%", "u", None)
+        found = taste.tokens(post)
+        for token in ("a:x:pat", "$:AAA", "$:BBB", "shape:levels", "shape:percent", "w:watching", "src:x"):
+            self.assertIn(token, found)
+        self.assertNotIn("w:amp", found)
+
+
+class TrainingTests(TempDb):
+    def test_time_split_holds_back_the_newest_of_each_class(self):
+        posts = [taste.Post("x", str(i), "a", "t", "u", stamp(10 - i)) for i in range(8)]
+        y = np.array([1, 1, 1, 1, 0, 0, 0, 0])
+        train, test = taste.time_split(posts, y, 0.25)
+        self.assertEqual(test.tolist(), [3, 7])
+        self.assertEqual(train.tolist(), [0, 1, 2, 4, 5, 6])
+
+    def test_needs_enough_likes(self):
+        self.like("x", 1, "a", "one", 1)
+        with self.assertRaisesRegex(ValueError, "only 1 liked"):
+            taste.train(self.path)
+
+    def test_train_learns_taste_and_suggests_unseen_posts(self):
+        self.taste_world()
+        metrics = taste.train(self.path)
+        self.assertEqual(metrics["sources"], ["stocktwits"])
+        self.assertEqual(metrics["negatives"], 60)  # X feed posts are left out: you have no X likes
+        self.assertEqual(metrics["holdout_likes"], 3)
+        self.assertGreater(metrics["auc"], 0.9)
+        self.assertTrue(taste.needs_training(self.path, now=datetime.now(timezone.utc) + timedelta(days=2)))
+
+        self.add_st(3001, "chartguy", "$AAA weekly chart breakout retest of resistance", 0.5, symbols=["AAA"])
+        self.add_st(3002, "noise1", "rocket moon lol $ZZZ", 0.4, symbols=["ZZZ"])
+        self.add_st(3003, "chartguy", "$AAA weekly chart again", 0.3, symbols=["AAA"])
+        self.add_st(3004, "chartguy", "$AAA chart breakout, third one", 0.2, symbols=["AAA"])
+        self.add_x("x2", "someone", "$AAA weekly chart breakout", 0.1)
+        picks = taste.suggestions(self.path, days=1, now=NOW)
+        self.assertEqual({p["source"] for p in picks}, {"stocktwits"})  # no X likes yet: X isn't scored
+        self.assertEqual(picks[0]["author"], "chartguy")
+        self.assertEqual([p["author"] for p in picks[:3]].count("chartguy"), 2)  # at most two per author first
+        self.assertIn("$AAA", picks[0]["reasons"])
+        self.assertEqual(picks[0]["because"]["author"], "chartguy")
+
+        taste.mark(self.path, picks[0], "liked")
+        taste.mark(self.path, next(p for p in picks if p["author"] == "noise1"), "dismiss")
+        again = taste.suggestions(self.path, days=1, now=NOW)
+        self.assertNotIn(picks[0]["post_id"], [p["post_id"] for p in again])
+        self.assertNotIn("3002", [p["post_id"] for p in again])
+        self.assertTrue(taste.needs_training(self.path))
+        learned = taste.profile(self.path)
+        self.assertEqual(learned["authors"][0][0], "chartguy (Stocktwits)")
+
+    def test_embeddings_are_cached_and_used(self):
+        self.taste_world()
+        self.overrides = {"use_embeddings": True}
+        calls = []
+
+        def embed(model, texts):
+            calls.append(len(texts))
+            return [[1.0, 0.0] if "chart" in t else [0.0, 1.0] for t in texts]
+
+        metrics = taste.train(self.path, embed=embed)
+        self.assertEqual(metrics["embed_model"], "nomic-embed-text")
+        self.assertEqual(sum(calls), 72)
+        calls.clear()
+        taste.train(self.path, embed=embed)
+        self.assertEqual(calls, [])  # every post came from the cache
+        self.add_st(3001, "newbie", "a chart", 0.5)
+        picks = taste.suggestions(self.path, days=1, now=NOW, embed=embed)
+        self.assertEqual(calls, [1])
+        self.assertEqual(picks[0]["post_id"], "3001")
+
+    def test_missing_embedding_model_falls_back_to_words(self):
+        self.taste_world()
+        self.overrides = {"use_embeddings": True}
+        metrics = taste.train(self.path, embed_available=lambda _m: False)
+        self.assertIsNone(metrics["embed_model"])
+
+
+class EmbedModelTests(TempDb):
+    def test_downloads_only_when_switched_on_and_missing(self):
+        pulled = []
+        self.overrides = {"use_embeddings": True}
+        self.assertEqual(taste.ensure_embed_model(available=lambda _m: False, pull=pulled.append),
+                         "downloaded nomic-embed-text")
+        self.assertIsNone(taste.ensure_embed_model(available=lambda _m: True, pull=pulled.append))
+        self.overrides = {"use_embeddings": True, "auto_pull_embed_model": False}
+        self.assertIsNone(taste.ensure_embed_model(available=lambda _m: False, pull=pulled.append))
+        self.overrides = {"use_embeddings": False}
+        self.assertIsNone(taste.ensure_embed_model(available=lambda _m: False, pull=pulled.append))
+        self.assertEqual(pulled, ["nomic-embed-text"])
+
+    def test_pull_reports_an_ollama_error(self):
+        class Reply:
+            def __init__(self, body): self.body = body
+            def __enter__(self): return self
+            def __exit__(self, *_a): return False
+            def read(self): return self.body
+
+        sent = []
+        taste.pull_embed_model("m", opener=lambda req, timeout: sent.append(json.loads(req.data)) or Reply(b'{"status":"success"}'))
+        self.assertEqual(sent, [{"model": "m", "stream": False}])
+        with self.assertRaisesRegex(RuntimeError, "file does not exist"):
+            taste.pull_embed_model("m", opener=lambda req, timeout: Reply(b'{"error":"file does not exist"}'))
+
+    def test_pipeline_step_mentions_the_download(self):
+        with patch.object(taste, "ensure_embed_model", return_value="downloaded nomic-embed-text"), patch.object(
+                likes, "collect_stocktwits", return_value=(0, 30)), patch.object(taste, "needs_training", return_value=False):
+            with self.db() as db:
+                likes.record_collection(db, "x", new_posts=0, seen=0, status="ok")
+            detail = auto_pipeline.run_likes(self.path, settings.pipeline())
+        self.assertEqual(detail, "Stocktwits +0, downloaded nomic-embed-text")
+
+
+class PipelineStepTests(TempDb):
+    def runner(self, code=0, record=True):
+        def run(command, **_kw):
+            self.assertIn("--headless", command)
+            if record:
+                with self.db() as db:
+                    likes.record_collection(db, "x", new_posts=2, seen=9, status="ok" if code == 0 else "error",
+                                            detail="" if code == 0 else "no session")
+            return subprocess.CompletedProcess(command, code)
+        return run
+
+    def test_collects_both_and_retrains(self):
+        trained = []
+        with patch.object(likes, "collect_stocktwits", return_value=(4, 30)):
+            detail = auto_pipeline.run_likes(self.path, settings.pipeline(), runner=self.runner(),
+                                             train=lambda p: trained.append(p) or {"positives": 9, "lift_at_10": 3.0})
+        self.assertEqual(detail, "Stocktwits +4, X +2, model retrained on 9 likes, top-10 3.0x better than chance")
+        self.assertEqual(trained, [self.path])
+
+    def test_skips_when_recent_and_model_current(self):
+        with self.db() as db:
+            for source in likes.SOURCES:
+                likes.record_collection(db, source, new_posts=0, seen=0, status="ok")
+        with patch.object(taste, "needs_training", return_value=False):
+            with self.assertRaises(auto_pipeline.Skipped):
+                auto_pipeline.run_likes(self.path, settings.pipeline(), runner=self.runner())
+
+    def test_x_failure_is_reported_but_stocktwits_still_counts(self):
+        with patch.object(likes, "collect_stocktwits", return_value=(1, 30)), patch.object(
+                taste, "needs_training", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "X likes: no session; Stocktwits \\+1"):
+                auto_pipeline.run_likes(self.path, settings.pipeline(), runner=self.runner(code=1))
+
+
+if __name__ == "__main__":
+    unittest.main()

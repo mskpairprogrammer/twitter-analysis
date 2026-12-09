@@ -227,6 +227,21 @@ ALERT_DEFAULTS: dict[str, Any] = {
     "require_follow_author": True,
 }
 
+TASTE_DEFAULTS: dict[str, Any] = {
+    "x_handle": "",
+    "stocktwits_username": "",
+    "stocktwits_max_pages": 40,
+    "x_max_scrolls": 60,
+    "collect_interval_minutes": 360,
+    "embed_model": "nomic-embed-text",
+    "use_embeddings": True,
+    "auto_pull_embed_model": True,
+    "max_negatives": 6000,
+    "holdout_fraction": 0.25,
+    "min_likes": 20,
+    "lookback_days": 3,
+    "top_n": 30,
+}
 
 def _with_defaults(name: str, defaults: dict[str, Any]) -> dict[str, Any]:
     try:
@@ -249,6 +264,10 @@ def alerts() -> dict[str, Any]:
     """When and how strong-setup alerts are sent."""
     return _with_defaults("alerts", ALERT_DEFAULTS)
 
+
+def taste() -> dict[str, Any]:
+    """Liked-post collection and the "For you" taste model."""
+    return _with_defaults("taste", TASTE_DEFAULTS)
 
 def display_timezone() -> str:
     try:
