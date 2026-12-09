@@ -7,6 +7,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+import evidence
 import market_data
 import scorecard
 import settings
@@ -107,6 +108,40 @@ def main() -> None:
                 help="Percentage points above (+) or below (-) the overall baseline hit rate.",
                 format="%+.1f pp",
             ),
+        },
+    )
+
+    st.subheader("Does it hold up on newer calls?")
+    st.caption(
+        f"Each bucket's effect measured on older calls, then re-measured on the newest "
+        f"{float(CFG['oos_fraction']):.0%}. Only effects with the same sign in both halves, beyond noise, and "
+        f"with at least {int(CFG['oos_min_calls'])} calls in each **hold** — and only those feed the "
+        "**evidence** score that ranks ideas. Single-call returns are capped at "
+        f"±{float(CFG['return_cap_pct']):g}%."
+    )
+    column, _ = scorecard.pick_basis(featured, int(horizon), basis_choice)
+    capped = featured.assign(**{column: featured[column].clip(-float(CFG["return_cap_pct"]), float(CFG["return_cap_pct"]))})
+    oos = evidence.walk_forward(
+        capped, column, oos_fraction=float(CFG["oos_fraction"]), min_calls=int(CFG["oos_min_calls"]),
+        k=float(CFG["shrinkage_calls"]),
+    )
+    if oos.empty:
+        st.info(f"Need at least {2 * int(CFG['oos_min_calls'])} scored calls for an out-of-sample check.")
+        return
+    oos = oos[oos["feature"].isin(feature_filter)].drop(columns=["key"])
+    held = int(oos["holds"].sum())
+    st.markdown(f"**{held}** of {len(oos)} buckets hold up out of sample." if held else
+                "**No signal holds up out of sample yet** — so ideas are ranked by author records alone.")
+    st.dataframe(
+        oos, hide_index=True, width="stretch",
+        column_config={
+            "train_n": st.column_config.NumberColumn("older calls"),
+            "train_lift_pct": st.column_config.NumberColumn("older lift", format="%+.2f%%"),
+            "test_n": st.column_config.NumberColumn("newer calls"),
+            "test_lift_pct": st.column_config.NumberColumn("newer lift", format="%+.2f%%"),
+            "holds": st.column_config.CheckboxColumn("holds up"),
+            "effect_pct": st.column_config.NumberColumn("effect used", format="%+.2f%%",
+                                                        help="Added to an idea's evidence score."),
         },
     )
 

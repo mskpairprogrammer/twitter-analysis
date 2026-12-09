@@ -1,14 +1,16 @@
 """One unattended run of everything, with no clicks:
 
     Ollama -> X scrape (+ classify) -> Stocktwits sync -> Stocktwits classify
-           -> X review -> Stocktwits review -> Gemini combined ranking
+           -> X review -> Stocktwits review -> prices + earnings -> Gemini combined ranking -> alerts
 
 Reviews and the Gemini ranking cover the period chosen in the app's shared date panel (saved in the
 database by date_window.py; "Last 7 days" until you pick one). `--review-days N` overrides it.
 
     python auto_pipeline.py [--skip STEP ...] [--review-days N] [--force-x] [--force-gemini]
 
-The Windows scheduled task from Combined > Automation runs it every [pipeline] interval_minutes.
+The Windows scheduled task from Combined > Automation repeats every `market_hours_interval_minutes`.
+Outside US market hours a run that started within `interval_minutes` of the last one exits at once,
+so the pipeline is fast while the market is open and quiet otherwise.
 Sign-ins renew themselves: X from the Google session in `x_browser_profile/` (x_login.py) and
 Stocktwits from `stocktwits_browser_profile/` (stocktwits_browser.py). Ollama is started if it isn't
 running. Every step runs even when an earlier one fails, so stored posts still get reviewed and ranked.
@@ -31,13 +33,19 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+import alerts
 import combined_rankings
 import date_window
+import earnings
+import edge_store
 import extractors
+import idea_tracker
+import market_data
 import medallion
 import settings
 import stocktwits_auto
 import stocktwits_rankings
+import setups
 import stocktwits_store
 import x_trade_scraper
 
@@ -46,7 +54,7 @@ LOG_PATH = PROJECT_DIR / "logs" / "pipeline.log"
 STATUS_PATH = PROJECT_DIR / "logs" / "pipeline_status.json"
 LOCK_PATH = PROJECT_DIR / "logs" / "pipeline.lock"
 SCRAPE_LOG = PROJECT_DIR / "logs" / "scrape.log"
-STEPS = ("ollama", "x_scrape", "st_sync", "st_classify", "x_review", "st_review", "gemini")
+STEPS = ("ollama", "x_scrape", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini", "alerts")
 STEP_LABELS = {
     "ollama": "Ollama",
     "x_scrape": "X scrape + classify",
@@ -54,9 +62,29 @@ STEP_LABELS = {
     "st_classify": "Stocktwits classify",
     "x_review": "X review",
     "st_review": "Stocktwits review",
+    "prices": "Prices + earnings",
     "gemini": "Gemini ranking",
+    "alerts": "Alerts",
 }
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def market_open(now: datetime | None = None) -> bool:
+    """True Mon-Fri 9:30-16:00 New York time (holidays aren't known; they just run more often)."""
+    local = (now or datetime.now(timezone.utc)).astimezone(medallion.EXCHANGE_TZ)
+    minutes = local.hour * 60 + local.minute
+    return local.weekday() < 5 and 9 * 60 + 30 <= minutes < 16 * 60
+
+
+def is_due(cfg: dict[str, Any], last: dict[str, Any] | None, now: datetime | None = None) -> bool:
+    """Whether a scheduled run should do work now (the task fires at the faster market-hours rate)."""
+    now = now or datetime.now(timezone.utc)
+    if market_open(now) or not last or not last.get("started_at"):
+        return True
+    started = datetime.fromisoformat(str(last["started_at"]))
+    started = started if started.tzinfo else started.replace(tzinfo=timezone.utc)
+    # A little slack so a task firing every 15 min still runs on the hour.
+    return now - started >= timedelta(minutes=int(cfg["interval_minutes"])) - timedelta(minutes=2)
 
 
 class Skipped(Exception):
@@ -155,13 +183,14 @@ def run_x_scrape(
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> str:
     last = _last_x_run(path)
-    min_gap = timedelta(minutes=int(cfg["x_min_interval_minutes"]))
+    gap_key = "x_min_interval_market_minutes" if market_open(now()) else "x_min_interval_minutes"
+    min_gap = timedelta(minutes=int(cfg[gap_key]))
     if not force and last and last["status"] == "ok" and last["started_at"]:
         started = datetime.fromisoformat(last["started_at"])
         if started.tzinfo is None:
             started = started.replace(tzinfo=timezone.utc)
         if now() - started < min_gap:
-            raise Skipped(f"last X scrape was under {int(cfg['x_min_interval_minutes'])} min ago")
+            raise Skipped(f"last X scrape was under {int(cfg[gap_key])} min ago")
 
     timeout_s = int(cfg["step_timeout_minutes"]) * 60
 
@@ -237,6 +266,39 @@ def run_gemini(path: Path, cfg: dict[str, Any], first: str, last: str, *, fresh:
         raise Skipped(str(error)) from error
     current = combined_rankings.latest(path)
     return f"{first} → {last}: ranked from {current.x_count} X + {current.st_count} Stocktwits ideas"
+
+
+def run_prices(path: Path, first: str, last: str) -> str:
+    """Daily bars for every candidate idea, 5-minute bars for recent tracked ideas, and earnings dates."""
+    edge = settings.edge()
+    pool = int(edge["candidate_pool"])
+    symbols: set[str] = {str(edge["benchmark"]).upper(), "SPY", "QQQ"}
+    for source in ("x", "stocktwits"):
+        for idea in stocktwits_rankings.top_ideas(path, source=source, limit=pool, start_date=first, end_date=last):
+            if (symbol := setups.normalize_symbol(idea.get("ticker"))):
+                symbols.add(symbol)
+    journal = edge_store.journal(path)
+    symbols |= set(journal["ticker"].dropna()) if not journal.empty else set()
+    tracked = set(idea_tracker.tracked_symbols(path))
+    daily = market_data.refresh(path, sorted(symbols | tracked))
+    # Intraday bars only matter for honest entries on recent ideas: the latest ranking's pool + journal.
+    intraday = market_data.refresh_intraday(path, sorted((tracked & symbols) | {"SPY"} | set(journal.get("ticker", []))))
+    calendar = earnings.refresh(path, days=int(settings.safety()["earnings_lookahead_days"]))
+    failed = len(daily["failed"]) + len(intraday["failed"])
+    detail = (f"{daily['fetched']} daily + {intraday['fetched']} intraday downloads, "
+              f"{daily['skipped']} up to date, {calendar['fetched']} earnings days")
+    if failed:
+        detail += f", {failed} failed"
+    if daily["fetched"] == 0 and daily["failed"] and len(daily["failed"]) >= len(symbols | tracked):
+        raise RuntimeError(f"no prices could be downloaded ({next(iter(daily['failed'].values()))})")
+    return detail
+
+
+def run_alerts(path: Path) -> str:
+    if not settings.alerts()["enabled"]:
+        raise Skipped("alerts are turned off ([alerts] enabled)")
+    sent = alerts.send(path)
+    return f"{len(sent)} new alert{'s' if len(sent) != 1 else ''}" + (f": {sent[0]}" if sent else "")
 
 
 # ------------------------------------------------------------------ the pipeline
@@ -319,7 +381,9 @@ def run_pipeline(
 
     attempt("x_review", lambda: review("x"))
     attempt("st_review", lambda: review("stocktwits"))
+    attempt("prices", lambda: run_prices(path, first, last))
     attempt("gemini", lambda: run_gemini(path, cfg, first, last, fresh=fresh, force=force_gemini))
+    attempt("alerts", lambda: run_alerts(path))
 
     result["finished_at"] = medallion.utc_now()
     result["ok"] = all(step["status"] != "error" for step in steps.values())
@@ -351,7 +415,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--review-days", type=int, default=None, help="review the last N days instead of the app's date panel choice")
     parser.add_argument("--force-x", action="store_true", help="scrape X even if it ran recently")
     parser.add_argument("--force-gemini", action="store_true", help="re-rank with Gemini even if nothing is new")
+    parser.add_argument("--scheduled", action="store_true",
+                        help="started by the scheduled task: outside market hours, skip if a run was recent")
     args = parser.parse_args(argv)
+    if args.scheduled and not is_due(settings.pipeline(), read_status()):
+        return 0
     try:
         lock = x_trade_scraper.profile_lock(LOCK_PATH)
         lock.__enter__()

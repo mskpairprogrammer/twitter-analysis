@@ -1,0 +1,163 @@
+"""Safety flags for trade ideas: penny stocks, thin volume, upcoming earnings, stale setups, hype bursts.
+
+Flags are warnings, not verdicts. Ranking pushes flagged ideas down, alerts skip them, and the pages
+show them, but nothing is hidden silently. A ticker with no cached prices gets no liquidity flag
+(unknown is not the same as illiquid).
+"""
+
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+import earnings
+import edge_store
+import market_data
+import medallion
+import scorecard
+import settings
+import setups
+import stocktwits_store
+
+STALE_STATES = {"Extended": "already ran toward target", "Target hit": "target already hit",
+                "Invalidated": "stop already hit"}
+# Flags that keep an idea out of alerts and push it to the bottom of the candidate pool.
+# A ticker trading this many $ a day can't be pumped by a few accounts.
+MEGA_LIQUID = 1_000_000_000
+# Below this a burst of calls looks like a pump even when the authors aren't new.
+SMALL_LIQUID = 50_000_000
+SERIOUS = ("Penny stock", "Thinly traded", "Earnings", "Stale", "Possible hype")
+
+
+def liquidity_flags(liq: dict[str, Any], cfg: dict[str, Any] | None = None) -> list[str]:
+    cfg = cfg or settings.safety()
+    flags = []
+    close, dollars = liq.get("close"), liq.get("avg_dollar_volume")
+    if close is not None and close < float(cfg["min_price"]):
+        flags.append(f"Penny stock (${close:,.2f})")
+    if dollars is not None and dollars < float(cfg["min_dollar_volume"]):
+        flags.append(f"Thinly traded (${dollars / 1e6:,.1f}M/day)")
+    return flags
+
+
+@dataclass(frozen=True)
+class Burst:
+    calls: int
+    authors: int
+    new_authors: int | None  # None when your history is too short to tell who is new
+
+    def flag(self, avg_dollar_volume: float | None, window: int) -> str | None:
+        """'Possible hype' text, or None when the burst looks like ordinary news flow."""
+        if avg_dollar_volume is not None and avg_dollar_volume >= MEGA_LIQUID:
+            return None  # a handful of accounts can't move a mega-cap
+        if self.new_authors is not None and self.new_authors / self.authors >= 0.5:
+            return f"Possible hype ({self.new_authors} of {self.authors} authors new, {self.calls} calls in {window}d)"
+        if avg_dollar_volume is not None and avg_dollar_volume < SMALL_LIQUID:
+            return f"Possible hype ({self.calls} calls in {window}d on a thinly traded stock)"
+        return None
+
+
+def hype_tickers(path: Path, today: date | None = None, cfg: dict[str, Any] | None = None) -> dict[str, Burst]:
+    """Tickers whose calls in the last few days burst to at least 3x their prior 14-day rate.
+
+    X and Stocktwits don't give account ages here, so "new" means first seen in *your* data within
+    `hype_new_author_days`, and it is only judged once that source's history is long enough to tell
+    a new account from one you simply started following.
+    """
+    cfg = cfg or settings.safety()
+    today = today or date.today()
+    window = int(cfg["hype_window_days"])
+    new_days = int(cfg["hype_new_author_days"])
+    start = today - timedelta(days=window - 1)
+    calls = scorecard.collect_calls(path, since=(start - timedelta(days=14)).isoformat(), until=today.isoformat())
+    if calls.empty:
+        return {}
+    first_seen: dict[tuple[str, str], str] = {}
+    with closing(medallion.connect(path)) as db:
+        medallion.init_schema(db)
+        stocktwits_store.ensure_schema(db)
+        for source, sql in (("x", "SELECT author, MIN(market_date) FROM bronze_tweets GROUP BY author"),
+                            ("stocktwits", "SELECT username, MIN(market_date) FROM st_messages GROUP BY username")):
+            for author, day in db.execute(sql):
+                first_seen[(source, edge_store.author_key(author))] = day
+    cutoff = (today - timedelta(days=new_days)).isoformat()
+    history_ok = {
+        source: bool(days) and min(days) <= (today - timedelta(days=2 * new_days)).isoformat()
+        for source in ("x", "stocktwits")
+        for days in [[d for (s, _), d in first_seen.items() if s == source and d]]
+    }
+    recent = calls[calls["call_date"] >= start.isoformat()]
+    baseline = calls[calls["call_date"] < start.isoformat()]
+    out: dict[str, Burst] = {}
+    for ticker, group in recent.groupby("ticker"):
+        authors = group.drop_duplicates(["source", "author_key"])
+        if len(authors) < int(cfg["hype_min_authors"]):
+            continue
+        expected = len(baseline[baseline["ticker"] == ticker]) / 14 * window
+        if len(group) < 3 * max(expected, 1):
+            continue
+        judged = [(s, k) for s, k in zip(authors["source"], authors["author_key"]) if history_ok.get(s)]
+        new = sum(1 for key in judged if (first_seen.get(key) or "") >= cutoff) if judged else None
+        out[ticker] = Burst(len(group), len(judged) if judged else len(authors), new)
+    return out
+
+
+def flag_frame(
+    path: Path,
+    frame: pd.DataFrame,
+    *,
+    today: date | None = None,
+    bars: pd.DataFrame | None = None,
+    quotes: dict[str, dict[str, Any]] | None = None,
+    hype: dict[str, Burst] | None = None,
+) -> pd.DataFrame:
+    """Add ``symbol``, ``safety_flags`` (text) and ``flag_count`` (serious flags) to an ideas frame.
+
+    The frame needs ``ticker`` and, for the stale check, ``direction``/``entry``/``target``/``stop``.
+    Uses cached prices and earnings only (call the refresh functions first for fresh data).
+    """
+    cfg = settings.safety()
+    today = today or date.today()
+    out = frame.copy()
+    if out.empty:
+        return out.assign(symbol=None, safety_flags=None, flag_count=0)
+    symbols = [setups.normalize_symbol(t) for t in out["ticker"]]
+    wanted = sorted({s for s in symbols if s})
+    bars = market_data.load_bars(path, wanted) if bars is None else bars
+    quotes = market_data.quotes(path, wanted) if quotes is None else quotes
+    by_symbol = {s: g for s, g in bars.groupby("symbol")} if not bars.empty else {}
+    upcoming = earnings.upcoming(path, wanted, today, int(cfg["earnings_lookahead_days"]))
+    if hype is None:
+        try:
+            hype = hype_tickers(path, today, cfg)
+        except Exception:  # noqa: BLE001 - a flag must never break a page
+            hype = {}
+    texts, counts = [], []
+    for position, symbol in enumerate(symbols):
+        flags: list[str] = []
+        if symbol:
+            flags += liquidity_flags(market_data.liquidity(by_symbol.get(symbol)), cfg)
+            if symbol in upcoming:
+                flags.append(f"Earnings {upcoming[symbol]}")
+            if symbol in hype:
+                text = hype[symbol].flag(market_data.liquidity(by_symbol.get(symbol))["avg_dollar_volume"],
+                                         int(cfg["hype_window_days"]))
+                if text:
+                    flags.append(text)
+            row = out.iloc[position]
+            price = (quotes.get(symbol) or {}).get("price")
+            if price is not None and {"direction", "entry"} <= set(out.columns):
+                state = setups.evaluate(row.get("direction"), row.get("entry"), row.get("target"), row.get("stop"), price).state
+                if state in STALE_STATES:
+                    flags.append(f"Stale: {STALE_STATES[state]}")
+        texts.append("; ".join(flags))
+        counts.append(sum(1 for f in flags if f.startswith(SERIOUS)))
+    out["symbol"] = symbols
+    out["safety_flags"] = texts
+    out["flag_count"] = counts
+    return out

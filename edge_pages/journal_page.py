@@ -6,8 +6,12 @@ import streamlit as st
 
 import edge_store
 import market_data
+import risk
+import settings
 import setups
 from edge_pages import _common
+
+RISK = settings.risk()
 
 OUTCOME_ICONS = {
     "Open": "🟢 Open", "Not triggered": "⏳ Not triggered", "Target hit": "🎯 Target hit",
@@ -36,6 +40,18 @@ def main() -> None:
     bars = market_data.load_bars(path, symbols)
     quotes = market_data.quotes(path, symbols)
     evaluated = edge_store.evaluate_journal(entries, bars, quotes)
+
+    summary = risk.exposure(entries, bars)
+    if summary["open"]:
+        e1, e2, e3, e4 = st.columns(4)
+        e1.metric("Open + watching", summary["open"], help=f"Limit: {RISK['max_open_positions']} ([risk] max_open_positions)")
+        e2.metric("Long / short", f"{summary['long']} / {summary['short']}")
+        e3.metric("$ at risk to stops", f"${summary['risk_dollars']:,.0f}",
+                  help=f"Sized at {RISK['risk_per_trade_pct']:g}% of ${RISK['account_size']:,.0f} per trade.")
+        e4.metric("Correlated pairs", len(summary["pairs"]),
+                  help=f"60-day return correlation ≥ {RISK['correlation_threshold']:g}: effectively the same bet.")
+        for warning in summary["warnings"]:
+            st.warning(warning)
 
     alerts = evaluated[evaluated["alert"].notna()] if not evaluated.empty else evaluated
     if not alerts.empty:
@@ -89,6 +105,8 @@ def main() -> None:
             edge_store.delete_trade(path, int(row["id"]))
             st.rerun()
 
+    _decisions_section(path)
+
     with st.expander("➕ Add a trade manually"):
         a, b, c = st.columns(3)
         ticker = a.text_input("Ticker", key="journal_new_ticker").strip()
@@ -107,6 +125,32 @@ def main() -> None:
                 st.error(str(error))
             else:
                 st.rerun()
+
+
+
+def _decisions_section(path) -> None:
+    decided = risk.decisions(path)
+    st.subheader("🧭 Your take/pass decisions in hindsight")
+    if decided.empty:
+        st.caption("Decide on setups from **🎯 Setups** (Take or Pass). Each decision is replayed here, so you learn "
+                   "whether your own filter adds value.")
+        return
+    bars = market_data.load_bars(path, list(decided["ticker"].unique()))
+    reviewed = risk.review_decisions(decided, bars)
+    settled = reviewed[reviewed["hindsight"].str.startswith(("✅", "❌"))]
+    if not settled.empty:
+        right = settled["hindsight"].str.startswith("✅")
+        d1, d2, d3 = st.columns(3)
+        d1.metric("Decisions settled", len(settled))
+        d2.metric("Right in hindsight", f"{right.mean():.0%}")
+        passes = settled[settled["decision"] == "pass"]
+        d3.metric("Winners you passed on", int((passes["hindsight"] == "❌ Missed a winner").sum()))
+    st.dataframe(
+        _common.with_author_links(reviewed[["created_at", "decision", "hindsight", "outcome", "ticker", "side", "entry",
+                                            "stop", "target", "shares", "reason", "source", "author", "url"]]),
+        hide_index=True, width="stretch",
+        column_config={"author": _common.AUTHOR_LINK, "url": _common.POST_LINK},
+    )
 
 
 main()

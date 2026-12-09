@@ -5,14 +5,20 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
+from pathlib import Path
+
 import combined_rankings
 import edge_store
+import evidence
 import market_data
+import risk
+import safety
 import settings
 import setups
 from edge_pages import _common
 
 CFG = settings.edge()
+RISK = settings.risk()
 HIDDEN_BY_DEFAULT = {"Invalidated", "Target hit", "Bad levels"}
 
 
@@ -41,7 +47,8 @@ def main() -> None:
         "**Check which of your Gemini-ranked ideas are still actionable right now:**\n"
         "1. Click **🔄 Refresh prices** to check current market prices and SPY/QQQ trend.\n"
         "2. Focus on **At entry**, **Waiting**, and **Triggered** ideas — skip **Extended** or **Invalidated** ones.\n"
-        "3. Pick any setup below and click **➕ Add to journal** to paper-trade and track it."
+        "3. Check the **safety** flags and **size**, then use the checklist below to **Take** (journal it) or **Pass** — "
+        "both are logged so you can later see whether your decisions were right."
     )
     current = combined_rankings.latest(path)
     if current.job_id is None or current.status == "error":
@@ -65,6 +72,16 @@ def main() -> None:
     technicals = {s: market_data.technicals(g) for s, g in bars.groupby("symbol")} if not bars.empty else {}
     quotes = market_data.quotes(path, symbols)
     frame = setups.annotate(ideas, quotes, technicals)
+    # Live flags (prices and earnings change after the ranking was made).
+    frame = safety.flag_frame(path, frame.drop(columns=["safety_flags"], errors="ignore"), bars=bars, quotes=quotes)
+    frame["atr_pct"] = [(technicals.get(s or "") or {}).get("atr_pct") for s in frame["symbol"]]
+    sizes = []
+    for row in frame.itertuples(index=False):
+        plan = setups.evaluate(row.direction, row.entry, row.target, row.stop, None)
+        sizes.append(risk.position_size(plan.side, plan.entry_px, plan.stop_px, row.atr_pct).shares
+                     if plan.side and plan.entry_px else None)
+    frame["shares"] = sizes
+    _exposure(path)
     if not quotes:
         st.warning("No cached prices yet — click **Refresh prices** to validate these setups.")
 
@@ -81,14 +98,20 @@ def main() -> None:
         f"Only R:R ≥ {CFG['min_rr']:g}", value=False, key="setups_min_rr",
         help="Hides setups with a worse reward:risk or without a computable one.",
     )
+    hide_flagged = right.checkbox(
+        "Hide flagged ideas", value=False, key="setups_hide_flagged",
+        help="Penny stocks, thin volume, earnings within the hold, stale setups and possible hype.",
+    )
     view = frame[frame["state"].isin(chosen)]
     if only_rr:
         view = view[view["rr"].fillna(0) >= float(CFG["min_rr"])]
+    if hide_flagged:
+        view = view[view["flag_count"] == 0]
     view = view.sort_values("state", key=lambda s: s.map(lambda v: setups.STATE_ORDER.get(v, 99)), kind="stable")
 
     shown = view[
-        ["rank", "source", "ticker", "direction", "state", "price", "entry", "target", "stop", "rr",
-         "dist_entry_pct", "progress_pct", "stop_atr", "flags", "score", "author", "url"]
+        ["rank", "source", "ticker", "direction", "state", "evidence", "safety_flags", "price", "entry", "target",
+         "stop", "rr", "shares", "dist_entry_pct", "progress_pct", "stop_atr", "flags", "score", "author", "url"]
     ]
     st.caption(f"Showing {len(shown)} of {len(frame)}.")
     st.dataframe(
@@ -103,10 +126,17 @@ def main() -> None:
             "dist_entry_pct": st.column_config.NumberColumn("vs entry %", format="%+.2f%%"),
             "progress_pct": st.column_config.NumberColumn("to target %", format="%.0f%%"),
             "stop_atr": st.column_config.NumberColumn("stop (ATRs)", format="%.2f"),
+            "evidence": st.column_config.NumberColumn("evidence", format="%+.2f%%",
+                                                      help="Expected 5-day return vs SPY from measured history."),
+            "safety_flags": st.column_config.TextColumn("safety"),
+            "shares": st.column_config.NumberColumn(
+                "size", help=f"Shares risking {RISK['risk_per_trade_pct']:g}% of ${RISK['account_size']:,.0f} to the stop "
+                             f"(or {RISK['atr_stop_multiple']:g} ATR when the post has none). Set in [risk]."),
+            "flags": st.column_config.TextColumn("plan notes"),
         },
     )
 
-    st.subheader("Track a setup")
+    st.subheader("Decide: take or pass")
     trackable = view[view["state"] != "Bad levels"].reset_index(drop=True)
     labels = [f"#{int(r.rank)} {r.ticker} · {r.direction} · {r.state}" for r in trackable.itertuples(index=False)]
     if not labels:
@@ -118,17 +148,62 @@ def main() -> None:
     if parsed.side is None or parsed.entry_px is None:
         st.warning("This idea has no parseable entry level, so it can't be journaled automatically.")
         return
-    if st.button("➕ Add to journal (watching)", key="setups_track"):
+    spy = market_data.technicals(bars[bars["symbol"] == "SPY"]) if not bars.empty else {}
+    verdict = scorecard_verdicts(path).get((row["source"], edge_store.author_key(row["author"])))
+    checks = risk.checklist(row, regime=spy, flags=row["safety_flags"] or "", author_verdict=verdict)
+    size = risk.position_size(parsed.side, parsed.entry_px, parsed.stop_px, row["atr_pct"])
+    left, right = st.columns([3, 2])
+    with left:
+        st.markdown("**Would I take this?**")
+        for name, ok in checks:
+            st.markdown(f"{'✅' if ok else '⬜ unknown —' if ok is None else '❌'} {name}")
+    with right:
+        st.metric("Position size", f"{size.shares:,} shares", help=size.note)
+        st.caption(size.note)
+        if row["safety_flags"]:
+            st.warning(row["safety_flags"])
+    reason = st.text_input("Why? (kept with the decision, so you can review your own calls later)",
+                           key="setups_reason")
+    take_col, pass_col, _ = st.columns([1, 1, 3])
+    decision = "take" if take_col.button("✅ Take (journal it)", key="setups_take", type="primary") else \
+        "pass" if pass_col.button("⛔ Pass", key="setups_pass") else None
+    if decision:
         try:
-            edge_store.add_trade(
-                path, ticker=row["symbol"], side=parsed.side, entry=parsed.entry_px,
-                target=parsed.target_px, stop=parsed.stop_px, source=row["source"],
-                author=row["author"], url=row["url"], thesis=row["thesis"],
+            risk.log_decision(
+                path, decision=decision, ticker=row["symbol"], side=parsed.side, entry=parsed.entry_px,
+                target=parsed.target_px, stop=parsed.stop_px, shares=size.shares, checks=checks, reason=reason,
+                source=row["source"], author=row["author"], url=row["url"],
             )
         except ValueError as error:
             st.error(str(error))
         else:
-            st.success(f"Added {row['symbol']} {parsed.side} @ {parsed.entry_px:g} to the Journal.")
+            st.success(
+                f"Took {row['symbol']} {parsed.side} @ {parsed.entry_px:g} ({size.shares} shares) — it's in the Journal."
+                if decision == "take" else f"Logged a pass on {row['symbol']}. The Journal will show if passing was right."
+            )
 
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _verdicts(db_path: str, version: tuple) -> dict:
+    del version
+    return evidence.build(Path(db_path)).verdicts
+
+
+def scorecard_verdicts(path) -> dict:
+    return _verdicts(str(path), _common.bars_version(path))
+
+
+def _exposure(path) -> None:
+    trades = edge_store.journal(path)
+    if trades.empty:
+        return
+    live = trades[trades["status"] != "closed"]
+    bars = market_data.load_bars(path, list(live["ticker"].unique())) if not live.empty else live
+    summary = risk.exposure(trades, bars)
+    if summary["warnings"]:
+        st.warning("**Exposure:** " + " ".join(summary["warnings"]))
+    elif summary["open"]:
+        st.caption(f"Exposure: {summary['open']} open/watching trades ({summary['long']} long, {summary['short']} short), "
+                   f"${summary['risk_dollars']:,.0f} at risk.")
 
 main()

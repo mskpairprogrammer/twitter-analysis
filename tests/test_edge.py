@@ -12,6 +12,7 @@ from streamlit.testing.v1 import AppTest
 
 import combined_rankings
 import edge_store
+import evidence
 import market_data
 import medallion
 import scorecard
@@ -420,20 +421,34 @@ class ConsolidationIntegrationTests(unittest.TestCase):
             "X",
         )
         self.assertIn("author_record=follow: 70% hit rate", text)
+        self.assertIn("evidence=none", text)
         self.assertIn("author_record", combined_rankings._SYSTEM_PROMPT)
+        self.assertIn("Rank primarily by evidence", combined_rankings._SYSTEM_PROMPT)
 
-    def test_top_unmuted_filters_muted_authors_and_tags_notes(self):
+    def test_candidate_pool_mutes_gates_dedupes_and_orders_by_evidence(self):
         ideas = [
-            {"author": "@Spam", "score": 90}, {"author": "@good", "score": 80}, {"author": "@ok", "score": 70},
+            {"message_id": "1", "author": "@Spam", "score": 95, "ticker": "AAA", "direction": "long"},
+            {"message_id": "2", "author": "@good", "score": 60, "ticker": "BBB", "direction": "long"},
+            {"message_id": "3", "author": "@good", "score": 90, "ticker": "BBB", "direction": "long"},  # repeat call
+            {"message_id": "4", "author": "@ok", "score": 90, "ticker": "CCC", "direction": "long"},
+            {"message_id": "5", "author": "@ok", "score": 20, "ticker": "DDD", "direction": "long"},  # below the bar
+            {"message_id": "6", "author": "@ok", "score": 70, "ticker": None, "direction": "long"},  # no ticker
         ]
-        with patch.object(combined_rankings.stocktwits_rankings, "top_ideas", return_value=ideas) as top:
-            out = combined_rankings._top_unmuted(
-                Path("x.db"), source="x", limit=2, muted={"spam"}, notes={("x", "good"): "follow: ..."},
+        ev = evidence.Evidence(global_mean=0.0, authors={("x", "good"): (1.5, 30, 2.0), ("x", "ok"): (-0.5, 30, -1.0)},
+                               notes={("x", "good"): "follow: ..."})
+        with patch.object(combined_rankings.stocktwits_rankings, "top_ideas", return_value=ideas) as top, patch.object(
+            combined_rankings.safety, "flag_frame", side_effect=lambda _p, f, **_k: f.assign(safety_flags="", flag_count=0)
+        ):
+            pool, sent = combined_rankings._candidate_pool(
+                Path("x.db"), source="x", limit=3, muted={"spam"}, ev=ev, hype={},
             )
-        self.assertEqual([i["author"] for i in out], ["@good", "@ok"])
-        self.assertEqual(out[0]["author_note"], "follow: ...")
-        self.assertNotIn("author_note", out[1])
-        self.assertEqual(top.call_args.kwargs["limit"], 8)  # wider pool so muting can't starve the list
+        self.assertEqual(top.call_args.kwargs["limit"], 200)  # the whole candidate pool, not just the limit
+        self.assertNotIn("1", [i["message_id"] for i in pool])  # muted
+        self.assertNotIn("5", [i["message_id"] for i in pool])  # below min_detail_score
+        # Evidence first (good author beats a higher detail score), one slot per author+ticker, tickers only.
+        self.assertEqual([i["message_id"] for i in sent], ["3", "4"])
+        self.assertEqual(sent[0]["author_note"], "follow: ...")
+        self.assertAlmostEqual(sent[0]["evidence"], 1.5)
 
     def test_chat_context_includes_setup_state(self):
         frame = pd.DataFrame([{"rank": 1, "source": "x", "ticker": "NVDA", "direction": "long", "entry": "100",
@@ -501,7 +516,7 @@ class EdgePageTests(unittest.TestCase):
                 self.assertEqual(table.loc[0, "ticker"], "NVDA")
                 self.assertEqual(table.loc[0, "state"], "At entry")
                 self.assertEqual(table.loc[0, "rr"], 2.0)
-                next(b for b in at.button if b.key == "setups_track").click().run(timeout=30)
+                next(b for b in at.button if b.key == "setups_take").click().run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
             journal = edge_store.journal(path)
             self.assertEqual(journal.ticker.tolist(), ["NVDA"])

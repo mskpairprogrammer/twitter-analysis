@@ -445,6 +445,21 @@ python auto_pipeline.py --skip x_scrape     # leave out steps
 python auto_pipeline.py --force-x --force-gemini
 ```
 
+## Trading tools: evidence, safety, risk, alerts, track record
+
+| Module | What it does | Settings |
+|---|---|---|
+| `evidence.py` | Expected 5-day return vs SPY per idea. It combines the author's average return (each call capped at ±`return_cap_pct`), shrunk toward the average by `shrinkage_calls`, with Signal-lab bucket effects that keep their sign on the newest `oos_fraction` of calls, are beyond one standard error, and have ≥ `oos_min_calls` calls in each half. | `[edge]` |
+| `combined_rankings.py` | Takes up to `candidate_pool` reviewed ideas per source. It drops muted authors and ideas under `min_detail_score`, and orders the rest by safety flags, then evidence, then detail. One slot per author and ticker, at most 2 per author. The top N go to Gemini, which is told to rank by evidence. | `[edge]`, `[pipeline]` |
+| `safety.py`, `earnings.py` | Flags: price < `min_price`, 20-day $ volume < `min_dollar_volume`, earnings within `earnings_lookahead_days` (Nasdaq calendar, cached per day), already Extended/Target hit/Invalidated, and possible hype. Hype is a burst of 3× the usual calls on a thin stock, or mostly from authors first seen recently. | `[safety]` |
+| `idea_tracker.py` | Records every ranking's candidate pool (`idea_candidates`). It scores each idea with a 5-minute entry after the post (else the daily rule), `slippage_bps` each way, returns vs SPY, and a replay of the plan. Options ideas are counted separately. It also auto-journals the top `auto_journal_top` picks. | `[edge]` |
+| `risk.py` | Position size = account × risk % ÷ distance to stop (or `atr_stop_multiple` × ATR). Warns about too many trades, all-one-direction books and 60-day correlation ≥ `correlation_threshold`. Logs take/pass decisions (`trade_decisions`) and replays them in hindsight. | `[risk]` |
+| `alerts.py` | Alerts once (`idea_alerts`) for ideas ranked ≤ `min_rank` with a full plan, a positive author record, no flags, and price at or before the entry. Delivery is a Windows toast, plus optional SMTP email or ntfy.sh push (see `.env.example`). | `[alerts]` |
+
+The pipeline adds a **prices** step (daily bars for every candidate, 5-minute bars for tracked ideas, earnings dates) before Gemini, and an **alerts** step after it. The scheduled task repeats every `market_hours_interval_minutes` with `--scheduled`. Outside 9:30–16:00 New York time a run exits unless `interval_minutes` have passed since the last one. X is scraped at most every `x_min_interval_market_minutes` in market hours and `x_min_interval_minutes` otherwise.
+
+Market hours (entry timing, cadence) always use New York time. Calendar days follow `[market] timezone`.
+
 ## Troubleshooting
 
 | Symptom | Fix |

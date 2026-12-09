@@ -45,7 +45,7 @@ def entry_timing(posted_at: object, call_date: str) -> tuple[str, str]:
         return call_date, "close"
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
-    local = moment.astimezone(medallion.market_tz())
+    local = moment.astimezone(medallion.EXCHANGE_TZ)  # the bell rings in New York time
     day = local.date()
     if day.weekday() >= 5:
         return day.isoformat(), "open"  # the next bar found is Monday's open

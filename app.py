@@ -29,6 +29,7 @@ SOURCES: dict[str, list[st.Page]] = {
         st.Page("edge_pages/signal_lab_page.py", title="Signal lab", icon="🧪", url_path="edge-signal-lab"),
         st.Page("edge_pages/confluence_page.py", title="Confluence", icon="🧩", url_path="edge-confluence"),
         st.Page("edge_pages/journal_page.py", title="Journal", icon="📓", url_path="edge-journal"),
+        st.Page("edge_pages/track_record_page.py", title="Track record", icon="📈", url_path="edge-track-record"),
     ],
 }
 SOURCE_LABELS = {
