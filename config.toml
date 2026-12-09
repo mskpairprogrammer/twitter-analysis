@@ -129,6 +129,23 @@ hype_min_authors = 3
 [chat]
 retention_days = 30             # delete a saved chat this many days after its last message
 
+# "For you": learns from the posts you liked on X and Stocktwits and suggests posts you'd like.
+# It only suggests; you open the post and like it yourself (automated liking breaks X's rules).
+[taste]
+x_handle = ""                   # blank: found from your signed-in X profile
+stocktwits_username = ""        # blank: from your Stocktwits sign-in
+stocktwits_max_pages = 40       # 30 likes per page
+x_max_scrolls = 60              # scrolls of x.com/<you>/likes per collection
+collect_interval_minutes = 360  # the pipeline collects likes at most this often
+embed_model = "nomic-embed-text"  # Ollama embedding model: matches posts by meaning, not just words
+use_embeddings = true
+auto_pull_embed_model = true     # the pipeline downloads embed_model (~270 MB) if it is missing
+max_negatives = 6000            # unliked feed posts sampled for training
+holdout_fraction = 0.25         # newest share of posts kept back to measure the model honestly
+min_likes = 20                  # likes needed before training
+lookback_days = 3               # suggest from feed posts this recent
+top_n = 30
+
 # Position sizing and exposure (Setups and Journal pages).
 [risk]
 account_size = 25000            # paper account size in $

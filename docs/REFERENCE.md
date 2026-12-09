@@ -415,6 +415,27 @@ not personalized financial advice.
 
 Every chat on **Combined ideas** is saved in the database (`chat_conversations`, `chat_messages`, `chat_images`), together with attached chart images and the model used. **Combined › Chat history** lists the chats with search. Each chat opens at its own bookmarkable link, `/chat-history?id=<id>`, and **Continue this chat** reloads it into the Combined chat. **New chat** starts a fresh conversation and keeps the old one saved. A chat is deleted `[chat] retention_days` (default 30) after its last message. Chats are stored only in the local database.
 
+### For you (taste model)
+
+**Combined › For you** suggests recent feed posts you would probably like. It never likes anything itself.
+
+- **Collecting likes** (`likes.py`, table `liked_posts`):
+  - Stocktwits likes come from the public `api.stocktwits.com/api/2/streams/user/liked/<you>.json` stream, 30 per page. Your username comes from the Stocktwits sign-in or `[taste] stocktwits_username`.
+  - X likes are read from `x.com/<you>/likes` in the saved X browser profile, using the same lock as the scraper. Your handle is found from the profile link or `[taste] x_handle`.
+  - Collection stops at likes already stored; `--full` backfills.
+  - The pipeline's `likes` step collects at most every `collect_interval_minutes` (default 6 h). It runs X in its own process, retrains when likes or 👍/👎 verdicts changed or the model is a day old, and reports the holdout lift.
+- **Training data** (`taste.py`):
+  - Positives are your likes, plus posts marked 👍.
+  - Negatives are the newest unliked feed posts (`bronze_tweets`, `st_messages`), up to `max_negatives`, split by how many likes each source has. Posts marked 👎 count 3×.
+  - Only sources you have likes on are used. Otherwise the model would learn "X vs Stocktwits" instead of your taste, and posts from a source with no likes aren't scored.
+- **Features**: words and word pairs, `$tickers`, the author, sentiment and post shape, hashed into 131k slots. Stocktwits HTML entities are unescaped first. A cached text embedding from Ollama's `embed_model` (default `nomic-embed-text`) is added (table `taste_embeddings`). The pipeline downloads the model when it's missing (`auto_pull_embed_model`); without Ollama it trains on words alone. On the author's data, embeddings raised holdout AUC from 0.73 to 0.76 and the top-10 hit rate from 6/10 to 7/10.
+- **Model**: class-balanced, L2 logistic regression, written in numpy. The page shows its scores on a time holdout, where the newest `holdout_fraction` of each class is never trained on:
+  - top-10 hit rate vs the base rate (lift);
+  - AUC, overall and per source.
+
+  The saved model (`taste_models`) is then retrained on everything.
+- **Suggestions**: posts from the last `lookback_days` that you haven't liked or dismissed, at most 2 per author first. Each comes with the features that pushed it up and the most similar post you liked.
+
 ## Fully automatic pipeline (no clicks)
 
 `auto_pipeline.py` runs everything in one go, on one Windows scheduled task:

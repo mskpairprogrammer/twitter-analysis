@@ -1,7 +1,8 @@
 """One unattended run of everything, with no clicks:
 
     Ollama -> X scrape (+ classify) -> Stocktwits sync -> Stocktwits classify
-           -> X review -> Stocktwits review -> prices + earnings -> Gemini combined ranking -> alerts
+           -> X review -> Stocktwits review -> prices + earnings -> Gemini combined ranking
+           -> your liked posts + the "For you" taste model -> alerts
 
 Reviews and the Gemini ranking cover the period chosen in the app's shared date panel (saved in the
 database by date_window.py; "Last 7 days" until you pick one). `--review-days N` overrides it.
@@ -40,6 +41,7 @@ import earnings
 import edge_store
 import extractors
 import idea_tracker
+import likes
 import market_data
 import medallion
 import settings
@@ -47,6 +49,7 @@ import stocktwits_auto
 import stocktwits_rankings
 import setups
 import stocktwits_store
+import taste
 import x_trade_scraper
 
 PROJECT_DIR = settings.ROOT
@@ -54,7 +57,7 @@ LOG_PATH = PROJECT_DIR / "logs" / "pipeline.log"
 STATUS_PATH = PROJECT_DIR / "logs" / "pipeline_status.json"
 LOCK_PATH = PROJECT_DIR / "logs" / "pipeline.lock"
 SCRAPE_LOG = PROJECT_DIR / "logs" / "scrape.log"
-STEPS = ("ollama", "x_scrape", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini", "alerts")
+STEPS = ("ollama", "x_scrape", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini", "likes", "alerts")
 STEP_LABELS = {
     "ollama": "Ollama",
     "x_scrape": "X scrape + classify",
@@ -64,6 +67,7 @@ STEP_LABELS = {
     "st_review": "Stocktwits review",
     "prices": "Prices + earnings",
     "gemini": "Gemini ranking",
+    "likes": "Likes + For you model",
     "alerts": "Alerts",
 }
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -294,6 +298,72 @@ def run_prices(path: Path, first: str, last: str) -> str:
     return detail
 
 
+def _likes_due(path: Path, source: str, interval_minutes: int, now: datetime) -> bool:
+    with closing(medallion.connect(path)) as db:
+        likes.ensure_schema(db)
+        last = likes.last_collection(db, source)
+    if not last or last["status"] != "ok":
+        return True
+    return now - datetime.fromisoformat(last["at"]) >= timedelta(minutes=interval_minutes)
+
+
+def run_likes(
+    path: Path, cfg: dict[str, Any], *,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    train: Callable[[Path], dict[str, Any]] = taste.train,
+) -> str:
+    """Collect new likes (at most every `[taste] collect_interval_minutes`) and retrain when they changed.
+
+    Stocktwits is read in this process (plain HTTP); X runs `likes.py --source x --headless` in its own
+    process, like the X scrape, so a stuck browser can be timed out."""
+    taste_cfg = settings.taste()
+    moment = now()
+    interval = int(taste_cfg["collect_interval_minutes"])
+    notes, failures = [], []
+    if _likes_due(path, "stocktwits", interval, moment):
+        result = likes.collect(path, ["stocktwits"], log=lambda _m: None)["stocktwits"]
+        if result["status"] == "ok":
+            notes.append(f"Stocktwits +{result['new']}")
+        else:
+            failures.append(f"Stocktwits likes: {result['detail']}")
+    if _likes_due(path, "x", interval, moment):
+        try:
+            code = runner(
+                [sys.executable, "-u", str(PROJECT_DIR / "likes.py"), "--source", "x", "--headless"],
+                cwd=str(PROJECT_DIR), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=_NO_WINDOW, env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+                timeout=int(cfg["step_timeout_minutes"]) * 60,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            code = None
+        with closing(medallion.connect(path)) as db:
+            likes.ensure_schema(db)
+            last = likes.last_collection(db, "x") or {}
+        if code == 0 and last.get("status") == "ok":
+            notes.append(f"X +{last.get('new_posts', 0)}")
+        else:
+            failures.append(f"X likes: {last.get('detail') or ('timed out' if code is None else f'exit {code}')}")
+    try:
+        if pulled := taste.ensure_embed_model():
+            notes.append(pulled)
+    except (OSError, RuntimeError, ValueError) as error:  # Ollama down: train on words alone
+        notes.append(f"embedding model not downloaded ({error})")
+    if taste.needs_training(path, now=moment):
+        try:
+            metrics = train(path)
+            lift = metrics.get("lift_at_10")
+            notes.append(f"model retrained on {metrics['positives']} likes"
+                         + (f", top-10 {lift:.1f}x better than chance" if lift else ""))
+        except ValueError as reason:
+            notes.append(f"not trained: {reason}")
+    if failures:
+        raise RuntimeError("; ".join(failures + notes))
+    if not notes:
+        raise Skipped(f"likes were collected under {interval} min ago and the model is current")
+    return ", ".join(notes)
+
+
 def run_alerts(path: Path) -> str:
     if not settings.alerts()["enabled"]:
         raise Skipped("alerts are turned off ([alerts] enabled)")
@@ -383,6 +453,7 @@ def run_pipeline(
     attempt("st_review", lambda: review("stocktwits"))
     attempt("prices", lambda: run_prices(path, first, last))
     attempt("gemini", lambda: run_gemini(path, cfg, first, last, fresh=fresh, force=force_gemini))
+    attempt("likes", lambda: run_likes(path, cfg))
     attempt("alerts", lambda: run_alerts(path))
 
     result["finished_at"] = medallion.utc_now()
