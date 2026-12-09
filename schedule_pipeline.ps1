@@ -19,7 +19,9 @@ if (-not (Test-Path $python)) { throw "Missing $python. Create the virtual envir
 $rawConfig = & $python (Join-Path $project 'settings.py') pipeline
 if ($LASTEXITCODE -ne 0) { throw "Failed to load pipeline defaults from settings.py (exit code $LASTEXITCODE)." }
 $config = $rawConfig | ConvertFrom-Json
-if ($null -eq $IntervalMinutes) { $IntervalMinutes = [int]$config.interval_minutes }
+# The task fires at the market-hours rate; outside market hours auto_pipeline.py --scheduled
+# skips runs until [pipeline] interval_minutes have passed.
+if ($null -eq $IntervalMinutes) { $IntervalMinutes = [int]$config.market_hours_interval_minutes }
 if (-not $TaskName) { $TaskName = $config.task_name }
 
 if ($TaskName -notmatch '^[A-Za-z0-9_-]+$') {
@@ -35,7 +37,7 @@ if ($Unregister) {
 
 New-Item -ItemType Directory -Force -Path (Join-Path $project 'logs') | Out-Null
 $executable = if (Test-Path $pythonw) { $pythonw } else { $python }
-$arguments = 'auto_pipeline.py'
+$arguments = 'auto_pipeline.py --scheduled'
 $action = New-ScheduledTaskAction -Execute $executable -Argument $arguments -WorkingDirectory $project
 
 # Starts one minute from now, then repeats every $IntervalMinutes for years.

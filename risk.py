@@ -1,0 +1,200 @@
+"""Risk layer: position size from the stop, exposure and correlation warnings, and a take/pass checklist.
+
+* **Size.** Shares = (account x risk %) / distance to the stop. With no stop in the post, a stop at
+  `atr_stop_multiple` x ATR is assumed and labelled as such.
+* **Exposure.** Open and watching journal trades: count, net long/short, total $ at risk, and pairs whose
+  60-day daily returns correlate above `correlation_threshold` (several longs in one theme are one bet).
+* **Checklist.** Plain yes/no checks computed from data, recorded with each take/pass decision so the
+  Journal can later show whether passing or taking was right.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+import edge_store
+import medallion
+import settings
+import setups
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS trade_decisions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    decision   TEXT NOT NULL CHECK (decision IN ('take', 'pass')),
+    source     TEXT,
+    author     TEXT,
+    ticker     TEXT NOT NULL,
+    side       TEXT NOT NULL CHECK (side IN ('long', 'short')),
+    entry      REAL NOT NULL,
+    target     REAL,
+    stop       REAL,
+    shares     INTEGER,
+    checklist  TEXT,
+    reason     TEXT,
+    url        TEXT
+);
+"""
+
+
+def ensure_schema(database) -> None:
+    if database.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trade_decisions'").fetchone():
+        return
+    database.executescript(_SCHEMA)
+    database.commit()
+
+
+@dataclass(frozen=True)
+class Size:
+    shares: int
+    position_value: float
+    risk_dollars: float
+    stop_used: float | None
+    stop_source: str  # "post", "ATR" or "none"
+    note: str
+
+
+def position_size(side: str, entry: float, stop: float | None, atr_pct: float | None,
+                  cfg: dict[str, Any] | None = None) -> Size:
+    cfg = cfg or settings.risk()
+    budget = float(cfg["account_size"]) * float(cfg["risk_per_trade_pct"]) / 100
+    sign = 1 if side == "long" else -1
+    source = "post"
+    if stop is None or (entry - stop) * sign <= 0:
+        if not atr_pct:
+            return Size(0, 0.0, 0.0, None, "none", "No stop in the post and no ATR yet: refresh prices to size it.")
+        stop = entry * (1 - sign * float(cfg["atr_stop_multiple"]) * atr_pct / 100)
+        source = "ATR"
+    per_share = abs(entry - stop)
+    shares = int(math.floor(budget / per_share)) if per_share > 0 else 0
+    # Never more than the whole account in one position.
+    shares = min(shares, int(float(cfg["account_size"]) // entry)) if entry > 0 else 0
+    value = shares * entry
+    note = f"{shares} shares (${value:,.0f}) risks ${shares * per_share:,.0f} to a {source} stop at {stop:,.2f}"
+    return Size(shares, round(value, 2), round(shares * per_share, 2), round(stop, 4), source, note)
+
+
+def exposure(trades: pd.DataFrame, bars: pd.DataFrame, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Summary of the open/watching journal: counts, net direction, $ at risk, correlated pairs."""
+    cfg = cfg or settings.risk()
+    live = trades[trades["status"] != "closed"] if not trades.empty else trades
+    out: dict[str, Any] = {"open": 0, "long": 0, "short": 0, "risk_dollars": 0.0, "pairs": [], "warnings": []}
+    if live.empty:
+        return out
+    out["open"] = len(live)
+    out["long"] = int((live["side"] == "long").sum())
+    out["short"] = int((live["side"] == "short").sum())
+    total = 0.0
+    for row in live.itertuples(index=False):
+        if pd.notna(row.stop):
+            total += position_size(row.side, float(row.entry), float(row.stop), None, cfg).risk_dollars
+    out["risk_dollars"] = round(total, 2)
+    if not bars.empty:
+        closes = bars.pivot_table(index="bar_date", columns="symbol", values="close").sort_index().tail(61)
+        returns = closes.pct_change().dropna(how="all")
+        symbols = [s for s in dict.fromkeys(live["ticker"]) if s in returns.columns]
+        threshold = float(cfg["correlation_threshold"])
+        for i, a in enumerate(symbols):
+            for b in symbols[i + 1:]:
+                pair = returns[[a, b]].dropna()
+                if len(pair) >= 20:
+                    corr = float(pair[a].corr(pair[b]))
+                    if corr >= threshold:
+                        out["pairs"].append((a, b, round(corr, 2)))
+    limit = int(cfg["max_open_positions"])
+    if out["open"] > limit:
+        out["warnings"].append(f"{out['open']} open/watching trades, above your limit of {limit}.")
+    if out["open"] >= 3 and max(out["long"], out["short"]) == out["open"]:
+        out["warnings"].append(f"All {out['open']} trades are {'long' if out['long'] else 'short'}: one market move hits them all.")
+    if out["pairs"]:
+        listed = ", ".join(f"{a}/{b} ({c:.2f})" for a, b, c in out["pairs"][:6])
+        out["warnings"].append(f"Highly correlated positions, effectively the same bet: {listed}.")
+    budget = float(cfg["account_size"]) * float(cfg["risk_per_trade_pct"]) / 100
+    if total > budget * limit:
+        out["warnings"].append(f"${total:,.0f} at risk across trades, more than {limit} full-risk positions.")
+    return out
+
+
+def checklist(row: Any, *, regime: dict[str, float | None] | None = None, flags: str = "",
+              author_verdict: str | None = None, min_rr: float | None = None) -> list[tuple[str, bool | None]]:
+    """``[(check, passed)]``; ``None`` means unknown. `row` needs direction/entry/target/stop/price."""
+    min_rr = float(settings.edge()["min_rr"] if min_rr is None else min_rr)
+    plan = setups.evaluate(getattr(row, "direction", None), getattr(row, "entry", None),
+                           getattr(row, "target", None), getattr(row, "stop", None), getattr(row, "price", None),
+                           getattr(row, "atr_pct", None))
+    trend = None
+    if regime and regime.get("dist_sma50_pct") is not None and plan.side:
+        trend = (regime["dist_sma50_pct"] > 0) == (plan.side == "long")
+    return [
+        ("Entry, stop and target are all stated", bool(plan.entry_px and plan.stop_px and plan.target_px)),
+        (f"Reward:risk at least {min_rr:g}", None if plan.rr is None else plan.rr >= min_rr),
+        ("Price is at or before the entry (not chasing)", None if plan.state == "No price" else plan.state in ("At entry", "Waiting")),
+        ("Stop is wider than daily noise", None if plan.stop_atr is None else "Stop tighter than daily noise" not in plan.flags),
+        ("Trade is with the market trend (SPY vs 50-day)", trend),
+        ("No safety flags (earnings, liquidity, hype, stale)", not flags),
+        ("Author's record is not 'Fade'", None if author_verdict in (None, "Insufficient data") else author_verdict != "Fade"),
+    ]
+
+
+def log_decision(path: Path, *, decision: str, ticker: str, side: str, entry: float, target: float | None,
+                 stop: float | None, shares: int | None, checks: list[tuple[str, bool | None]], reason: str = "",
+                 source: str | None = None, author: str | None = None, url: str | None = None) -> int:
+    if decision not in ("take", "pass"):
+        raise ValueError("decision must be take or pass")
+    symbol = setups.normalize_symbol(ticker)
+    if symbol is None or side not in ("long", "short") or not entry:
+        raise ValueError("a ticker, side and entry are required")
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        cursor = db.execute(
+            "INSERT INTO trade_decisions (created_at,decision,source,author,ticker,side,entry,target,stop,shares,"
+            "checklist,reason,url) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (medallion.utc_now(), decision, source, author, symbol, side, entry, target, stop, shares,
+             json.dumps([[name, ok] for name, ok in checks]), reason or None, url),
+        )
+        db.commit()
+    if decision == "take":
+        edge_store.add_trade(path, ticker=symbol, side=side, entry=entry, target=target, stop=stop, source=source,
+                             author=author, url=url, notes=f"taken: {shares or 0} shares" + (f" - {reason}" if reason else ""))
+    return int(cursor.lastrowid)
+
+
+def decisions(path: Path) -> pd.DataFrame:
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        return pd.read_sql_query("SELECT * FROM trade_decisions ORDER BY id DESC", db)
+
+
+def review_decisions(frame: pd.DataFrame, bars: pd.DataFrame) -> pd.DataFrame:
+    """Replay each decision's plan: was taking (or passing) right in hindsight?"""
+    if frame.empty:
+        return frame.assign(outcome=None, hindsight=None)
+    by_symbol = {s: g.sort_values("bar_date") for s, g in bars.groupby("symbol")} if not bars.empty else {}
+    cfg = settings.edge()
+    outcomes, verdicts = [], []
+    for row in frame.itertuples(index=False):
+        result = setups.replay_plan(
+            by_symbol.get(row.ticker), row.side, float(row.entry),
+            None if pd.isna(row.target) else float(row.target), None if pd.isna(row.stop) else float(row.stop),
+            str(row.created_at)[:10], fill_within=int(cfg["plan_fill_bars"]), hold_for=int(cfg["plan_hold_bars"]),
+        )
+        outcomes.append(result.outcome)
+        won = result.outcome == "Target hit" or (
+            result.outcome == "Timed out" and result.exit_px is not None
+            and (result.exit_px - row.entry) * (1 if row.side == "long" else -1) > 0
+        )
+        lost = result.outcome == "Stopped out" or (result.outcome == "Timed out" and not won)
+        if not (won or lost):
+            verdicts.append("Too early to tell" if result.outcome in ("Open", "No data") else "Never triggered")
+        elif row.decision == "take":
+            verdicts.append("✅ Good take" if won else "❌ Taking lost")
+        else:
+            verdicts.append("✅ Good pass" if lost else "❌ Missed a winner")
+    return frame.assign(outcome=outcomes, hindsight=verdicts)

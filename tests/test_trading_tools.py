@@ -1,0 +1,380 @@
+"""Track record, evidence ranking, safety flags, risk layer, alerts and intraday prices."""
+
+import contextlib
+import tempfile
+import unittest
+from datetime import date, datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+import alerts
+import combined_rankings
+import earnings
+import edge_store
+import evidence
+import idea_tracker
+import market_data
+import medallion
+import risk
+import safety
+import scorecard
+import stocktwits_store
+
+
+def daily(symbol, closes, start="2026-12-01", opens=None, highs=None, lows=None, volume=1_000_000):
+    days = pd.bdate_range(start, periods=len(closes)).strftime("%Y-%m-%d")
+    return pd.DataFrame({
+        "symbol": symbol, "bar_date": days,
+        "open": opens or closes, "high": highs or [c * 1.01 for c in closes],
+        "low": lows or [c * 0.99 for c in closes], "close": closes, "volume": volume,
+    })
+
+
+class TempDb(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "tools.db"
+        with contextlib.closing(medallion.connect(self.path)) as db:
+            medallion.init_schema(db)
+            stocktwits_store.ensure_schema(db)
+            combined_rankings.ensure_schema(db)
+            market_data.ensure_schema(db)
+            edge_store.ensure_schema(db)
+
+    def add_bars(self, frame):
+        with contextlib.closing(medallion.connect(self.path)) as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO price_bars VALUES (?,?,?,?,?,?,?)",
+                frame[market_data.BAR_COLUMNS].itertuples(index=False, name=None),
+            )
+            db.commit()
+
+
+class IntradayAndLiquidityTests(TempDb):
+    def test_parse_intraday_keys_bars_by_utc_time_and_skips_gaps(self):
+        payload = {"chart": {"result": [{"timestamp": [1796832000, 1796832300, 1796832600], "indicators": {"quote": [
+            {"open": [10, 11, None], "high": [10.5, 11.5, None], "low": [9.5, 10.5, None],
+             "close": [10.2, 11.2, None], "volume": [100, 200, None]}]}}]}}
+        frame = market_data.parse_intraday(payload)
+        self.assertEqual(len(frame), 2)
+        self.assertTrue(frame["ts"].iloc[0].endswith("+00:00"))
+
+    def test_refresh_intraday_caches_and_skips_fresh_symbols(self):
+        bars = pd.DataFrame({"ts": ["2026-12-08T15:00+00:00"], "open": [1.0], "high": [1.0], "low": [1.0],
+                             "close": [1.0], "volume": [1.0]})
+        calls = []
+
+        def fetch(symbol, interval, timeout):
+            calls.append(symbol)
+            if symbol == "BAD":
+                raise market_data.MarketDataError("symbol not found")
+            return bars
+
+        first = market_data.refresh_intraday(self.path, ["AAA", "BAD"], fetch=fetch, now=1000.0)
+        self.assertEqual((first["fetched"], list(first["failed"])), (1, ["BAD"]))
+        second = market_data.refresh_intraday(self.path, ["AAA", "BAD"], fetch=fetch, now=1060.0)
+        self.assertEqual(second["skipped"], 2)  # fresh, and a failure waits an hour before retrying
+        self.assertEqual(len(market_data.load_intraday(self.path, ["AAA"])), 1)
+
+    def test_liquidity_uses_recent_dollar_volume(self):
+        liq = market_data.liquidity(daily("A", [2.0] * 25, volume=1000))
+        self.assertEqual((liq["close"], liq["avg_dollar_volume"]), (2.0, 2000.0))
+        self.assertIsNone(market_data.liquidity(pd.DataFrame())["close"])
+
+
+class EntryTimingTests(unittest.TestCase):
+    def test_market_hours_are_new_york_time_even_with_chicago_days(self):
+        with patch.object(medallion.settings, "market_timezone", return_value="America/Chicago"):
+            # 14:45 UTC = 9:45 New York (session open) but 8:45 Chicago.
+            self.assertEqual(scorecard.entry_timing("2026-12-08T14:45:00Z", "2026-12-08"), ("2026-12-08", "close"))
+            # 14:15 UTC = 9:15 New York: before the bell, so the day's open.
+            self.assertEqual(scorecard.entry_timing("2026-12-08T14:15:00Z", "2026-12-08"), ("2026-12-08", "open"))
+
+
+class EarningsTests(TempDb):
+    def test_refresh_caches_days_and_upcoming_finds_the_first_report(self):
+        seen = []
+
+        def fetch(day):
+            seen.append(day)
+            return [("AAPL", "after close")] if day == "2026-12-10" else []
+
+        summary = earnings.refresh(self.path, date(2026, 12, 8), days=4, fetch=fetch, now=0.0)
+        self.assertEqual(summary["fetched"], 4)  # Tue-Fri; the weekend is skipped
+        self.assertEqual(earnings.upcoming(self.path, ["AAPL", "MSFT"], date(2026, 12, 8), 14), {"AAPL": "2026-12-10"})
+        earnings.refresh(self.path, date(2026, 12, 8), days=4, fetch=fetch, now=60.0)
+        self.assertEqual(len(seen), 4)  # cached for 12 hours
+
+
+class SafetyTests(TempDb):
+    def test_liquidity_flags(self):
+        flags = safety.liquidity_flags({"close": 2.5, "avg_dollar_volume": 1e6})
+        self.assertTrue(flags[0].startswith("Penny stock"))
+        self.assertTrue(flags[1].startswith("Thinly traded"))
+        self.assertEqual(safety.liquidity_flags({"close": 50.0, "avg_dollar_volume": 1e9}), [])
+        self.assertEqual(safety.liquidity_flags({"close": None, "avg_dollar_volume": None}), [])  # unknown is not illiquid
+
+    def test_bursts_only_count_as_hype_on_thin_stocks_or_new_authors(self):
+        burst = safety.Burst(calls=9, authors=6, new_authors=None)
+        self.assertIsNone(burst.flag(5e9, 3))           # mega-cap news flow
+        self.assertIsNone(burst.flag(2e8, 3))           # normal stock, authors unknown
+        self.assertIn("thinly traded", burst.flag(1e7, 3))
+        self.assertIn("4 of 6 authors new", safety.Burst(9, 6, 4).flag(2e8, 3))
+        self.assertIsNone(safety.Burst(9, 6, 4).flag(5e9, 3))
+
+    def test_flag_frame_marks_earnings_stale_and_counts_serious_flags(self):
+        self.add_bars(daily("AAA", [100.0] * 25, start="2026-11-03", volume=1e6))
+        with contextlib.closing(medallion.connect(self.path)) as db:
+            earnings.ensure_schema(db)
+            db.execute("INSERT INTO earnings_calendar VALUES ('2026-12-10','AAA','after close')")
+            db.commit()
+        frame = pd.DataFrame([
+            {"ticker": "$AAA", "direction": "long", "entry": "90", "target": "95", "stop": "85"},
+            {"ticker": "ZZZ", "direction": "long", "entry": "10", "target": "12", "stop": "9"},
+        ])
+        out = safety.flag_frame(self.path, frame, today=date(2026, 12, 8), hype={})
+        self.assertIn("Earnings 2026-12-10", out["safety_flags"][0])
+        self.assertIn("Stale: target already hit", out["safety_flags"][0])
+        self.assertEqual(out["flag_count"][0], 2)
+        self.assertEqual((out["safety_flags"][1], out["flag_count"][1]), ("", 0))  # no prices: no guesses
+
+
+class EvidenceTests(unittest.TestCase):
+    def outcomes(self, effect_in_newer):
+        rng = np.random.default_rng(1)
+        rows = []
+        for i in range(200):
+            bucket = "a" if i % 2 else "b"
+            newer = i >= 140
+            lift = (2.0 if bucket == "a" else -2.0) * (1 if not newer else effect_in_newer)
+            rows.append({"call_date": f"2026-{1 + i // 28:02d}-{1 + i % 28:02d}", "plan": bucket,
+                         "exc_5d": lift + rng.normal(0, 1)})
+        return pd.DataFrame(rows)
+
+    def test_walk_forward_keeps_effects_that_repeat_and_drops_ones_that_flip(self):
+        held = evidence.walk_forward(self.outcomes(1), "exc_5d", oos_fraction=0.3, min_calls=20, k=20)
+        self.assertTrue(held.set_index("bucket").loc["a", "holds"])
+        self.assertGreater(held.set_index("bucket").loc["a", "effect_pct"], 0)
+        flipped = evidence.walk_forward(self.outcomes(-1), "exc_5d", oos_fraction=0.3, min_calls=20, k=20)
+        self.assertFalse(flipped["holds"].any())
+        self.assertTrue((flipped["effect_pct"] == 0).all())
+
+    def test_score_blends_shrunk_author_record_and_validated_effects(self):
+        ev = evidence.Evidence(global_mean=0.2, authors={("x", "pro"): (1.2, 40, 1.5)},
+                               effects={("plan", "not reviewed"): 0.3}, verdicts={("x", "pro"): "Follow"})
+        ideas = pd.DataFrame([
+            {"source": "x", "author": "@Pro", "ticker": "AAA", "direction": "long", "message_id": "1",
+             "market_date": "2026-12-08"},
+            {"source": "x", "author": "@new", "ticker": "BBB", "direction": "long", "message_id": "2",
+             "market_date": "2026-12-08"},
+        ])
+        out = evidence.score(ev, ideas)
+        self.assertAlmostEqual(out["evidence"][0], 1.5)  # 1.2 author + 0.3 validated "not reviewed" plan effect
+        self.assertAlmostEqual(out["evidence"][1], 0.5)  # unknown author gets the average
+        self.assertEqual(list(out["author_verdict"]), ["Follow", "Insufficient data"])
+        self.assertIsNone(evidence.score(evidence.Evidence(), ideas)["evidence"][0])  # no history: no evidence
+
+
+class TrackerTests(TempDb):
+    def test_honest_entry_prefers_the_first_five_minute_bar_after_the_post(self):
+        bars = daily("AAA", [100.0, 101.0, 102.0], start="2026-12-07")
+        intra = pd.DataFrame({"ts": ["2026-12-08T15:00+00:00", "2026-12-08T15:05+00:00"],
+                              "open": [100.5, 100.7], "high": [101.0] * 2, "low": [100.0] * 2,
+                              "close": [100.6] * 2, "volume": [1] * 2})
+        price, day, how, _ = idea_tracker.honest_entry(bars, intra, "2026-12-08T15:01:00Z", "2026-12-08")
+        self.assertEqual((price, day, how), (100.7, "2026-12-08", "5m open after post"))
+        price, day, how, _ = idea_tracker.honest_entry(bars, None, "2026-12-08T15:01:00Z", "2026-12-08")
+        self.assertEqual((price, day, how), (101.0, "2026-12-08", "daily close"))
+
+    def test_replay_charges_slippage_and_stop_wins_ties(self):
+        bars = pd.DataFrame({"bar_date": ["2026-12-08", "2026-12-09"], "open": [100, 100], "high": [101, 111],
+                             "low": [99, 100], "close": [100, 110]})
+        hit = idea_tracker.replay(bars, None, "long", 100.0, 110.0, 95.0, "2026-12-08T13:00:00Z", "2026-12-08",
+                                  fill_days=3, hold_days=10, slip=0.001)
+        self.assertEqual(hit["plan_outcome"], "Target hit")
+        self.assertLess(hit["plan_pnl_pct"], 10.0)  # slippage on both sides
+        tie = pd.DataFrame({"bar_date": ["2026-12-08"], "open": [100], "high": [111], "low": [94], "close": [100]})
+        lost = idea_tracker.replay(tie, None, "long", 100.0, 110.0, 95.0, "2026-12-08T13:00:00Z", "2026-12-08",
+                                   fill_days=3, hold_days=10, slip=0.0)
+        self.assertEqual((lost["plan_outcome"], lost["plan_r"]), ("Stopped out", -1.0))
+
+    def test_record_evaluate_and_rank_table_compare_picks_with_the_baseline(self):
+        self.add_bars(daily("SPY", [100.0] * 10))
+        self.add_bars(daily("WIN", [100, 102, 104, 106, 108, 110, 112, 114, 116, 118]))
+        self.add_bars(daily("LOSE", [100, 99, 98, 97, 96, 95, 94, 93, 92, 91]))
+        pool = [
+            {"source": "x", "message_id": "1", "ticker": "WIN", "direction": "long", "entry": "100", "target": "110",
+             "stop": "95", "score": 80, "created_at": "2026-12-01T13:00:00Z", "market_date": "2026-12-01"},
+            {"source": "x", "message_id": "2", "ticker": "LOSE", "direction": "long", "entry": None, "target": None,
+             "stop": None, "score": 60, "created_at": "2026-12-01T13:00:00Z", "market_date": "2026-12-01"},
+            {"source": "x", "message_id": "3", "ticker": "NVDA", "direction": "long", "entry": "120c", "thesis": "buy calls",
+             "score": 90, "created_at": "2026-12-01T13:00:00Z", "market_date": "2026-12-01"},
+        ]
+        idea_tracker.record_job(self.path, "job1", pool, sent={("x", "1"), ("x", "2")}, ranks={("x", "1"): 1})
+        evaluated = idea_tracker.evaluate(self.path, horizons=[1, 5])
+        by_id = evaluated.set_index("message_id")
+        self.assertEqual(by_id.loc["1", "group"], "Top 3")
+        self.assertEqual(by_id.loc["2", "group"], "Sent, not picked")
+        self.assertEqual(by_id.loc["3", "asset_type"], "option")
+        self.assertGreater(by_id.loc["1", "exc_5d"], 0)
+        self.assertLess(by_id.loc["2", "exc_5d"], 0)
+        self.assertEqual(by_id.loc["1", "plan_outcome"], "Target hit")
+        table = idea_tracker.rank_table(evaluated, 5).set_index("group")
+        self.assertEqual(table.loc["Top 3", "hit_rate"], 1.0)
+        self.assertEqual(table.loc[idea_tracker.BASELINE, "ideas"], 2)  # options left out of stock stats
+        self.assertIn("Not enough data", idea_tracker.verdict(table.reset_index()))
+
+    def test_auto_journal_adds_top_picks_with_levels(self):
+        with contextlib.closing(medallion.connect(self.path)) as db:
+            db.execute(
+                "INSERT INTO combined_ranking_items (job_id,rank,source,message_id,ticker,thesis,rationale) "
+                "VALUES ('j',1,'x','1','AAA','t','r')"
+            )
+            db.commit()
+        pool = [{"source": "x", "message_id": "1", "ticker": "AAA", "direction": "long", "entry": "10",
+                 "target": "12", "stop": "9", "url": "https://x.com/a/status/1", "author": "@a"},
+                {"source": "x", "message_id": "2", "ticker": "BBB", "direction": "long", "entry": "10"}]
+        idea_tracker.record_job(self.path, "j", pool, sent={("x", "1"), ("x", "2")}, ranks={("x", "1"): 1, ("x", "2"): 2})
+        self.assertEqual(idea_tracker.auto_journal(self.path, "j", top=3), 1)  # BBB has no stop or target
+        journal = edge_store.journal(self.path)
+        self.assertEqual((journal["ticker"][0], journal["notes"][0]), ("AAA", "auto: Gemini rank 1"))
+
+
+class RiskTests(TempDb):
+    cfg = {"account_size": 10_000, "risk_per_trade_pct": 1.0, "atr_stop_multiple": 2.0, "max_open_positions": 2,
+           "correlation_threshold": 0.7}
+
+    def test_position_size_from_the_post_stop_or_atr(self):
+        size = risk.position_size("long", 50.0, 48.0, None, self.cfg)
+        self.assertEqual((size.shares, size.risk_dollars, size.stop_source), (50, 100.0, "post"))
+        atr = risk.position_size("short", 50.0, None, 2.0, self.cfg)  # stop 2 ATR (2%) above: $2/share
+        self.assertEqual((atr.shares, atr.stop_source, atr.stop_used), (50, "ATR", 52.0))
+        self.assertEqual(risk.position_size("long", 50.0, None, None, self.cfg).shares, 0)
+        self.assertEqual(risk.position_size("long", 50.0, 49.99, None, self.cfg).shares, 200)  # capped at the account
+
+    def test_exposure_warns_on_limits_one_direction_and_correlation(self):
+        trades = pd.DataFrame({"ticker": ["AAA", "BBB", "CCC"], "side": ["long"] * 3, "entry": [10.0] * 3,
+                               "stop": [9.0] * 3, "status": ["open", "watching", "open"]})
+        base = np.cumprod(1 + np.random.default_rng(3).normal(0, 0.02, 40)) * 100
+        bars = pd.concat([daily("AAA", list(base)), daily("BBB", list(base * 1.5)), daily("CCC", list(base[::-1]))])
+        summary = risk.exposure(trades, bars, self.cfg)
+        self.assertEqual((summary["open"], summary["long"]), (3, 3))
+        self.assertIn(("AAA", "BBB", 1.0), summary["pairs"])
+        joined = " ".join(summary["warnings"])
+        self.assertIn("above your limit of 2", joined)
+        self.assertIn("All 3 trades are long", joined)
+        self.assertIn("same bet", joined)
+
+    def test_checklist_and_decisions_are_replayed_in_hindsight(self):
+        row = pd.Series({"direction": "long", "entry": "100", "target": "110", "stop": "95", "price": 99.8, "atr_pct": 2.0})
+        checks = dict(risk.checklist(row, regime={"dist_sma50_pct": 3.0}, flags="", author_verdict="Fade"))
+        self.assertTrue(checks["Entry, stop and target are all stated"])
+        self.assertTrue(checks["Trade is with the market trend (SPY vs 50-day)"])
+        self.assertFalse(checks["Author's record is not 'Fade'"])
+        risk.log_decision(self.path, decision="take", ticker="AAA", side="long", entry=100, target=110, stop=95,
+                          shares=20, checks=list(checks.items()), reason="clean setup")
+        risk.log_decision(self.path, decision="pass", ticker="AAA", side="long", entry=100, target=110, stop=95,
+                          shares=20, checks=[])
+        self.assertEqual(len(edge_store.journal(self.path)), 1)  # only the take is journaled
+        decided = risk.decisions(self.path).assign(created_at="2026-12-01T00:00:00+00:00")
+        bars = daily("AAA", [100, 105, 111], highs=[101, 106, 112], lows=[99, 104, 110])
+        reviewed = risk.review_decisions(decided, bars).set_index("decision")
+        self.assertEqual(reviewed.loc["take", "hindsight"], "✅ Good take")
+        self.assertEqual(reviewed.loc["pass", "hindsight"], "❌ Missed a winner")
+
+
+class AlertTests(TempDb):
+    def seed(self):
+        with contextlib.closing(medallion.connect(self.path)) as db:
+            db.execute("INSERT INTO combined_ranking_jobs (job_id,created_at,model,x_count,st_count,status) "
+                       "VALUES ('j','2026-12-08T15:00:00+00:00','m',2,0,'completed')")
+            db.executemany(
+                "INSERT INTO combined_ranking_items (job_id,rank,source,message_id,ticker,direction,entry,target,stop,"
+                "author,rationale) VALUES ('j',?,'x',?,?,'long',?,?,?,?, 'r')",
+                [(1, "1", "GOOD", "100", "110", "95", "@pro"),
+                 (2, "2", "RAN", "100", "110", "95", "@pro"),      # price already past the entry
+                 (3, "3", "FADE", "100", "110", "95", "@bad"),      # author with a losing record
+                 (4, "4", "OPT", "5 calls", None, None, "@pro")],  # options / no plan
+            )
+            db.commit()
+        for symbol, price in (("GOOD", 99.0), ("RAN", 104.0), ("FADE", 99.0)):
+            self.add_bars(daily(symbol, [price] * 25, start="2026-11-03", volume=1e6))
+
+    def test_alerts_only_strong_untriggered_setups_and_never_twice(self):
+        self.seed()
+        ev = evidence.Evidence(authors={("x", "pro"): (1.0, 30, 1.2), ("x", "bad"): (-1.0, 30, -1.5)},
+                               verdicts={("x", "pro"): "Follow", ("x", "bad"): "Fade"})
+        delivered = []
+        channels = {"test": lambda title, body: delivered.append(body) or True}
+        with patch.object(safety, "hype_tickers", return_value={}):
+            first = alerts.send(self.path, ev=ev, channels=channels)
+            second = alerts.send(self.path, ev=ev, channels=channels)
+        self.assertEqual(len(first), 1)
+        self.assertIn("GOOD long", first[0])
+        self.assertIn("stop 95", first[0])
+        self.assertEqual(second, [])
+        self.assertEqual(alerts.recent(self.path)["channels"].tolist(), ["test"])
+
+
+
+class PageTests(TempDb):
+    def seed_ranking(self):
+        with contextlib.closing(medallion.connect(self.path)) as db:
+            db.execute("INSERT INTO combined_ranking_jobs (job_id,created_at,model,x_count,st_count,status) "
+                       "VALUES ('j','2026-12-08T15:00:00+00:00','m',1,0,'completed')")
+            db.execute(
+                "INSERT INTO combined_ranking_items (job_id,rank,source,message_id,ticker,direction,entry,target,stop,"
+                "author,url,thesis,created_at,score,rationale,evidence) VALUES ('j',1,'x','1','AAA','long','100','110','95',"
+                "'@pro','https://x.com/pro/status/1','t','2026-12-01T13:00:00Z',80,'r',0.8)"
+            )
+            db.commit()
+        self.add_bars(daily("AAA", [99.5] * 25, start="2026-11-03", volume=1e6))
+
+    def app(self, page):
+        import os
+
+        from streamlit.testing.v1 import AppTest
+
+        import dashboard
+
+        dashboard.load.clear()
+        env = patch.dict(os.environ, {"DB_PATH": str(self.path)})
+        env.start()
+        self.addCleanup(env.stop)
+        return AppTest.from_file(str(Path(__file__).resolve().parents[1] / page), default_timeout=60)
+
+    def test_track_record_imports_past_rankings_and_shows_the_rank_table(self):
+        self.seed_ranking()
+        at = self.app("edge_pages/track_record_page.py")
+        at.run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        self.assertTrue(any("made before tracking started" in i.value for i in at.info))
+        at.button(key="track_import").click().run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        groups = at.dataframe[0].value["group"].tolist()
+        self.assertEqual(groups[0], "Top 3")
+        self.assertIn(idea_tracker.BASELINE, groups)
+        self.assertIn("Not enough data", at.subheader[0].value)
+
+    def test_setups_take_logs_the_decision_and_journals_it(self):
+        self.seed_ranking()
+        at = self.app("edge_pages/setups_page.py")
+        with patch.object(safety, "hype_tickers", return_value={}):
+            at.run()
+            self.assertEqual(len(at.exception), 0, at.exception)
+            self.assertIn("evidence", at.dataframe[0].value.columns)
+            self.assertGreater(int(at.dataframe[0].value["shares"].iloc[0]), 0)
+            at.text_input(key="setups_reason").input("clean plan")
+            at.button(key="setups_take").click().run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        self.assertTrue(any("in the Journal" in m.value for m in at.success))
+        self.assertEqual(risk.decisions(self.path)["reason"].tolist(), ["clean plan"])
+        self.assertEqual(edge_store.journal(self.path)["ticker"].tolist(), ["AAA"])
+
+
+if __name__ == "__main__":
+    unittest.main()

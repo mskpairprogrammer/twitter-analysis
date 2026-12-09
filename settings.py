@@ -146,9 +146,11 @@ def stocktwits() -> dict[str, Any]:
 PIPELINE_DEFAULTS: dict[str, Any] = {
     "task_name": "TradeIdeasPipeline",
     "interval_minutes": 60,
+    "market_hours_interval_minutes": 15,
     "x_max_posts": 100,
     "x_max_scrolls": 40,
     "x_min_interval_minutes": 120,
+    "x_min_interval_market_minutes": 30,
     "x_visible_login_retry": True,
     "start_ollama": True,
     "gemini_x_limit": 10,
@@ -186,11 +188,66 @@ def edge() -> dict[str, Any]:
         "recent_fraction": 0.4,
         "plan_fill_bars": 3,
         "plan_hold_bars": 10,
+        "intraday_interval": "5m",
+        "intraday_stale_minutes": 30,
+        "slippage_bps": 10,
+        "shrinkage_calls": 20,
+        "return_cap_pct": 15.0,
+        "min_detail_score": 40,
+        "oos_fraction": 0.3,
+        "oos_min_calls": 20,
+        "candidate_pool": 200,
+        "auto_journal_top": 3,
     }
     try:
         return {**defaults, **section("edge")}
     except KeyError:
         return defaults
+
+
+SAFETY_DEFAULTS: dict[str, Any] = {
+    "min_price": 5.0,
+    "min_dollar_volume": 5_000_000,
+    "earnings_lookahead_days": 14,
+    "hype_window_days": 3,
+    "hype_new_author_days": 14,
+    "hype_min_authors": 3,
+}
+RISK_DEFAULTS: dict[str, Any] = {
+    "account_size": 25_000,
+    "risk_per_trade_pct": 1.0,
+    "atr_stop_multiple": 1.5,
+    "max_open_positions": 8,
+    "correlation_threshold": 0.7,
+}
+ALERT_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "windows_toast": True,
+    "min_rank": 10,
+    "require_follow_author": True,
+}
+
+
+def _with_defaults(name: str, defaults: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {**defaults, **section(name)}
+    except KeyError:
+        return dict(defaults)
+
+
+def safety() -> dict[str, Any]:
+    """Penny-stock, liquidity, earnings and hype filters."""
+    return _with_defaults("safety", SAFETY_DEFAULTS)
+
+
+def risk() -> dict[str, Any]:
+    """Position sizing and exposure limits."""
+    return _with_defaults("risk", RISK_DEFAULTS)
+
+
+def alerts() -> dict[str, Any]:
+    """When and how strong-setup alerts are sent."""
+    return _with_defaults("alerts", ALERT_DEFAULTS)
 
 
 def display_timezone() -> str:

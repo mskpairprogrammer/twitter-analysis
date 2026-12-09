@@ -74,10 +74,12 @@ auto_review_days = 7                  # the automatic review covers the most rec
 # reviews -> Gemini combined ranking (auto_pipeline.py, scheduled from Combined > Automation).
 [pipeline]
 task_name = "TradeIdeasPipeline"  # Windows scheduled task name
-interval_minutes = 60             # how often the whole pipeline runs
+interval_minutes = 60             # how often the whole pipeline runs outside US market hours
+market_hours_interval_minutes = 15  # how often it runs Mon-Fri 9:30-16:00 New York time (the task repeats at this rate)
 x_max_posts = 150                 # X scrape limits per run
 x_max_scrolls = 40
 x_min_interval_minutes = 120      # scrape X at most this often, even when the pipeline runs more often
+x_min_interval_market_minutes = 30  # ... and at most this often during market hours
 x_visible_login_retry = true      # if a hidden X login renewal fails, retry once in a visible window
 start_ollama = true               # start `ollama serve` when the local Ollama server isn't running
 gemini_x_limit = 30               # ideas sent to Gemini from X / Stocktwits, and the combined list size
@@ -103,6 +105,42 @@ cluster_days = 5                # repeat calls by one author on one ticker/direc
 recent_fraction = 0.4           # share of an author's latest calls that must also be profitable to earn Follow
 plan_fill_bars = 3              # a trade plan must fill within this many daily bars or it is "not triggered"
 plan_hold_bars = 10             # a filled plan still unresolved after this many bars is closed at that close
+intraday_interval = "5m"        # intraday bars used for honest entries and the first days of a plan (Yahoo keeps 60 days)
+intraday_stale_minutes = 30     # cached intraday bars younger than this are not re-downloaded
+slippage_bps = 10               # cost charged on each side of a paper trade (0.10%)
+shrinkage_calls = 20            # an author's record is blended with the average as if they had this many average calls
+return_cap_pct = 15.0           # one call's return is capped at +/- this % when measuring authors and signals
+min_detail_score = 40           # ideas below this setup-detail score are never sent to Gemini (detail is a gate, not the rank)
+oos_fraction = 0.3              # newest share of calls held back to check that a Signal-lab effect holds up
+oos_min_calls = 20              # calls a bucket needs in both halves before its effect counts
+candidate_pool = 200            # reviewed ideas per source considered before picking the ones sent to Gemini
+auto_journal_top = 3            # top-ranked picks with full levels added to the Journal automatically (0 = off)
+
+# Safety filters: flagged ideas are pushed down the ranking, never sent as alerts.
+[safety]
+min_price = 5.0                 # below this the ticker is flagged as a penny stock
+min_dollar_volume = 5000000     # 20-day average daily $ volume below this is flagged as thinly traded
+earnings_lookahead_days = 14    # flag earnings dates within this many days (covers the plan hold)
+hype_window_days = 3            # mention burst window for the coordinated-hype check
+hype_new_author_days = 14       # an author first seen this recently counts as "new"
+hype_min_authors = 3
+
+# Position sizing and exposure (Setups and Journal pages).
+[risk]
+account_size = 25000            # paper account size in $
+risk_per_trade_pct = 1.0        # % of the account lost if the stop is hit
+atr_stop_multiple = 1.5         # stop distance used when a post gives no stop
+max_open_positions = 8
+correlation_threshold = 0.7     # 60-day return correlation above this counts as the same bet
+
+# Alerts when a strong setup appears (sent by the pipeline after each ranking).
+[alerts]
+enabled = true
+windows_toast = true            # pop-up on this PC
+min_rank = 10                   # only ideas ranked this high or better
+require_follow_author = true    # only authors whose measured record is positive
+# Optional: email (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ALERT_EMAIL_TO in .env)
+# Optional: phone push via ntfy.sh (ALERT_NTFY_TOPIC in .env). The alert text then leaves this PC.
 
 # Defaults for the Admin page's "Run now" form.
 [adhoc]

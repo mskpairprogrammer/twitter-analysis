@@ -73,7 +73,9 @@ class PipelineTests(TempDb):
             auto_pipeline, "run_x_scrape", side_effect=scrape or (lambda *a, **k: "4 new posts")
         ), patch.object(stocktwits_auto, "run_pipeline", return_value=st_result) as st_run, patch.object(
             auto_pipeline, "run_review", side_effect=fake_review
-        ), patch.object(auto_pipeline, "run_gemini", side_effect=fake_gemini):
+        ), patch.object(auto_pipeline, "run_gemini", side_effect=fake_gemini), patch.object(
+            auto_pipeline, "run_prices", return_value="prices"
+        ), patch.object(auto_pipeline, "run_alerts", return_value="0 new alerts"):
             result = auto_pipeline.run_pipeline(self.path, sleep=lambda _s: None, log=logs.append, **kwargs)
         return result, logs, gemini_calls, review_calls, st_run
 
@@ -143,12 +145,32 @@ class SavedWindowTests(TempDb):
 
 class XScrapeTests(TempDb):
     def test_skips_when_x_was_scraped_recently(self):
+        # 15:00 UTC is 10:00 in New York: market hours, so the shorter market gap applies.
         now = datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc)
-        self.add_run((now - timedelta(minutes=30)).isoformat())
+        self.add_run((now - timedelta(minutes=20)).isoformat())
         runner = MagicMock()
         with self.assertRaises(auto_pipeline.Skipped):
             auto_pipeline.run_x_scrape(self.path, cfg(), runner=runner, now=lambda: now)
         runner.assert_not_called()
+
+    def test_scrapes_more_often_during_market_hours(self):
+        market = datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc)   # Tue 10:00 New York
+        evening = datetime(2026, 12, 8, 23, 0, tzinfo=timezone.utc)  # Tue 18:00 New York
+        self.assertTrue(auto_pipeline.market_open(market))
+        self.assertFalse(auto_pipeline.market_open(evening))
+        self.assertFalse(auto_pipeline.market_open(datetime(2026, 12, 12, 15, 0, tzinfo=timezone.utc)))  # Saturday
+        self.add_run((evening - timedelta(minutes=45)).isoformat())
+        with self.assertRaises(auto_pipeline.Skipped):  # 45 min < 120 min off-hours gap
+            auto_pipeline.run_x_scrape(self.path, cfg(), runner=MagicMock(), now=lambda: evening)
+
+    def test_scheduled_runs_are_due_every_time_in_market_hours_only(self):
+        market = datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc)
+        evening = datetime(2026, 12, 8, 23, 0, tzinfo=timezone.utc)
+        recent = {"started_at": (evening - timedelta(minutes=15)).isoformat()}
+        self.assertTrue(auto_pipeline.is_due(cfg(), recent, market))
+        self.assertFalse(auto_pipeline.is_due(cfg(), recent, evening))
+        self.assertTrue(auto_pipeline.is_due(cfg(), {"started_at": (evening - timedelta(minutes=59)).isoformat()}, evening))
+        self.assertTrue(auto_pipeline.is_due(cfg(), None, evening))
 
     def test_scrapes_and_reports_the_new_run(self):
         now = datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc)

@@ -63,7 +63,7 @@ needs no clicks after the one-time setup below.
 
 ```mermaid
 flowchart TD
-    S([⏱️ Scheduled run<br/>every 60 min]) --> O{Ollama running?}
+    S([⏱️ Scheduled run<br/>every 15 min in market hours,<br/>hourly otherwise]) --> O{Ollama running?}
     O -- no --> OS[Start ollama serve] --> XS
     O -- yes --> XS
     XS{X scraped in the<br/>last 2 hours?}
@@ -76,12 +76,16 @@ flowchart TD
     STS -- no --> SR[Auto renew from<br/>saved Chrome session] --> SY
     STS -- yes --> SY[Sync + classify Stocktwits posts]
     SY --> RV[Review X and Stocktwits ideas<br/>for the period chosen in the app]
-    RV --> N{Anything new<br/>reviewed?}
-    N -- yes --> GM[✨ Gemini combined ranking]
-    N -- no --> D
-    GM --> D([✅ Done · results in<br/>Combined › Automation])
+    RV --> PR[💲 Prices, 5-min bars,<br/>earnings dates]
+    PR --> N{Anything new<br/>reviewed?}
+    N -- yes --> EV[Order candidates by evidence,<br/>flag unsafe ones]
+    EV --> GM[✨ Gemini combined ranking<br/>+ record the pool for the track record]
+    N -- no --> AL
+    GM --> AL[🔔 Alert strong setups<br/>not yet triggered]
+    AL --> D([✅ Done · results in<br/>Combined › Automation])
 ```
 
+- During US market hours (9:30–16:00 New York) it runs every 15 minutes and scrapes X every 30. Otherwise it runs hourly.
 - A step that fails does not stop the steps after it.
 - The review window is the **date period selected in the app** (for example "Last 7 days"). It is shared by every page.
 - Sign-ins renew themselves. The tool **never types a password or solves a CAPTCHA**. If Google asks for one, that step reports it and you sign in again once.
@@ -131,7 +135,32 @@ shared date panel** that every page uses.
 | | Author scorecard | Backtests showing which authors' calls actually worked |
 | | Signal lab | Tests which features predict future returns |
 | | Confluence | Tickers where several people agree |
-| | Journal | Paper-trade log with P&L |
+| | Journal | Paper trades, exposure and correlation warnings, and your take/pass decisions in hindsight |
+| | Track record | Whether the top-ranked ideas actually beat a random idea from the same feed |
+
+---
+
+## How ideas are ranked, and checked before you trade
+
+```mermaid
+flowchart LR
+    P[Reviewed ideas] --> G1{Detail score ≥ 40?}
+    G1 -- no --> X1[dropped]
+    G1 -- yes --> E[Evidence score<br/>author's record vs SPY, shrunk<br/>+ signals that held up on newer data]
+    E --> F[Safety flags<br/>penny · thin volume · earnings ·<br/>stale · possible hype]
+    F --> GM[Gemini picks the final list]
+    GM --> T[📈 Track record<br/>picks vs a random idea]
+    GM --> S[🎯 Setups<br/>size · checklist · take / pass]
+    S --> J[📓 Journal<br/>exposure · hindsight]
+```
+
+- **Evidence, not detail.** Ideas are ordered by measured history. That means the author's average return vs SPY, shrunk toward the average when they have few calls. Signal-lab effects count only if they also held up on the newest 30% of calls. Setup detail is only a minimum bar.
+- **Honest outcomes.** The entry is the first 5-minute bar after the post. Slippage is charged on both sides, and results are measured against SPY. Options ideas are counted separately.
+- **Prove it first.** **Edge › Track record** shows whether the top picks beat a random reviewed idea. Until they do, treat the ranking as a reading list.
+- **Risk.** Position size comes from your `[risk]` account size and the post's stop (or 1.5×ATR). The Journal warns about too many trades, all-one-direction books and correlated positions.
+- **Alerts** go to a Windows pop-up on this PC. Optionally they also go to email (SMTP settings in `.env`) or your phone via ntfy.sh (`ALERT_NTFY_TOPIC`). An alert fires once, for a top-10 idea from a proven author with a full plan, no flags, and price still at or before the entry.
+
+Tune all of it in `config.toml`: `[edge]`, `[safety]`, `[risk]`, `[alerts]`.
 
 ---
 
@@ -162,6 +191,10 @@ x_trade_scraper.py      → X scraper           x_login.py          → X auto r
 stocktwits_client.py    → Stocktwits API      stocktwits_browser.py → Stocktwits auto sign-in
 extractors.py           → LLM providers (Ollama, Gemini, OpenAI, Claude)
 auto_pipeline.py        → the scheduled end-to-end run
+evidence.py, safety.py  → evidence ranking and safety flags
+idea_tracker.py         → track record of every ranking
+risk.py, alerts.py      → position sizing, exposure, decisions; strong-setup alerts
+earnings.py             → upcoming earnings dates (Nasdaq calendar)
 combined_rankings.py    → Gemini combined ranking
 date_window.py          → the shared date panel
 feed_ui.py              → layout shared by the X and Stocktwits feeds

@@ -29,6 +29,22 @@ CREATE TABLE IF NOT EXISTS price_bars (
     volume   REAL,
     PRIMARY KEY (symbol, bar_date)
 );
+CREATE TABLE IF NOT EXISTS price_bars_intraday (
+    symbol TEXT NOT NULL,
+    ts     TEXT NOT NULL,          -- bar start, UTC ISO-8601
+    open   REAL,
+    high   REAL,
+    low    REAL,
+    close  REAL NOT NULL,
+    volume REAL,
+    PRIMARY KEY (symbol, ts)
+);
+CREATE TABLE IF NOT EXISTS price_intraday_fetches (
+    symbol     TEXT PRIMARY KEY,
+    fetched_at REAL NOT NULL,
+    status     TEXT NOT NULL,
+    error      TEXT
+);
 CREATE TABLE IF NOT EXISTS price_bar_fetches (
     symbol     TEXT PRIMARY KEY,
     fetched_at REAL NOT NULL,
@@ -49,9 +65,10 @@ class MarketDataError(RuntimeError):
 
 def ensure_schema(database) -> None:
     exists = database.execute(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('price_bars','price_bar_fetches')"
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
+        "('price_bars','price_bar_fetches','price_bars_intraday','price_intraday_fetches')"
     ).fetchone()[0]
-    if exists == 2:
+    if exists == 4:
         return
     database.executescript(_SCHEMA)
     database.commit()
@@ -342,3 +359,141 @@ def technicals(bars: pd.DataFrame) -> dict[str, float | None]:
             out[f"sma{window}"] = average
             out[f"dist_sma{window}_pct"] = (last / average - 1) * 100 if average else None
     return out
+
+
+# ------------------------------------------------------------------ intraday bars
+
+INTRADAY_COLUMNS = ["symbol", "ts", "open", "high", "low", "close", "volume"]
+# Yahoo serves 1m bars for ~7 days and 2m-30m bars for ~60 days.
+_INTRADAY_RANGE = {"1m": "7d", "2m": "60d", "5m": "60d", "15m": "60d", "30m": "60d"}
+
+
+def parse_intraday(payload: dict[str, Any]) -> pd.DataFrame:
+    """Yahoo chart JSON at a minute interval -> bars keyed by their UTC start time."""
+    chart = (payload or {}).get("chart") or {}
+    if chart.get("error"):
+        raise MarketDataError(str(chart["error"].get("description") or chart["error"]))
+    results = chart.get("result") or []
+    if not results:
+        raise MarketDataError("no data returned")
+    result = results[0]
+    stamps = result.get("timestamp") or []
+    quote = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+    rows = []
+    for position, stamp in enumerate(stamps):
+        values = [((quote.get(n) or [None] * (position + 1)) + [None])[position] for n in ("open", "high", "low", "close", "volume")]
+        if values[3] is None or pd.isna(values[3]):
+            continue
+        when = datetime.fromtimestamp(int(stamp), tz=timezone.utc).isoformat(timespec="minutes")
+        rows.append((when, *values))
+    frame = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
+    return frame.drop_duplicates("ts", keep="last").sort_values("ts").reset_index(drop=True)
+
+
+def fetch_intraday(symbol: str, interval: str = "5m", timeout: float = 8.0, *, session: Any = None) -> pd.DataFrame:
+    import requests
+
+    http = session if session is not None else requests
+    try:
+        response = http.get(
+            _YAHOO_URL.format(symbol=yahoo_symbol(symbol)),
+            params={"range": _INTRADAY_RANGE.get(interval, "60d"), "interval": interval, "includePrePost": "false"},
+            headers={"User-Agent": "Mozilla/5.0 (x_trade_scraper)"},
+            timeout=timeout,
+        )
+    except requests.RequestException as error:
+        raise MarketDataError(f"network error: {error}") from error
+    if response.status_code != 200:
+        raise MarketDataError("symbol not found" if response.status_code == 404 else f"HTTP {response.status_code}")
+    try:
+        return parse_intraday(response.json())
+    except ValueError as error:
+        raise MarketDataError(f"invalid response: {error}") from error
+
+
+def refresh_intraday(
+    path: Path,
+    symbols,
+    *,
+    fetch: Callable[..., pd.DataFrame] = fetch_intraday,
+    now: float | None = None,
+    max_symbols: int | None = None,
+) -> dict[str, Any]:
+    """Download minute bars for symbols whose intraday cache is stale (best effort, never raises)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    cfg = settings.edge()
+    interval = str(cfg["intraday_interval"])
+    stale = float(cfg["intraday_stale_minutes"]) * 60
+    cap = int(cfg["max_symbols_per_refresh"] if max_symbols is None else max_symbols)
+    now = time.time() if now is None else now
+    wanted = normalize_symbols(symbols)
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        known = {r[0]: (r[1], r[2]) for r in db.execute("SELECT symbol, fetched_at, status FROM price_intraday_fetches")}
+    todo = []
+    for symbol in wanted:
+        fetched_at, state = known.get(symbol, (float("-inf"), "none"))  # never fetched: always due
+        limit = stale if state == "ok" else _FAILED_RETRY_SECONDS
+        if now - fetched_at >= limit:
+            todo.append(symbol)
+    summary: dict[str, Any] = {"fetched": 0, "skipped": len(wanted) - len(todo), "failed": {}}
+    timeout = float(cfg["request_timeout_s"])
+
+    def one(symbol: str) -> tuple[str, pd.DataFrame | None, str | None]:
+        try:
+            return symbol, fetch(symbol, interval, timeout), None
+        except MarketDataError as error:
+            return symbol, None, str(error)
+
+    with ThreadPoolExecutor(max_workers=max(1, min(int(cfg["download_workers"]), len(todo) or 1))) as pool:
+        results = list(pool.map(one, todo[:cap]))
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        for symbol, bars, error in results:
+            if error is not None:
+                summary["failed"][symbol] = error
+                db.execute("INSERT OR REPLACE INTO price_intraday_fetches VALUES (?,?,?,?)", (symbol, now, "error", error))
+                continue
+            db.executemany(
+                "INSERT OR REPLACE INTO price_bars_intraday (symbol,ts,open,high,low,close,volume) VALUES (?,?,?,?,?,?,?)",
+                [(symbol, r.ts, r.open, r.high, r.low, r.close, r.volume) for r in bars.itertuples(index=False)],
+            )
+            db.execute("INSERT OR REPLACE INTO price_intraday_fetches VALUES (?,?,?,NULL)", (symbol, now, "ok"))
+            summary["fetched"] += 1
+        db.commit()
+    return summary
+
+
+def load_intraday(path: Path, symbols=None, since: str | None = None) -> pd.DataFrame:
+    """Cached minute bars, oldest first per symbol (``ts`` is a UTC ISO string)."""
+    wanted = normalize_symbols(symbols) if symbols is not None else None
+    if wanted is not None and not wanted:
+        return pd.DataFrame(columns=INTRADAY_COLUMNS)
+    clauses, params = [], []
+    if wanted is not None:
+        clauses.append(f"symbol IN ({','.join('?' for _ in wanted)})")
+        params.extend(wanted)
+    if since:
+        clauses.append("ts >= ?")
+        params.append(since)
+    where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        return pd.read_sql_query(
+            f"SELECT {', '.join(INTRADAY_COLUMNS)} FROM price_bars_intraday {where}ORDER BY symbol, ts", db, params=params
+        )
+
+
+def liquidity(bars: pd.DataFrame, days: int = 20) -> dict[str, float | None]:
+    """Last close and the average daily volume / dollar volume over the last `days` bars."""
+    if bars is None or bars.empty:
+        return {"close": None, "avg_volume": None, "avg_dollar_volume": None}
+    frame = bars.sort_values("bar_date").tail(days)
+    volume = frame["volume"].astype(float)
+    dollars = (frame["close"].astype(float) * volume).dropna()
+    return {
+        "close": float(frame["close"].iloc[-1]),
+        "avg_volume": float(volume.mean()) if volume.notna().any() else None,
+        "avg_dollar_volume": float(dollars.mean()) if not dollars.empty else None,
+    }

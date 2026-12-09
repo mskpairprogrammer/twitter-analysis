@@ -299,12 +299,19 @@ def _render_consolidated_results(
         "combined_top_ideas",
         _with_mixed_author_links(frame),
         caption=(
-            "Combined ranking chosen by Gemini across both sources. Fields are model-selected "
-            "quotes; verify the original post before acting."
+            "Combined ranking chosen by Gemini across both sources, ordered by **evidence**: the expected "
+            "return vs SPY measured from the author's past calls and signals that held up out of sample. "
+            "Setup detail is only a minimum bar. Fields are model-selected quotes; verify the original post "
+            "before acting. See **Edge › Track record** for whether the ranking has beaten a random pick."
         ),
         column_config={
             "author": _COMBINED_AUTHOR_LINK,
             "url": st.column_config.LinkColumn("post", display_text="open"),
+            "evidence": st.column_config.NumberColumn(
+                "evidence", format="%+.2f%%",
+                help="Expected 5-day return vs SPY from measured history (author record + validated signals).",
+            ),
+            "safety_flags": st.column_config.TextColumn("flags", help="Penny stock, thin volume, earnings, stale, hype."),
         },
     )
     return frame

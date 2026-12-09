@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
+
 import streamlit as st
 
 import admin_ops
 import analytics
+import alerts
 import auto_pipeline
 import date_window
 import extractors
@@ -90,13 +93,18 @@ def schedule_section(cfg: dict) -> None:
         st.info("No scheduled task yet. Pick an interval and click **Save schedule**.")
 
     interval = st.number_input(
-        "Run every (minutes)",
+        "Run every, during market hours (minutes)",
         min_value=admin_ops.MIN_INTERVAL_MINUTES,
         max_value=admin_ops.MAX_INTERVAL_MINUTES,
-        value=int(schedule.get("interval_minutes") or cfg["interval_minutes"]),
-        step=15,
+        value=int(schedule.get("interval_minutes") or cfg["market_hours_interval_minutes"]),
+        step=5,
         key="pipeline_interval",
-        help=f"X is scraped at most every {int(cfg['x_min_interval_minutes'])} min, whatever this is.",
+        help=(
+            f"Mon-Fri 9:30-16:00 New York time. Outside those hours it runs every "
+            f"{int(cfg['interval_minutes'])} min ([pipeline] interval_minutes). X is scraped at most every "
+            f"{int(cfg['x_min_interval_market_minutes'])} min in market hours and "
+            f"{int(cfg['x_min_interval_minutes'])} min otherwise."
+        ),
     )
     save_col, toggle_col, delete_col, run_col, _ = st.columns([1.2, 1.2, 1.2, 1.5, 2])
     try:
@@ -129,6 +137,35 @@ def schedule_section(cfg: dict) -> None:
     st.caption("Log: `logs/pipeline.log` (X scrape: `logs/scrape.log`) · CLI: `python auto_pipeline.py`")
 
 
+def alerts_section(path) -> None:
+    st.markdown("#### Alerts")
+    cfg = settings.alerts()
+    channels = []
+    if cfg["windows_toast"]:
+        channels.append("Windows pop-up")
+    if os.environ.get("SMTP_HOST") and os.environ.get("ALERT_EMAIL_TO"):
+        channels.append("email")
+    if os.environ.get("ALERT_NTFY_TOPIC"):
+        channels.append("phone (ntfy.sh)")
+    if not cfg["enabled"]:
+        st.info("Alerts are off (`[alerts] enabled = false` in config.toml).")
+    else:
+        st.caption(
+            f"After each ranking, ideas ranked ≤ {int(cfg['min_rank'])} with a full plan, "
+            f"{'a proven author, ' if cfg['require_follow_author'] else ''}no safety flags and price still at or "
+            f"before the entry are sent once via: **{', '.join(channels) or 'nothing configured'}**. "
+            "Email needs SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD and ALERT_EMAIL_TO in `.env`; a phone push "
+            "needs ALERT_NTFY_TOPIC (that sends the alert text to ntfy.sh)."
+        )
+    if st.button("Send a test alert", key="alerts_test"):
+        ok = [name for name, send in (("Windows pop-up", alerts.windows_toast), ("email", alerts.email),
+                                      ("phone", alerts.ntfy)) if send("Trading ideas: test alert", "Alerts are working.")]
+        (st.success if ok else st.warning)(f"Delivered via: {', '.join(ok)}" if ok else "No channel delivered it.")
+    recent = alerts.recent(path, 20)
+    if not recent.empty:
+        st.dataframe(recent, hide_index=True, width="stretch")
+
+
 def main() -> None:
     if not st.session_state.get("_app_shell"):
         st.set_page_config(page_title="Automation", page_icon="⏱️", layout="wide")
@@ -141,7 +178,8 @@ def main() -> None:
         "One scheduled run does everything, with no clicks: starts Ollama if needed → scrapes and classifies "
         "X → syncs and classifies Stocktwits → reviews both for the period in the sidebar date panel "
         f"(now **{window_label}**) → ranks the best ideas with Gemini (only when something new was "
-        "reviewed). Expired X and Stocktwits sign-ins are renewed from the saved Google sessions; only a "
+        "reviewed) → sends alerts for strong setups. During US market hours it runs at the faster rate below. "
+        "Expired X and Stocktwits sign-ins are renewed from the saved Google sessions; only a "
         "password, 2-step or CAPTCHA prompt needs you, and the step below then says so. Runs while you are "
         "signed in to Windows."
     )
@@ -150,6 +188,8 @@ def main() -> None:
     last_run_section()
     st.divider()
     schedule_section(cfg)
+    st.divider()
+    alerts_section(path)
 
 
 main()

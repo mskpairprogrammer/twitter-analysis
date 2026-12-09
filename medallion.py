@@ -23,6 +23,10 @@ DEFAULT_DB_TIMEOUT = 30.0
 _EMPTY = {"", "null", "none", "n/a", "na", "not specified", "unknown"}
 
 
+# US exchange hours (9:30-16:00) are defined in New York time, whatever timezone days are bucketed in.
+EXCHANGE_TZ = ZoneInfo("America/New_York")
+
+
 def market_tz() -> ZoneInfo:
     """Active market timezone from config.toml (tracks config reloads)."""
     return ZoneInfo(settings.market_timezone())
