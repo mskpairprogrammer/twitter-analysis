@@ -1,4 +1,4 @@
-<img width="2550" height="1347" alt="App screenshot" src="https://github.com/user-attachments/assets/45f55393-8c32-4a11-a19a-87239c80e3ab" />
+
 
 # Trading-idea finder for X and Stocktwits
 
