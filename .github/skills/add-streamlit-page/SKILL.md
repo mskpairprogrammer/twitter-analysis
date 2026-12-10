@@ -1,11 +1,11 @@
 ---
 name: add-streamlit-page
-description: Add or modify a Streamlit page, tab, chart, table, or sidebar filter in the trading-tips app (app.py, dashboard.py, pages/Admin.py, stocktwits_pages/, stocktwits_ui.py). Use when building new UI views, wiring multipage navigation, or writing Streamlit AppTest tests.
+description: Add or modify a Streamlit page, tab, chart, table, or sidebar filter in the trading-tips app (app.py and the pages under trade_ideas/pages/, plus shared helpers in trade_ideas/ui/). Use when building new UI views, wiring multipage navigation, or writing Streamlit AppTest tests.
 ---
 
 # Add or edit a Streamlit page
 
-`app.py` is the multipage shell that switches between **X** (`dashboard.py`, `pages/Admin.py`) and **Stocktwits** (`stocktwits_pages/{feed,pulse,connection}.py`). Pages can also be run directly (`streamlit run dashboard.py`).
+`app.py` is the multipage shell that switches between **X** (`trade_ideas/pages/x/dashboard.py`, `trade_ideas/pages/x/Admin.py`) and **Stocktwits** (`trade_ideas/pages/stocktwits/{feed,pulse,connection}.py`). Pages are run through `streamlit run app.py`, which puts the project folder on the import path.
 
 ## Steps
 

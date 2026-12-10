@@ -14,15 +14,16 @@ from unittest.mock import Mock, patch
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
-import analytics
-import combined_rankings
-import medallion
-import stocktwits_analysis
-import stocktwits_rankings
-import stocktwits_store
-from x_trade_scraper import FeedProcessor, TradeTip, Tweet
+from trade_ideas.core import analytics
+from trade_ideas.combined import combined_rankings
+from trade_ideas.core import medallion
+from trade_ideas.stocktwits import stocktwits_analysis
+from trade_ideas.stocktwits import stocktwits_rankings
+from trade_ideas.stocktwits import stocktwits_store
+from trade_ideas.x.x_trade_scraper import FeedProcessor, TradeTip, Tweet
 
-DASHBOARD = Path(__file__).resolve().parent.parent / "dashboard.py"
+ROOT = Path(__file__).resolve().parent.parent
+DASHBOARD = ROOT / "trade_ideas" / "pages" / "x" / "dashboard.py"
 
 
 def tweet(tweet_id, text="Buy $ABC above 10", posted_at=None):
@@ -258,7 +259,7 @@ class XRankingTests(unittest.TestCase):
                     return stocktwits_rankings.Review(int(number), None, None, None, None, None, None)
 
             def run_worker(db_path, job_id, **kwargs):
-                self.assertEqual(kwargs["script"].name, "x_rankings.py")
+                self.assertEqual(kwargs["module"], "trade_ideas.x.x_rankings")
                 stocktwits_rankings._run(db_path, job_id, source="x")
 
             with patch.object(stocktwits_rankings, "LocalReviewer", Reviewer), patch.object(
@@ -285,7 +286,7 @@ class XRankingTests(unittest.TestCase):
                 add_tip(db, "1", "@a", "ABC", "bullish", "2026-11-27T15:00:00Z")
             (root / "sitecustomize.py").write_text(
                 "from types import SimpleNamespace as N\n"
-                "import extractors\n"
+                "from trade_ideas.core import extractors\n"
                 "class FakeExtractor:\n"
                 "    def __init__(self, model, client=None):\n"
                 "        self.client = N(chat=N(completions=N(parse=self.parse)))\n"
@@ -296,11 +297,11 @@ class XRankingTests(unittest.TestCase):
                 "extractors.OllamaTipExtractor = FakeExtractor\n", encoding="utf-8"
             )
             env = os.environ.copy()
-            env["PYTHONPATH"] = str(root) + os.pathsep + str(DASHBOARD.parent)
+            env["PYTHONPATH"] = str(root) + os.pathsep + str(ROOT)
             env["OLLAMA_BASE_URL"] = "http://localhost:11434/v1"
             result = subprocess.run(
                 [sys.executable, "-c",
-                 "import sys; from pathlib import Path; import stocktwits_rankings; "
+                 "import sys; from pathlib import Path; from trade_ideas.stocktwits import stocktwits_rankings; "
                  "assert stocktwits_rankings.start(Path(sys.argv[1]), '2026-11-27', '2026-11-27', source='x')",
                  str(path)],
                 cwd=DASHBOARD.parent, env=env, capture_output=True, text=True, timeout=30,
@@ -950,6 +951,7 @@ class AnalyticsTests(unittest.TestCase):
     def test_resolve_range(self):
         today = date(2026, 11, 27)
         self.assertEqual(analytics.resolve_range("Today", today), ("2026-11-27", "2026-11-27"))
+        self.assertEqual(analytics.resolve_range("Last 3 days", today), ("2026-11-25", "2026-11-27"))
         self.assertEqual(analytics.resolve_range("Last 7 days", today), ("2026-11-21", "2026-11-27"))
         self.assertEqual(analytics.resolve_range("Last 30 days", today), ("2026-10-29", "2026-11-27"))
         self.assertEqual(analytics.resolve_range("All time", today)[0], "0001-01-01")
@@ -962,7 +964,7 @@ class AnalyticsTests(unittest.TestCase):
     def test_parse_query_params(self):
         today = date(2026, 11, 29)
         earliest = date(2026, 11, 1)
-        self.assertEqual(analytics.parse_query_params({}, today, earliest), ("Last 7 days", None))
+        self.assertEqual(analytics.parse_query_params({}, today, earliest), ("Last 3 days", None))
         self.assertEqual(
             analytics.parse_query_params({"start": "2026-11-27", "end": "2026-11-25"}, today, earliest),
             ("Custom", (date(2026, 11, 25), date(2026, 11, 27))),
@@ -981,7 +983,7 @@ class AnalyticsTests(unittest.TestCase):
         )
         self.assertEqual(
             analytics.parse_query_params({"start": "not-a-date", "period": "unknown"}, today, earliest),
-            ("Last 7 days", None),
+            ("Last 3 days", None),
         )
 
     def daily(self):
@@ -1184,7 +1186,7 @@ class DashboardTests(unittest.TestCase):
 
     def test_parse_bar_selection_and_chart_spec(self):
         from types import SimpleNamespace
-        import dashboard
+        from trade_ideas.pages.x import dashboard
 
         self.assertEqual(dashboard.parse_bar_selection(None), [])
         self.assertEqual(dashboard.parse_bar_selection(SimpleNamespace(selection={})), [])
@@ -1236,7 +1238,7 @@ class DashboardTests(unittest.TestCase):
                 del os.environ["DB_PATH"]
 
     def test_column_order_preferences_persist_and_reset(self):
-        import dashboard
+        from trade_ideas.pages.x import dashboard
 
         with tempfile.TemporaryDirectory() as directory:
             prefs_file = Path(directory) / "prefs.json"

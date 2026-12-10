@@ -93,7 +93,7 @@ A shortcut opens the dashboard in a standalone Chrome/Edge `--app` window (separ
 
 **Other**
 - **REQ-021**: Desktop launcher and shortcut installer (Chrome with Edge fallback, separate `--app` window profile, reuses an already-running server without stopping it on close).
-- **REQ-022**: Model comparison (`compare_models.py`) exports a balanced labeling sheet and reports precision, recall, F1, ticker/sentiment/level accuracy, latency, and pairwise model agreement.
+- **REQ-022**: Model comparison (`trade_ideas/core/compare_models.py`) exports a balanced labeling sheet and reports precision, recall, F1, ticker/sentiment/level accuracy, latency, and pairwise model agreement.
 - **REQ-023**: Non-secret defaults live in `config.toml`; override precedence is CLI flag > environment / `.env` > `config.toml` (whitespace-only env vars fall back to config).
 - **REQ-024**: Secrets, browser sessions, OAuth tokens, databases, preferences, eval sheets, and logs stay out of version control; `README.md` warns that posts go to the configured AI provider and that scraping may breach X's terms.
 

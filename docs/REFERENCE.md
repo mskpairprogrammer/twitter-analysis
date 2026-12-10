@@ -37,12 +37,11 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 playwright install chromium
 copy .env.example .env          # then add at least GEMINI_API_KEY to .env
-python x_trade_scraper.py --login               # one time: log in by hand
-python x_trade_scraper.py --max-posts 50 --headless   # scrape in the background
+python -m trade_ideas.x.x_trade_scraper --login               # one time: log in by hand
+python -m trade_ideas.x.x_trade_scraper --max-posts 50 --headless   # scrape in the background
 streamlit run app.py                            # open http://localhost:8501
 ```
 
-`streamlit run dashboard.py` still opens the X dashboard on its own.
 
 `playwright install chromium` is needed by the test suite. The scraper itself
 uses your installed Google Chrome (see below).
@@ -51,18 +50,18 @@ uses your installed Google Chrome (see below).
 
 | File | Purpose |
 |---|---|
-| `x_trade_scraper.py` | Playwright scraper and command-line entry point |
-| `extractors.py` | LLM providers (OpenAI, Claude, Gemini) and the `TradeTip` schema |
-| `medallion.py` | SQLite schema: bronze, silver, gold views, run log |
-| `config.toml`, `settings.py` | Non-secret settings and the loader |
-| `analytics.py` | Period and aggregation helpers for the dashboard |
-| `app.py`, `dashboard.py`, `pages/Admin.py`, `admin_ops.py` | Streamlit UI (`app.py` is the entrypoint with the X / Stocktwits switch) and the operations behind the Admin page |
-| `stocktwits_client.py`, `stocktwits_store.py`, `stocktwits_ui.py`, `stocktwits_pages/` | Stocktwits over MCP: OAuth client, storage and sync, shared UI helpers, and the Feed / Symbol pulse / Connection pages |
-| `launch_app.py`, `install_shortcut.ps1` | Standalone desktop-app launcher (Chrome/Edge `--app` mode) and Windows shortcut installer |
-| `compare_models.py` | Score LLMs against your own hand labels |
-| `schedule_task.ps1` | Windows Task Scheduler setup |
-| `auto_pipeline.py`, `schedule_pipeline.ps1` | Unattended end-to-end run (X + Stocktwits + reviews + Gemini) and its scheduled task |
-| `x_login.py` | Renews an expired X login from the saved Google sign-in |
+| `trade_ideas/x/x_trade_scraper.py` | Playwright scraper and command-line entry point |
+| `trade_ideas/core/extractors.py` | LLM providers (OpenAI, Claude, Gemini) and the `TradeTip` schema |
+| `trade_ideas/core/medallion.py` | SQLite schema: bronze, silver, gold views, run log |
+| `config.toml`, `trade_ideas/core/settings.py` | Non-secret settings and the loader |
+| `trade_ideas/core/analytics.py` | Period and aggregation helpers for the dashboard |
+| `app.py`, `trade_ideas/pages/x/dashboard.py`, `trade_ideas/pages/x/Admin.py`, `trade_ideas/core/admin_ops.py` | Streamlit UI (`app.py` is the entrypoint with the X / Stocktwits switch) and the operations behind the Admin page |
+| `trade_ideas/stocktwits/stocktwits_client.py`, `trade_ideas/stocktwits/stocktwits_store.py`, `trade_ideas/ui/stocktwits_ui.py`, `trade_ideas/pages/stocktwits/` | Stocktwits over MCP: OAuth client, storage and sync, shared UI helpers, and the Feed / Symbol pulse / Connection pages |
+| `launch_app.py`, `scripts\install_shortcut.ps1` | Standalone desktop-app launcher (Chrome/Edge `--app` mode) and Windows shortcut installer |
+| `trade_ideas/core/compare_models.py` | Score LLMs against your own hand labels |
+| `scripts\schedule_task.ps1` | Windows Task Scheduler setup |
+| `trade_ideas/combined/auto_pipeline.py`, `scripts\schedule_pipeline.ps1` | Unattended end-to-end run (X + Stocktwits + reviews + Gemini) and its scheduled task |
+| `trade_ideas/x/x_login.py` | Renews an expired X login from the saved Google sign-in |
 | `specs/spec.md` | Feature specification (stories, requirements, entities, success criteria) |
 | `.github/skills/` | Project agent skills for schema changes, LLM providers, UI pages, scraping, testing, and troubleshooting |
 | `tests/` | Unit, headless-browser, and Streamlit `AppTest` tests |
@@ -70,7 +69,7 @@ uses your installed Google Chrome (see below).
 ## First run: manual login (once)
 
 ```powershell
-python x_trade_scraper.py --login
+python -m trade_ideas.x.x_trade_scraper --login
 ```
 
 A visible browser opens at `https://x.com/login`. Log in yourself (Google
@@ -88,9 +87,9 @@ the window opens maximized when not headless.
 ## Normal runs
 
 ```powershell
-python x_trade_scraper.py
-python x_trade_scraper.py --target-url https://x.com/i/lists/123456789 --max-scrolls 20 --headless
-python x_trade_scraper.py --max-posts 100 --no-headless
+python -m trade_ideas.x.x_trade_scraper
+python -m trade_ideas.x.x_trade_scraper --target-url https://x.com/i/lists/123456789 --max-scrolls 20 --headless
+python -m trade_ideas.x.x_trade_scraper --max-posts 100 --no-headless
 ```
 
 - `--target-url`: feed to scrape (default from `config.toml`, or `TARGET_URL`).
@@ -129,14 +128,14 @@ Settings live in two places:
   profile and database paths), the timezone used to bucket days, "Run now" form
   defaults, and the scheduled-task defaults (name, times, posts, scrolls,
   background mode). Edit it to change a default everywhere, including the Admin
-  page and `schedule_task.ps1`.
+  page and `scripts\schedule_task.ps1`.
 - **`.env`** (never committed): API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
   `GEMINI_API_KEY`) and `ADMIN_PASSWORD`, plus optional per-machine overrides
   such as `LLM_PROVIDER`, `OPENAI_MODEL`, `TARGET_URL`, `DB_PATH` and
   `SCHEDULE_TASK_NAME`. See `.env.example`.
 
 Precedence is command-line flag, then environment / `.env`, then `config.toml`.
-`python settings.py [section]` prints the active configuration. Relative paths
+`python -m trade_ideas.core.settings [section]` prints the active configuration. Relative paths
 resolve from the project folder.
 
 ## Choosing the LLM
@@ -160,11 +159,11 @@ still select a remote provider; existing processes must be restarted to pick up
 changes to `.env`.
 
 ```powershell
-python x_trade_scraper.py --provider anthropic --model claude-haiku-5-5
+python -m trade_ideas.x.x_trade_scraper --provider anthropic --model claude-haiku-5-5
 ```
 
 All providers share one prompt and the same `TradeTip` schema, so output is
-comparable (`extractors.py`; add a provider there). Silver records which model
+comparable (`trade_ideas/core/extractors.py`; add a provider there). Silver records which model
 produced each row, as `provider:model`. Model names change often; when a default
 is retired, update `[llm.models]` in `config.toml`.
 
@@ -184,11 +183,11 @@ endpoint if you set `OLLAMA_BASE_URL` to one.
 ### Comparing models on your own posts
 
 ```powershell
-python compare_models.py sample --n 50          # writes eval\labels.csv
+python -m trade_ideas.core.compare_models sample --n 50          # writes eval\labels.csv
 # open eval\labels.csv, fill label_is_tip (yes/no) and, for tips, label_ticker,
 # label_sentiment (bullish/bearish/neutral) and label_level
-python compare_models.py run --models openai anthropic gemini
-python compare_models.py run --models openai:gpt-4o-mini anthropic:claude-haiku-5-5
+python -m trade_ideas.core.compare_models run --models openai anthropic gemini
+python -m trade_ideas.core.compare_models run --models openai:gpt-4o-mini anthropic:claude-haiku-5-5
 ```
 
 The sample is half posts the current model called tips and half it didn't, and
@@ -202,7 +201,7 @@ are the existing model's guess, there only to speed up labeling.
 ## Data model (bronze / silver / gold)
 
 Everything lives in one SQLite file (`seen_tweets.db`, WAL mode), defined in
-`medallion.py` (X) and `stocktwits_store.py` (Stocktwits):
+`trade_ideas/core/medallion.py` (X) and `trade_ideas/stocktwits/stocktwits_store.py` (Stocktwits):
 
 | Layer | Object | Contents |
 |---|---|---|
@@ -214,7 +213,7 @@ Everything lives in one SQLite file (`seen_tweets.db`, WAL mode), defined in
 | 🥈 Silver (Stocktwits) | `silver_st_messages`, `st_message_analysis` | Messages joined to classification results, model metadata, and separately recorded inferred ticker and sentiment. Rejected posts are excluded from the view; unclassified posts and errors remain visible. Legacy classifications have no recorded analysis timestamp. |
 | 🥇 Gold (Stocktwits) | `gold_st_symbol_daily`, `gold_st_author_daily` | Daily per-symbol and per-author views derived only from Silver messages classified as actionable tips. |
 | Stocktwits operations | `st_analysis_jobs`, `st_analysis_queue`, `st_ranking_jobs`, `st_ranking_queue`, `st_ranking_cache`, `st_prices`, `st_syncs`, `st_meta` | Persistent classification and trade-idea review jobs and cache, price snapshots, sync logs, and schema version. |
-| Combined ops | `combined_ranking_jobs`, `combined_ranking_items` | The latest Gemini-consolidated ranking across X and Stocktwits, created by `combined_ideas.py`. |
+| Combined ops | `combined_ranking_jobs`, `combined_ranking_items` | The latest Gemini-consolidated ranking across X and Stocktwits, created by `trade_ideas/pages/combined/combined_ideas.py`. |
 
 Every post has a `market_date`: the calendar day of its own timestamp in the
 configured timezone (US/Eastern by default), falling back to when it was
@@ -228,8 +227,7 @@ streamlit run app.py
 ```
 
 Opens at http://localhost:8501 (with the **X scraper / Stocktwits / Combined**
-switch at the top of the sidebar; `streamlit run dashboard.py` still opens the X
-dashboard on its own). The sidebar **Period** presets (Today, Last 7 days, Last
+switch at the top of the sidebar). The sidebar **Period** presets (Today, Last 3 days (the default), Last 7 days, Last
 30 days, All time, Custom) and **Created from / Created to** date pickers
 filter all analytics views by post creation date and stay synced with URL query
 parameters (`?start=YYYY-MM-DD&end=YYYY-MM-DD` or `?period=Today`). Timestamps
@@ -267,8 +265,8 @@ To launch the dashboard as a standalone chromeless window (no terminal, no brows
 tabs) that automatically stops Streamlit when you close the window:
 
 ```powershell
-.\install_shortcut.ps1            # creates Desktop and Start Menu shortcuts
-.\install_shortcut.ps1 -Remove    # removes them
+.\scripts\install_shortcut.ps1            # creates Desktop and Start Menu shortcuts
+.\scripts\install_shortcut.ps1 -Remove    # removes them
 ```
 
 Or run it directly without a console window:
@@ -284,7 +282,7 @@ installed, and accepts `--port` and `--keep-running`.
 ## Admin page (ad hoc runs and schedule)
 
 The app has an **Admin** page in the X sidebar (http://localhost:8501/x-admin
-via `app.py`, or `/Admin` via `dashboard.py`):
+via `app.py`, or `/Admin` via `trade_ideas/pages/x/dashboard.py`):
 
 - **Run now:** start a scrape immediately with a chosen number of posts and
   scrolls and an optional feed URL. Right under the Start button you get an
@@ -301,7 +299,7 @@ via `app.py`, or `/Admin` via `dashboard.py`):
 - **Schedule:** create, edit, enable or disable, and delete the Windows Task
   Scheduler job (weekday and weekend times, posts and scrolls per run, and
   background mode). It shows the next run, last run and last result. This is the
-  same task that `schedule_task.ps1` manages.
+  same task that `scripts\schedule_task.ps1` manages.
 - **Reset data:** purge X tables (bronze, silver, and the seen-post list;
   Stocktwits tables are left untouched) and optionally start a fresh load
   straight away. You must type `PURGE` to confirm. A backup copy of the database
@@ -316,10 +314,10 @@ network.
 ## Daily scheduling (Windows Task Scheduler)
 
 ```powershell
-.\schedule_task.ps1 -DryRun                    # preview
-.\schedule_task.ps1                            # register the task "XTradeScraper"
+.\scripts\schedule_task.ps1 -DryRun                    # preview
+.\scripts\schedule_task.ps1                            # register the task "XTradeScraper"
 Start-ScheduledTask -TaskName XTradeScraper    # run once now
-.\schedule_task.ps1 -Unregister
+.\scripts\schedule_task.ps1 -Unregister
 ```
 
 Defaults come from `config.toml` `[schedule]`: weekdays at 07:00, 11:30, 14:30
@@ -342,14 +340,14 @@ Playwright); actionable-tip classification is an optional local Ollama step. In 
 the **X scraper / Stocktwits** switch at the top of the sidebar.
 
 ```powershell
-python stocktwits_client.py login      # one time: authorize in your browser (or use the Connection page)
-python stocktwits_client.py status     # shows the connected account
+python -m trade_ideas.stocktwits.stocktwits_client login      # one time: authorize in your browser (or use the Connection page)
+python -m trade_ideas.stocktwits.stocktwits_client status     # shows the connected account
 streamlit run app.py
 ```
 
 **Automatic sign-in renewal.** When the refresh token expires, unattended runs (the scheduled
 task, Sync) renew it from a saved Chrome session instead of failing. Set it up once with
-`python stocktwits_client.py login --browser` (or **Sign in with saved browser** on the
+`python -m trade_ideas.stocktwits.stocktwits_client login --browser` (or **Sign in with saved browser** on the
 Connection page): a Chrome window opens on the git-ignored `stocktwits_browser_profile/`
 and you sign in with Google there. Later renewals open that profile hidden and click through
 Stocktwits' **Authorize** and Google's account chooser. It never types a password or answers
@@ -401,7 +399,7 @@ Settings: `auto_renew_login`, `login_headless`, `google_account` under `[stocktw
 
 The app opens on this page (**Combined > Combined ideas**); the X feed is at `/x`.
 
-The **Combined** switcher entry (`combined_ideas.py`) takes whatever is already scored on
+The **Combined** switcher entry (`trade_ideas/pages/combined/combined_ideas.py`) takes whatever is already scored on
 the X and Stocktwits **Top ideas** tabs and sends Google Gemini the top N from each (ticker,
 direction, entry, target, stop, and thesis quotes, plus the local setup-detail score) to pick
 and rank a single blended list of up to 50 ideas, each with a short rationale. Unlike the
@@ -411,6 +409,13 @@ result is kept (`combined_ranking_jobs`, `combined_ranking_items`). It requires
 Gemini may pick fewer ideas than requested if it finds duplicates or invalid picks. This is
 not personalized financial advice.
 
+The counts at the top ("ideas matching filters"), the ticker list and the ideas sent to Gemini use
+**each post's most recent review from any review run** (current review version first), limited to
+the sidebar period. Reviews are cached per post and each run only covers the period it was started
+for, so a longer period counts every reviewed post in it, not just the posts of the newest run.
+Posts in the period that were never reviewed are picked up by the next pipeline run, which reviews
+the saved period.
+
 ### Saved Gemini chats
 
 Every chat on **Combined ideas** is saved in the database (`chat_conversations`, `chat_messages`, `chat_images`), together with attached chart images and the model used. **Combined › Chat history** lists the chats with search. Each chat opens at its own bookmarkable link, `/chat-history?id=<id>`, and **Continue this chat** reloads it into the Combined chat. **New chat** starts a fresh conversation and keeps the old one saved. A chat is deleted `[chat] retention_days` (default 30) after its last message. Chats are stored only in the local database.
@@ -419,12 +424,12 @@ Every chat on **Combined ideas** is saved in the database (`chat_conversations`,
 
 **Combined › For you** suggests recent feed posts you would probably like. It never likes anything itself.
 
-- **Collecting likes** (`likes.py`, table `liked_posts`):
+- **Collecting likes** (`trade_ideas/taste/likes.py`, table `liked_posts`):
   - Stocktwits likes come from the public `api.stocktwits.com/api/2/streams/user/liked/<you>.json` stream, 30 per page. Your username comes from the Stocktwits sign-in or `[taste] stocktwits_username`.
   - X likes are read from `x.com/<you>/likes` in the saved X browser profile, using the same lock as the scraper. Your handle is found from the profile link or `[taste] x_handle`.
   - Collection stops at likes already stored; `--full` backfills.
   - The pipeline's `likes` step collects at most every `collect_interval_minutes` (default 6 h). It runs X in its own process, retrains when likes or 👍/👎 verdicts changed or the model is a day old, and reports the holdout lift.
-- **Training data** (`taste.py`):
+- **Training data** (`trade_ideas/taste/taste.py`):
   - Positives are your likes, plus posts marked 👍.
   - Negatives are the newest unliked feed posts (`bronze_tweets`, `st_messages`), up to `max_negatives`, split by how many likes each source has. Posts marked 👎 count 3×.
   - Only sources you have likes on are used. Otherwise the model would learn "X vs Stocktwits" instead of your taste, and posts from a source with no likes aren't scored.
@@ -436,9 +441,31 @@ Every chat on **Combined ideas** is saved in the database (`chat_conversations`,
   The saved model (`taste_models`) is then retrained on everything.
 - **Suggestions**: posts from the last `lookback_days` that you haven't liked or dismissed, at most 2 per author first. Each comes with the features that pushed it up and the most similar post you liked.
 
+### For you and the Gemini ranking (`trade_ideas/taste/taste_edge.py`)
+
+- **Taste column and ⭐🎯 badge** (Combined ideas). Each ranked item's post is scored by the taste model (`taste.score_keys`). The badge marks rank ≤ 10 with taste ≥ `[taste] agree_threshold` (default 0.8). Sources you have no likes on get no score.
+- **"You'd like these, but they weren't ranked."** Feed posts in the ranking's date window with taste ≥ `agree_threshold` that aren't in the ranking and that you haven't dismissed. Each gets the first reason that applies:
+  1. in the candidate pool but not picked by Gemini, or not sent to Gemini (with its evidence and flags);
+  2. muted author;
+  3. not classified yet, or not a trade idea;
+  4. outside the ranking's ticker filter;
+  5. not reviewed yet;
+  6. review score below `[edge] min_detail_score`;
+  7. outside the candidate pool.
+- **Money test** (`taste_edge.evaluate`).
+  - **Calls tested:**
+    - liked calls: Stocktwits likes with one symbol and a Bullish/Bearish tag, or the local AI's inferred ticker and sentiment; X likes classified as tips in `silver_tips`;
+    - feed calls: `scorecard.collect_calls`, excluding liked posts.
+  - **Pricing:** `idea_tracker.evaluate`, i.e. first 5-minute bar after the post, slippage, and the `[edge] scorecard_horizon` return vs SPY, capped at `return_cap_pct`.
+  - **The gate:** among unliked feed calls, the top quarter by taste vs the rest. It passes when the top quarter has ≥ `[taste] edge_min_calls` priced calls and the gap minus 1.645 standard errors (Welch) is above 0. The model never sees prices, only likes, so this is out of sample for returns.
+  - The result is stored in `app_settings` (`taste_edge`). The pipeline's `likes` step re-runs it after a retrain, or when it is a day old, downloading prices for liked tickers that have none.
+- **When the gate passes:**
+  - Combined ideas re-orders only within runs of ideas whose evidence falls in the same `[taste] tie_tier_pct` (0.5%) tier, best taste first. Ranks are kept as Gemini gave them.
+  - With `[alerts] taste_min` > 0, an idea whose author isn't proven can still alert when taste ≥ `taste_min`% and its evidence is positive. Every other alert rule still applies.
+
 ## Fully automatic pipeline (no clicks)
 
-`auto_pipeline.py` runs everything in one go, on one Windows scheduled task:
+`trade_ideas/combined/auto_pipeline.py` runs everything in one go, on one Windows scheduled task:
 
 1. starts Ollama if it isn't running;
 2. scrapes and classifies X (at most every `x_min_interval_minutes`);
@@ -452,34 +479,34 @@ Each step runs even if an earlier one failed. Results: **Combined > Automation**
 
 **One-time setup** so sign-ins renew themselves:
 
-- X: `python x_trade_scraper.py --login` and sign in **with Google**. When X later drops the
+- X: `python -m trade_ideas.x.x_trade_scraper --login` and sign in **with Google**. When X later drops the
   session, the scraper clicks X's "Sign in with Google" and your saved Google account
   (`[scraper] auto_relogin`); if a hidden browser is refused it retries once in a window.
 - Stocktwits: Connection page > **Sign in with saved browser** (see above).
 - `GEMINI_API_KEY` in `.env`.
 
-Then click **Save schedule** on Combined > Automation (or run `.\schedule_pipeline.ps1`). Saving
+Then click **Save schedule** on Combined > Automation (or run `.\scripts\schedule_pipeline.ps1`). Saving
 disables the separate X scrape and Stocktwits tasks it replaces; they are kept, not deleted.
 Neither re-login ever types a password or answers a CAPTCHA/2-step prompt: when Google or X
 asks for one, that step reports it and you repeat the one-time sign-in. The task runs while
 you're signed in to Windows (the saved sessions are encrypted for your account).
 
 ```powershell
-python auto_pipeline.py                     # one full run now
-python auto_pipeline.py --skip x_scrape     # leave out steps
-python auto_pipeline.py --force-x --force-gemini
+python -m trade_ideas.combined.auto_pipeline                     # one full run now
+python -m trade_ideas.combined.auto_pipeline --skip x_scrape     # leave out steps
+python -m trade_ideas.combined.auto_pipeline --force-x --force-gemini
 ```
 
 ## Trading tools: evidence, safety, risk, alerts, track record
 
 | Module | What it does | Settings |
 |---|---|---|
-| `evidence.py` | Expected 5-day return vs SPY per idea. It combines the author's average return (each call capped at ±`return_cap_pct`), shrunk toward the average by `shrinkage_calls`, with Signal-lab bucket effects that keep their sign on the newest `oos_fraction` of calls, are beyond one standard error, and have ≥ `oos_min_calls` calls in each half. | `[edge]` |
-| `combined_rankings.py` | Takes up to `candidate_pool` reviewed ideas per source. It drops muted authors and ideas under `min_detail_score`, and orders the rest by safety flags, then evidence, then detail. One slot per author and ticker, at most 2 per author. The top N go to Gemini, which is told to rank by evidence. | `[edge]`, `[pipeline]` |
-| `safety.py`, `earnings.py` | Flags: price < `min_price`, 20-day $ volume < `min_dollar_volume`, earnings within `earnings_lookahead_days` (Nasdaq calendar, cached per day), already Extended/Target hit/Invalidated, and possible hype. Hype is a burst of 3× the usual calls on a thin stock, or mostly from authors first seen recently. | `[safety]` |
-| `idea_tracker.py` | Records every ranking's candidate pool (`idea_candidates`). It scores each idea with a 5-minute entry after the post (else the daily rule), `slippage_bps` each way, returns vs SPY, and a replay of the plan. Options ideas are counted separately. It also auto-journals the top `auto_journal_top` picks. | `[edge]` |
-| `risk.py` | Position size = account × risk % ÷ distance to stop (or `atr_stop_multiple` × ATR). Warns about too many trades, all-one-direction books and 60-day correlation ≥ `correlation_threshold`. Logs take/pass decisions (`trade_decisions`) and replays them in hindsight. | `[risk]` |
-| `alerts.py` | Alerts once (`idea_alerts`) for ideas ranked ≤ `min_rank` with a full plan, a positive author record, no flags, and price at or before the entry. Delivery is a Windows toast, plus optional SMTP email or ntfy.sh push (see `.env.example`). | `[alerts]` |
+| `trade_ideas/edge/evidence.py` | Expected 5-day return vs SPY per idea. It combines the author's average return (each call capped at ±`return_cap_pct`), shrunk toward the average by `shrinkage_calls`, with Signal-lab bucket effects that keep their sign on the newest `oos_fraction` of calls, are beyond one standard error, and have ≥ `oos_min_calls` calls in each half. | `[edge]` |
+| `trade_ideas/combined/combined_rankings.py` | Takes up to `candidate_pool` reviewed ideas per source. It drops muted authors and ideas under `min_detail_score`, and orders the rest by safety flags, then evidence, then detail. One slot per author and ticker, at most 2 per author. The top N go to Gemini, which is told to rank by evidence. | `[edge]`, `[pipeline]` |
+| `trade_ideas/edge/safety.py`, `trade_ideas/core/earnings.py` | Flags: price < `min_price`, 20-day $ volume < `min_dollar_volume`, earnings within `earnings_lookahead_days` (Nasdaq calendar, cached per day), already Extended/Target hit/Invalidated, and possible hype. Hype is a burst of 3× the usual calls on a thin stock, or mostly from authors first seen recently. | `[safety]` |
+| `trade_ideas/edge/idea_tracker.py` | Records every ranking's candidate pool (`idea_candidates`). It scores each idea with a 5-minute entry after the post (else the daily rule), `slippage_bps` each way, returns vs SPY, and a replay of the plan. Options ideas are counted separately. It also auto-journals the top `auto_journal_top` picks. | `[edge]` |
+| `trade_ideas/edge/risk.py` | Position size = account × risk % ÷ distance to stop (or `atr_stop_multiple` × ATR). Warns about too many trades, all-one-direction books and 60-day correlation ≥ `correlation_threshold`. Logs take/pass decisions (`trade_decisions`) and replays them in hindsight. | `[risk]` |
+| `trade_ideas/combined/alerts.py` | Alerts once (`idea_alerts`) for ideas ranked ≤ `min_rank` with a full plan, a positive author record, no flags, and price at or before the entry. Delivery is a Windows toast, plus optional SMTP email or ntfy.sh push (see `.env.example`). | `[alerts]` |
 
 The pipeline adds a **prices** step (daily bars for every candidate, 5-minute bars for tracked ideas, earnings dates) before Gemini, and an **alerts** step after it. The scheduled task repeats every `market_hours_interval_minutes` with `--scheduled`. Outside 9:30–16:00 New York time a run exits unless `interval_minutes` have passed since the last one. X is scraped at most every `x_min_interval_market_minutes` in market hours and `x_min_interval_minutes` otherwise.
 
@@ -489,12 +516,12 @@ Market hours (entry timing, cadence) always use New York time. Calendar days fol
 
 | Symptom | Fix |
 |---|---|
-| Run fails with "X session has expired" | Run `python x_trade_scraper.py --login` again. |
+| Run fails with "X session has expired" | Run `python -m trade_ideas.x.x_trade_scraper --login` again. |
 | Google says "This browser or app may not be secure" | Use installed Chrome (`--channel chrome`, the default), not the bundled Chromium. |
 | "set ANTHROPIC_API_KEY ..." | Add the named key to `.env`, or pick another `--provider`. |
 | A run seems stuck or the Admin page says one is running | Use **Stop run** or **Clear stale run** on the Admin page; stale locks and runs also clear automatically after `adhoc.stale_run_minutes`. |
 | Few new posts per run | Scrape a chronological feed (a List or "Following") so early stopping works. |
-| Stocktwits says it isn't connected or the sign-in expired | Use **Sign in with saved browser** on the Stocktwits **Connection** page (or `python stocktwits_client.py login --browser`) so future expiries renew automatically. |
+| Stocktwits says it isn't connected or the sign-in expired | Use **Sign in with saved browser** on the Stocktwits **Connection** page (or `python -m trade_ideas.stocktwits.stocktwits_client login --browser`) so future expiries renew automatically. |
 | Stocktwits sync stops early ("time budget") | Normal for a first sync or a long gap; click **Load older** for history, and sync more often to avoid skipped posts. |
 
 ## Privacy, security and terms

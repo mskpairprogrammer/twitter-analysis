@@ -10,12 +10,12 @@ from unittest.mock import patch
 
 import numpy as np
 
-import auto_pipeline
-import likes
-import medallion
-import settings
-import stocktwits_store
-import taste
+from trade_ideas.combined import auto_pipeline
+from trade_ideas.taste import likes
+from trade_ideas.core import medallion
+from trade_ideas.core import settings
+from trade_ideas.stocktwits import stocktwits_store
+from trade_ideas.taste import taste
 
 NOW = datetime(2026, 12, 9, 12, tzinfo=timezone.utc)
 

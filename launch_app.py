@@ -3,7 +3,7 @@
 Starts Streamlit silently in the background (if not already running), opens it in
 a chromeless Chrome/Edge app window (--app=...), and stops Streamlit cleanly when
 the app window is closed. Run with `.venv\\Scripts\\pythonw.exe launch_app.py`
-for a zero-console launch (or create a shortcut with `install_shortcut.ps1`).
+for a zero-console launch (or create a shortcut with `scripts\install_shortcut.ps1`).
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-import settings
+from trade_ideas.core import settings
 
 PROJECT_DIR = settings.ROOT
 LOG_DIR = PROJECT_DIR / "logs"

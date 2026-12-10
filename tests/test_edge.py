@@ -10,14 +10,14 @@ from unittest.mock import patch
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
-import combined_rankings
-import edge_store
-import evidence
-import market_data
-import medallion
-import scorecard
-import setups
-import stocktwits_store
+from trade_ideas.combined import combined_rankings
+from trade_ideas.edge import edge_store
+from trade_ideas.edge import evidence
+from trade_ideas.core import market_data
+from trade_ideas.core import medallion
+from trade_ideas.edge import scorecard
+from trade_ideas.edge import setups
+from trade_ideas.stocktwits import stocktwits_store
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -504,13 +504,13 @@ class EdgePageTests(unittest.TestCase):
 
     def run_page(self, name, path):
         with patch.dict(os.environ, {"DB_PATH": str(path)}):
-            return AppTest.from_file(str(ROOT / "edge_pages" / name), default_timeout=30).run(timeout=30)
+            return AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "edge" / name), default_timeout=30).run(timeout=30)
 
     def test_setups_page_validates_ideas_and_tracks_to_journal(self):
         with tempfile.TemporaryDirectory() as directory:
             path = self.seed(directory)
             with patch.dict(os.environ, {"DB_PATH": str(path)}):
-                at = AppTest.from_file(str(ROOT / "edge_pages" / "setups_page.py"), default_timeout=30).run(timeout=30)
+                at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "edge" / "setups_page.py"), default_timeout=30).run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 table = at.dataframe[0].value
                 self.assertEqual(table.loc[0, "ticker"], "NVDA")
@@ -532,7 +532,7 @@ class EdgePageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = self.seed(directory)
             with patch.dict(os.environ, {"DB_PATH": str(path)}):
-                at = AppTest.from_file(str(ROOT / "edge_pages" / "authors_page.py"), default_timeout=30).run(timeout=30)
+                at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "edge" / "authors_page.py"), default_timeout=30).run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 card = at.dataframe[0].value
                 self.assertEqual(card.loc[0, "verdict"], "✅ Follow")

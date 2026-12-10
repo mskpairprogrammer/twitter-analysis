@@ -1,0 +1,236 @@
+"""Strong-setup alerts: a top-ranked idea from a proven author, with a full plan, that hasn't triggered.
+
+An idea alerts once (keyed by source and post id) when all of these hold:
+
+* it is in the latest Gemini ranking at rank <= `alerts.min_rank`;
+* the post states an entry and a stop or target, and it is a stock idea (not options);
+* its author's measured record is positive ("Follow", or a positive shrunk average) when
+  `require_follow_author` is on (or, with `taste_min` set and your taste proven to beat random calls
+  by taste_edge.py, the post matches your taste at least that well and has positive evidence);
+* it has no serious safety flag (penny stock, thin volume, earnings soon, stale, hype);
+* the price is still at or before the entry ("At entry" or "Waiting").
+
+Delivery: a Windows toast on this PC (no data leaves it), plus optional email (SMTP settings in .env)
+and optional phone push via ntfy.sh (ALERT_NTFY_TOPIC in .env), which do send the alert text out.
+"""
+
+from __future__ import annotations
+
+import os
+import smtplib
+import subprocess
+from contextlib import closing
+from email.message import EmailMessage
+from pathlib import Path
+from typing import Any, Callable
+
+import pandas as pd
+
+from trade_ideas.combined import combined_rankings
+from trade_ideas.edge import edge_store
+from trade_ideas.edge import evidence
+from trade_ideas.core import market_data
+from trade_ideas.core import medallion
+from trade_ideas.edge import safety
+from trade_ideas.core import settings
+from trade_ideas.edge import setups
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS idea_alerts (
+    source     TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    ticker     TEXT,
+    message    TEXT NOT NULL,
+    channels   TEXT,
+    PRIMARY KEY (source, message_id)
+);
+"""
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def ensure_schema(database) -> None:
+    if database.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='idea_alerts'").fetchone():
+        return
+    database.executescript(_SCHEMA)
+    database.commit()
+
+
+def candidates(path: Path, *, ev: evidence.Evidence | None = None) -> pd.DataFrame:
+    """Ideas in the latest ranking that meet every alert rule, not yet alerted."""
+    cfg = settings.alerts()
+    current = combined_rankings.latest(path)
+    if current.job_id is None or current.status != "completed":
+        return pd.DataFrame()
+    with closing(medallion.connect(path)) as db:
+        combined_rankings.ensure_schema(db)
+        ensure_schema(db)
+        frame = pd.read_sql_query(
+            "SELECT rank, source, message_id, ticker, direction, entry, target, stop, author, url, thesis, evidence "
+            "FROM combined_ranking_items WHERE job_id=? AND rank<=? ORDER BY rank",
+            db, params=(current.job_id, int(cfg["min_rank"])),
+        )
+        done = {(s, m) for s, m in db.execute("SELECT source, message_id FROM idea_alerts")}
+    if frame.empty:
+        return frame
+    frame = frame[[(s, str(m)) not in done for s, m in zip(frame["source"], frame["message_id"])]]
+    if frame.empty:
+        return frame
+    from trade_ideas.edge import idea_tracker  # local: idea_tracker imports nothing from here, but keep startup light
+
+    keep = []
+    for row in frame.itertuples(index=False):
+        plan = setups.evaluate(row.direction, row.entry, row.target, row.stop, None)
+        kind = idea_tracker.asset_type(row.direction, row.entry, row.target, row.stop, row.thesis)
+        keep.append(bool(plan.side and plan.entry_px and (plan.stop_px or plan.target_px)) and kind == "stock")
+    frame = frame[keep].reset_index(drop=True)
+    if frame.empty:
+        return frame
+    if cfg["require_follow_author"]:
+        ev = evidence.build(path) if ev is None else ev
+        good = []
+        for source, author in zip(frame["source"], frame["author"]):
+            key = (source, edge_store.author_key(author))
+            shrunk, n, _ = ev.authors.get(key, (0.0, 0, 0.0))
+            good.append(ev.verdicts.get(key) == "Follow" or (n > 0 and shrunk > 0))
+        good = [g or t for g, t in zip(good, _taste_ok(path, frame, cfg))]
+        frame = frame[good].reset_index(drop=True)
+    if frame.empty:
+        return frame
+    flagged = safety.flag_frame(path, frame)
+    frame = flagged[flagged["flag_count"] == 0].reset_index(drop=True)
+    if frame.empty:
+        return frame
+    quotes = market_data.quotes(path, [s for s in frame["symbol"] if s])
+    states = [
+        setups.evaluate(r.direction, r.entry, r.target, r.stop, (quotes.get(r.symbol or "") or {}).get("price")).state
+        for r in frame.itertuples(index=False)
+    ]
+    frame["state"] = states
+    return frame[frame["state"].isin(["At entry", "Waiting"])].reset_index(drop=True)
+
+
+def _taste_ok(path: Path, frame: pd.DataFrame, cfg: dict[str, Any]) -> list[bool]:
+    """The optional taste route: a strong match with your likes and positive evidence, once taste is proven."""
+    threshold = float(cfg.get("taste_min") or 0)
+    if threshold <= 0 or frame.empty:
+        return [False] * len(frame)
+    from trade_ideas.taste import taste
+    from trade_ideas.taste import taste_edge
+
+    if not taste_edge.passes(path):
+        return [False] * len(frame)
+    scores = taste.score_keys(path, list(zip(frame["source"], frame["message_id"].astype(str))))
+    return [scores.get((s, str(m)), 0) * 100 >= threshold and pd.notna(e) and float(e) > 0
+            for s, m, e in zip(frame["source"], frame["message_id"], frame["evidence"])]
+
+
+def message_for(row: Any) -> str:
+    plan = setups.evaluate(row.direction, row.entry, row.target, row.stop, None)
+    levels = [f"entry {plan.entry_px:g}"]
+    if plan.stop_px:
+        levels.append(f"stop {plan.stop_px:g}")
+    if plan.target_px:
+        levels.append(f"target {plan.target_px:g}")
+    return f"#{int(row.rank)} {row.symbol} {plan.side} · {', '.join(levels)} · {row.state} · by {row.author}"
+
+
+# ------------------------------------------------------------------ delivery
+
+
+def windows_toast(title: str, body: str) -> bool:
+    """Show a Windows notification through PowerShell's built-in WinRT toast API."""
+    if os.name != "nt":
+        return False
+
+    def quote(text: str) -> str:
+        escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        return escaped.replace("'", "''")  # PowerShell single-quoted string
+
+    script = (
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] > $null;"
+        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] > $null;"
+        "$x = New-Object Windows.Data.Xml.Dom.XmlDocument;"
+        f"$x.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{quote(title)}</text>"
+        f"<text>{quote(body)}</text></binding></visual></toast>');"
+        "$t = [Windows.UI.Notifications.ToastNotification]::new($x);"
+        # PowerShell's own AppUserModelID, so the toast shows without registering an app.
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
+        "'{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($t)"
+    )
+    try:
+        result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                                capture_output=True, timeout=20, creationflags=_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def email(subject: str, body: str) -> bool:
+    host, to = os.environ.get("SMTP_HOST"), os.environ.get("ALERT_EMAIL_TO")
+    if not host or not to:
+        return False
+    message = EmailMessage()
+    message["Subject"], message["To"] = subject, to
+    message["From"] = os.environ.get("SMTP_USER") or to
+    message.set_content(body)
+    try:
+        with smtplib.SMTP(host, int(os.environ.get("SMTP_PORT", "587")), timeout=20) as smtp:
+            smtp.starttls()
+            if os.environ.get("SMTP_USER"):
+                smtp.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASSWORD", ""))
+            smtp.send_message(message)
+    except (OSError, smtplib.SMTPException):
+        return False
+    return True
+
+
+def ntfy(title: str, body: str) -> bool:
+    topic = os.environ.get("ALERT_NTFY_TOPIC")
+    if not topic:
+        return False
+    import requests
+
+    try:
+        response = requests.post(f"https://ntfy.sh/{topic}", data=body.encode("utf-8"),
+                                 headers={"Title": title}, timeout=10)
+    except requests.RequestException:
+        return False
+    return response.status_code < 300
+
+
+def send(path: Path, *, ev: evidence.Evidence | None = None,
+         channels: dict[str, Callable[[str, str], bool]] | None = None) -> list[str]:
+    """Find new alert-worthy ideas, deliver them, and record them so they never repeat."""
+    cfg = settings.alerts()
+    if not cfg["enabled"]:
+        return []
+    frame = candidates(path, ev=ev)
+    if frame.empty:
+        return []
+    if channels is None:
+        channels = {"email": email, "ntfy": ntfy}
+        if cfg["windows_toast"]:
+            channels = {"toast": windows_toast, **channels}
+    messages = [message_for(r) for r in frame.itertuples(index=False)]
+    title = f"{len(messages)} strong setup{'s' if len(messages) > 1 else ''} not yet triggered"
+    body = "\n".join(messages)
+    delivered = [name for name, deliver in channels.items() if deliver(title, body)]
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        db.executemany(
+            "INSERT OR IGNORE INTO idea_alerts (source,message_id,created_at,ticker,message,channels) VALUES (?,?,?,?,?,?)",
+            [(r.source, str(r.message_id), medallion.utc_now(), r.symbol, m, ",".join(delivered))
+             for r, m in zip(frame.itertuples(index=False), messages)],
+        )
+        db.commit()
+    return messages
+
+
+def recent(path: Path, limit: int = 50) -> pd.DataFrame:
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        return pd.read_sql_query(
+            "SELECT created_at, ticker, message, channels FROM idea_alerts ORDER BY created_at DESC LIMIT ?",
+            db, params=(limit,),
+        )

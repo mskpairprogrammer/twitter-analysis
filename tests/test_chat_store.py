@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 
-import chat_store
+from trade_ideas.core import chat_store
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
@@ -62,8 +62,10 @@ class ChatHistoryPageTests(unittest.TestCase):
             path = Path(directory) / "chat.db"
             cid = chat_store.save_turn(path, None, role="user", text="What about AMD?")
             chat_store.save_turn(path, cid, role="assistant", text="AMD looks **extended**.", model="gemini-x")
+            # Open the page through app.py, as the app does, so page links resolve.
             with patch.dict(os.environ, {"DB_PATH": str(path)}):
-                at = AppTest.from_file(str(ROOT / "chat_history_page.py")).run(timeout=30)
+                at = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
+                at.switch_page(chat_store.PAGE_FILE).run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 links = [(link.proto.label, link.proto.query_string) for link in at.get("page_link")]
                 self.assertIn(("💬 What about AMD?", f"id={cid}"), links)
