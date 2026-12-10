@@ -49,7 +49,7 @@ timezone = "America/Chicago"
 # Timestamps in dashboard and Admin tables are displayed in this timezone (CST/CDT).
 display_timezone = "America/Chicago"
 
-# Stocktwits source (MCP over HTTP). Sign in once with `python stocktwits_client.py login --browser`
+# Stocktwits source (MCP over HTTP). Sign in once with `python -m trade_ideas.stocktwits.stocktwits_client login --browser`
 # or the Connection page; expired sign-ins then renew from the saved Chrome profile below.
 [stocktwits]
 url = "https://mcp.stocktwits.com/mcp"
@@ -76,8 +76,8 @@ auto_review_days = 7                  # the automatic review covers the most rec
 task_name = "TradeIdeasPipeline"  # Windows scheduled task name
 interval_minutes = 60             # how often the whole pipeline runs outside US market hours
 market_hours_interval_minutes = 15  # how often it runs Mon-Fri 9:30-16:00 New York time (the task repeats at this rate)
-x_max_posts = 150                 # X scrape limits per run
-x_max_scrolls = 40
+x_max_posts = 300                 # X scrape limits per run
+x_max_scrolls = 60
 x_min_interval_minutes = 120      # scrape X at most this often, even when the pipeline runs more often
 x_min_interval_market_minutes = 30  # ... and at most this often during market hours
 x_visible_login_retry = true      # if a hidden X login renewal fails, retry once in a visible window
@@ -145,6 +145,10 @@ holdout_fraction = 0.25         # newest share of posts kept back to measure the
 min_likes = 20                  # likes needed before training
 lookback_days = 3               # suggest from feed posts this recent
 top_n = 30
+agree_threshold = 0.8           # taste at or above this: the ⭐🎯 badge (with a top-10 rank) and "you'd like these"
+tie_tier_pct = 0.5              # once taste is proven: ideas whose evidence is within the same 0.5% tier are ordered by taste
+edge_min_calls = 30             # priced calls needed before taste can be proven to make money
+missed_scan = 600               # "you'd like these": newest posts per source scanned for each ranking
 
 # Position sizing and exposure (Setups and Journal pages).
 [risk]
@@ -160,6 +164,7 @@ enabled = true
 windows_toast = true            # pop-up on this PC
 min_rank = 10                   # only ideas ranked this high or better
 require_follow_author = true    # only authors whose measured record is positive
+taste_min = 0                   # e.g. 85: also alert on a taste match >= 85% with positive evidence, once taste is proven (0: off)
 # Optional: email (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ALERT_EMAIL_TO in .env)
 # Optional: phone push via ntfy.sh (ALERT_NTFY_TOPIC in .env). The alert text then leaves this PC.
 
@@ -175,6 +180,6 @@ stale_run_minutes = 90  # a run older than this is treated as dead
 task_name = "XTradeScraper"  # override: SCHEDULE_TASK_NAME
 weekday_times = ["07:00", "11:30", "14:30", "19:00"]
 weekend_times = ["11:00"]
-max_posts = 100
-max_scrolls = 40
+max_posts = 300
+max_scrolls = 60
 headless = true

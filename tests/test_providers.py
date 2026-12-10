@@ -9,11 +9,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import compare_models
-import extractors
-import medallion
-import settings
-from extractors import (
+from trade_ideas.core import compare_models
+from trade_ideas.core import extractors
+from trade_ideas.core import medallion
+from trade_ideas.core import settings
+from trade_ideas.core.extractors import (
     AnthropicTipExtractor,
     ExtractionError,
     GeminiTipExtractor,

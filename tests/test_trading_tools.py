@@ -10,18 +10,18 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-import alerts
-import combined_rankings
-import earnings
-import edge_store
-import evidence
-import idea_tracker
-import market_data
-import medallion
-import risk
-import safety
-import scorecard
-import stocktwits_store
+from trade_ideas.combined import alerts
+from trade_ideas.combined import combined_rankings
+from trade_ideas.core import earnings
+from trade_ideas.edge import edge_store
+from trade_ideas.edge import evidence
+from trade_ideas.edge import idea_tracker
+from trade_ideas.core import market_data
+from trade_ideas.core import medallion
+from trade_ideas.edge import risk
+from trade_ideas.edge import safety
+from trade_ideas.edge import scorecard
+from trade_ideas.stocktwits import stocktwits_store
 
 
 def daily(symbol, closes, start="2026-12-01", opens=None, highs=None, lows=None, volume=1_000_000):
@@ -339,7 +339,7 @@ class PageTests(TempDb):
 
         from streamlit.testing.v1 import AppTest
 
-        import dashboard
+        from trade_ideas.pages.x import dashboard
 
         dashboard.load.clear()
         env = patch.dict(os.environ, {"DB_PATH": str(self.path)})
@@ -349,7 +349,7 @@ class PageTests(TempDb):
 
     def test_track_record_imports_past_rankings_and_shows_the_rank_table(self):
         self.seed_ranking()
-        at = self.app("edge_pages/track_record_page.py")
+        at = self.app("trade_ideas/pages/edge/track_record_page.py")
         at.run()
         self.assertEqual(len(at.exception), 0, at.exception)
         self.assertTrue(any("made before tracking started" in i.value for i in at.info))
@@ -362,7 +362,7 @@ class PageTests(TempDb):
 
     def test_setups_take_logs_the_decision_and_journals_it(self):
         self.seed_ranking()
-        at = self.app("edge_pages/setups_page.py")
+        at = self.app("trade_ideas/pages/edge/setups_page.py")
         with patch.object(safety, "hype_tickers", return_value={}):
             at.run()
             self.assertEqual(len(at.exception), 0, at.exception)

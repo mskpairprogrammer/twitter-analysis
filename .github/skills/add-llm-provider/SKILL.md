@@ -5,11 +5,11 @@ description: Add or change an LLM provider or default model for trading-tip extr
 
 # Add an LLM provider
 
-All providers share one prompt (`SYSTEM_PROMPT`) and one schema (`TradeTip`) in `extractors.py`, so results stay comparable. Do not fork either per provider.
+All providers share one prompt (`SYSTEM_PROMPT`) and one schema (`TradeTip`) in `trade_ideas/core/extractors.py`, so results stay comparable. Do not fork either per provider.
 
 ## Steps
 
-1. **Extractor class** in `extractors.py`, next to `OpenAITipExtractor` / `AnthropicTipExtractor` / `GeminiTipExtractor`:
+1. **Extractor class** in `trade_ideas/core/extractors.py`, next to `OpenAITipExtractor` / `AnthropicTipExtractor` / `GeminiTipExtractor`:
    - `__init__(self, model, client=None, timeout=DEFAULT_TIMEOUT)`: build the SDK client lazily (import inside `if client is None`), set `self.label = "<provider>:<model>"`.
    - `extract(self, tweet) -> TradeTip`: send `SYSTEM_PROMPT` plus `tweet.text`, request structured output, return a `TradeTip`.
 2. **Errors** must be `ExtractionError`:
@@ -25,4 +25,4 @@ All providers share one prompt (`SYSTEM_PROMPT`) and one schema (`TradeTip`) in 
 
 `--model` flag, then the provider's own variable (`OPENAI_MODEL`, ...), then `LLM_MODEL` (only for the selected provider), then `config.toml`.
 
-Silver rows store the `provider:model` label, so a new provider appears in the dashboard and in `compare_models.py` automatically once registered.
+Silver rows store the `provider:model` label, so a new provider appears in the dashboard and in `trade_ideas/core/compare_models.py` automatically once registered.

@@ -5,7 +5,7 @@ description: Update X (Twitter) feed scraping, Playwright selectors, repost/repl
 
 # Edit the X scraper and DOM parsing
 
-`x_trade_scraper.py` scrapes an authenticated X feed using a persistent Chrome profile (`x_browser_profile/`) and Playwright.
+`trade_ideas/x/x_trade_scraper.py` scrapes an authenticated X feed using a persistent Chrome profile (`x_browser_profile/`) and Playwright.
 
 ## Core invariants
 
@@ -28,4 +28,4 @@ description: Update X (Twitter) feed scraping, Playwright selectors, repost/repl
   ```powershell
   .\.venv\Scripts\python.exe -m unittest tests.test_x_trade_scraper
   ```
-- Confirm real-world DOM changes with a small manual run: `.\.venv\Scripts\python.exe x_trade_scraper.py --max-posts 5 --no-headless`.
+- Confirm real-world DOM changes with a small manual run: `.\.venv\Scripts\python.exe -m trade_ideas.x.x_trade_scraper --max-posts 5 --no-headless`.

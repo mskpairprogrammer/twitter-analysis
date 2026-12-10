@@ -14,15 +14,15 @@ from playwright.sync_api import sync_playwright
 from streamlit.testing.v1 import AppTest
 import streamlit as st
 
-import admin_ops
-import auto_pipeline
-import combined_rankings
-import date_window
-import medallion
-import settings
-import stocktwits_auto
-import x_login
-import x_trade_scraper
+from trade_ideas.core import admin_ops
+from trade_ideas.combined import auto_pipeline
+from trade_ideas.combined import combined_rankings
+from trade_ideas.core import date_window
+from trade_ideas.core import medallion
+from trade_ideas.core import settings
+from trade_ideas.stocktwits import stocktwits_auto
+from trade_ideas.x import x_login
+from trade_ideas.x import x_trade_scraper
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -128,7 +128,7 @@ class SavedWindowTests(TempDb):
 
     def test_presets_roll_forward_custom_stays_and_all_time_spans_stored_posts(self):
         today = date(2026, 12, 8)
-        self.assertEqual(date_window.saved_window(self.path, today)[:2], ("2026-12-02", "2026-12-08"))
+        self.assertEqual(date_window.saved_window(self.path, today)[:2], ("2026-12-06", "2026-12-08"))  # default: 3 days
         date_window.save_choice(self.path, "Last 30 days", date(2026, 10, 1), date(2026, 10, 30))
         self.assertEqual(date_window.saved_window(self.path, today)[:2], ("2026-11-09", "2026-12-08"))
         date_window.save_choice(self.path, "Custom", date(2026, 12, 3), date(2026, 12, 1))
@@ -374,8 +374,8 @@ class LoadOlderTests(TempDb):
 
 class PricesTabTests(TempDb):
     def test_prices_show_latest_close_and_day_change_for_mentioned_tickers(self):
-        import feed_ui
-        import market_data
+        from trade_ideas.ui import feed_ui
+        from trade_ideas.core import market_data
 
         with closing(medallion.connect(self.path)) as db:
             market_data.ensure_schema(db)
@@ -389,7 +389,7 @@ class PricesTabTests(TempDb):
             {"market_date": "2026-12-08", "ticker": "ZZZZ", "tips": 1, "bullish": 1, "bearish": 0, "neutral": 0},
         ])
         rendered = {}
-        with patch("dashboard.render_table", side_effect=lambda key, frame, **kw: rendered.update(frame=frame, **kw)):
+        with patch("trade_ideas.pages.x.dashboard.render_table", side_effect=lambda key, frame, **kw: rendered.update(frame=frame, **kw)):
             feed_ui.prices_tab(daily, key="t", path=self.path)
         frame = rendered["frame"].set_index("ticker")
         self.assertEqual(frame.loc["NVDA", "close"], 110.0)
@@ -421,7 +421,7 @@ class AutomationPageTests(unittest.TestCase):
                 admin_ops, "get_pipeline_schedule", return_value=schedule
             ), patch.object(admin_ops, "save_pipeline_schedule", side_effect=save):
                 st.cache_data.clear()
-                at = AppTest.from_file(str(ROOT / "automation_page.py")).run(timeout=30)
+                at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "combined" / "automation_page.py")).run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 text = " ".join(m.value for m in at.markdown)
                 self.assertIn("needs attention", text)

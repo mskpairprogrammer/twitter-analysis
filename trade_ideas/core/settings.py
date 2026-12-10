@@ -1,0 +1,290 @@
+"""Settings loader: config.toml for defaults, environment variables / .env to override.
+
+Secrets (API keys, ADMIN_PASSWORD) are read from the environment only and never
+live in config.toml. Run `python -m trade_ideas.core.settings [section]` to print the active config.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parents[2]  # project folder (trade_ideas/core/settings.py)
+load_dotenv(ROOT / ".env")  # does not override variables that are already set
+
+
+def resolve_path(value: str | os.PathLike) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else ROOT / path
+
+
+def _env(name: str) -> str:
+    return os.getenv(name, "").strip()
+
+
+CONFIG_PATH = resolve_path(_env("APP_CONFIG") or ROOT / "config.toml")
+_cache: dict[str, Any] | None = None
+
+
+def reload() -> dict[str, Any]:
+    """Re-read config.toml (used at first access and by tests)."""
+    global _cache
+    try:
+        with CONFIG_PATH.open("rb") as handle:
+            _cache = tomllib.load(handle)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Config file not found: {CONFIG_PATH}") from exc
+    return _cache
+
+
+def config() -> dict[str, Any]:
+    return _cache if _cache is not None else reload()
+
+
+def get(path: str) -> Any:
+    """Look up a dotted key such as 'llm.models.openai'."""
+    node: Any = config()
+    for part in path.split("."):
+        if not isinstance(node, dict) or part not in node:
+            raise KeyError(f"{CONFIG_PATH.name} is missing '{path}'")
+        node = node[part]
+    return node
+
+
+def section(name: str) -> dict[str, Any]:
+    value = get(name)
+    if not isinstance(value, dict):
+        raise KeyError(f"{CONFIG_PATH.name}: '{name}' must be a table")
+    return value
+
+
+# ----------------------------------------------------------------- common values
+
+
+def llm_provider() -> str:
+    return (_env("LLM_PROVIDER") or get("llm.provider")).strip().lower()
+
+
+def default_model(provider: str) -> str:
+    return get(f"llm.models.{provider}")
+
+
+def gemini_chat_models() -> list[str]:
+    """Configured Gemini models for the Combined scenario chat."""
+    try:
+        raw = get("llm.gemini_chat_models")
+    except KeyError:
+        raw = []
+    models = [str(item).strip() for item in (raw if isinstance(raw, list) else []) if str(item).strip()]
+    try:
+        default = default_model("gemini")
+    except KeyError:
+        default = ""
+    if default and default not in models:
+        models.append(default)
+    return models
+
+
+def gemini_chat_default() -> str:
+    """Model preselected in the Combined chat (listed first); empty means strongest available."""
+    try:
+        return str(get("llm.gemini_chat_default")).strip()
+    except KeyError:
+        return ""
+
+
+def target_url() -> str:
+    return _env("TARGET_URL") or get("scraper.target_url")
+
+
+def database_path() -> Path:
+    return resolve_path(_env("DB_PATH") or get("scraper.database"))
+
+
+def profile_dir() -> Path:
+    return resolve_path(get("scraper.profile_dir"))
+
+
+def task_name() -> str:
+    return _env("SCHEDULE_TASK_NAME") or get("schedule.task_name")
+
+
+def market_timezone() -> str:
+    return get("market.timezone")
+
+
+def stocktwits() -> dict[str, Any]:
+    """Stocktwits settings with defaults, so older config.toml files keep working."""
+    defaults: dict[str, Any] = {
+        "url": "https://mcp.stocktwits.com/mcp",
+        "token_file": "stocktwits_oauth.json",
+        "callback_port": 8765,
+        "browser_profile": "stocktwits_browser_profile",
+        "auto_renew_login": True,
+        "login_headless": True,
+        "google_account": "",
+        "lookback_days": 7,
+        "max_pages": 100,
+        "time_budget_s": 90,
+        "max_price_symbols": 5,
+        "auto_task_name": "StocktwitsAutoSync",
+        "auto_interval_minutes": 30,
+        "auto_review_days": 7,
+    }
+    try:
+        return {**defaults, **section("stocktwits")}
+    except KeyError:
+        return defaults
+
+
+PIPELINE_DEFAULTS: dict[str, Any] = {
+    "task_name": "TradeIdeasPipeline",
+    "interval_minutes": 60,
+    "market_hours_interval_minutes": 15,
+    "x_max_posts": 100,
+    "x_max_scrolls": 40,
+    "x_min_interval_minutes": 120,
+    "x_min_interval_market_minutes": 30,
+    "x_visible_login_retry": True,
+    "start_ollama": True,
+    "gemini_x_limit": 10,
+    "gemini_st_limit": 10,
+    "gemini_combined_limit": 10,
+    "step_timeout_minutes": 50,
+}
+
+
+def pipeline() -> dict[str, Any]:
+    """Unattended end-to-end pipeline settings (auto_pipeline.py) with defaults."""
+    try:
+        return {**PIPELINE_DEFAULTS, **section("pipeline")}
+    except KeyError:
+        return dict(PIPELINE_DEFAULTS)
+
+
+def edge() -> dict[str, Any]:
+    """Price-validation / backtest settings with defaults, so older config.toml files keep working."""
+    defaults: dict[str, Any] = {
+        "bars_range": "1y",
+        "stale_hours": 12,
+        "max_symbols_per_refresh": 400,
+        "download_workers": 12,
+        "request_timeout_s": 6,
+        "horizons": [1, 3, 5, 20],
+        "scorecard_horizon": 5,
+        "min_calls": 5,
+        "min_rr": 1.5,
+        "near_entry_pct": 0.5,
+        "tight_stop_atr": 0.5,
+        "velocity_spike": 3.0,
+        "benchmark": "SPY",
+        "cluster_days": 5,
+        "recent_fraction": 0.4,
+        "plan_fill_bars": 3,
+        "plan_hold_bars": 10,
+        "intraday_interval": "5m",
+        "intraday_stale_minutes": 30,
+        "slippage_bps": 10,
+        "shrinkage_calls": 20,
+        "return_cap_pct": 15.0,
+        "min_detail_score": 40,
+        "oos_fraction": 0.3,
+        "oos_min_calls": 20,
+        "candidate_pool": 200,
+        "auto_journal_top": 3,
+    }
+    try:
+        return {**defaults, **section("edge")}
+    except KeyError:
+        return defaults
+
+
+SAFETY_DEFAULTS: dict[str, Any] = {
+    "min_price": 5.0,
+    "min_dollar_volume": 5_000_000,
+    "earnings_lookahead_days": 14,
+    "hype_window_days": 3,
+    "hype_new_author_days": 14,
+    "hype_min_authors": 3,
+}
+RISK_DEFAULTS: dict[str, Any] = {
+    "account_size": 25_000,
+    "risk_per_trade_pct": 1.0,
+    "atr_stop_multiple": 1.5,
+    "max_open_positions": 8,
+    "correlation_threshold": 0.7,
+}
+ALERT_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "windows_toast": True,
+    "min_rank": 10,
+    "require_follow_author": True,
+    "taste_min": 0,
+}
+
+TASTE_DEFAULTS: dict[str, Any] = {
+    "x_handle": "",
+    "stocktwits_username": "",
+    "stocktwits_max_pages": 40,
+    "x_max_scrolls": 60,
+    "collect_interval_minutes": 360,
+    "embed_model": "nomic-embed-text",
+    "use_embeddings": True,
+    "auto_pull_embed_model": True,
+    "max_negatives": 6000,
+    "holdout_fraction": 0.25,
+    "min_likes": 20,
+    "lookback_days": 3,
+    "top_n": 30,
+    "agree_threshold": 0.8,
+    "tie_tier_pct": 0.5,
+    "edge_min_calls": 30,
+    "missed_scan": 600,
+}
+
+def _with_defaults(name: str, defaults: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return {**defaults, **section(name)}
+    except KeyError:
+        return dict(defaults)
+
+
+def safety() -> dict[str, Any]:
+    """Penny-stock, liquidity, earnings and hype filters."""
+    return _with_defaults("safety", SAFETY_DEFAULTS)
+
+
+def risk() -> dict[str, Any]:
+    """Position sizing and exposure limits."""
+    return _with_defaults("risk", RISK_DEFAULTS)
+
+
+def alerts() -> dict[str, Any]:
+    """When and how strong-setup alerts are sent."""
+    return _with_defaults("alerts", ALERT_DEFAULTS)
+
+
+def taste() -> dict[str, Any]:
+    """Liked-post collection and the "For you" taste model."""
+    return _with_defaults("taste", TASTE_DEFAULTS)
+
+def display_timezone() -> str:
+    try:
+        return get("market.display_timezone")
+    except KeyError:
+        return "America/Chicago"
+
+
+if __name__ == "__main__":
+    data = config() if len(sys.argv) < 2 or sys.argv[1] == "pipeline" else section(sys.argv[1])
+    if len(sys.argv) > 1 and sys.argv[1] == "pipeline":
+        data = pipeline()
+    if len(sys.argv) > 1 and sys.argv[1] == "schedule":
+        data = {**data, "task_name": task_name()}  # include the SCHEDULE_TASK_NAME override
+    print(json.dumps(data))

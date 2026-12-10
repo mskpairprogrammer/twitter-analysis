@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import extractors
-import settings
+from trade_ideas.core import extractors
+from trade_ideas.core import settings
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -109,7 +109,7 @@ class SettingsTests(unittest.TestCase):
 
     def test_cli_prints_a_section_for_powershell(self):
         result = subprocess.run(
-            [sys.executable, str(ROOT / "settings.py"), "schedule"],
+            [sys.executable, str(ROOT / "trade_ideas" / "core" / "settings.py"), "schedule"],
             capture_output=True, text=True, cwd=ROOT, env={**os.environ, "SCHEDULE_TASK_NAME": "CliTask"},
         )
         self.assertEqual(result.returncode, 0, result.stderr)

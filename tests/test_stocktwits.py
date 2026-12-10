@@ -19,16 +19,16 @@ import pandas as pd
 from mcp import MCPError
 from streamlit.testing.v1 import AppTest
 
-import chat_store
-import combined_rankings
-import dashboard
-import medallion
-import stocktwits_analysis
-import stocktwits_client
-import stocktwits_rankings
-import stocktwits_store
-import stocktwits_ui
-from extractors import ExtractionError, TradeTip
+from trade_ideas.core import chat_store
+from trade_ideas.combined import combined_rankings
+from trade_ideas.pages.x import dashboard
+from trade_ideas.core import medallion
+from trade_ideas.stocktwits import stocktwits_analysis
+from trade_ideas.stocktwits import stocktwits_client
+from trade_ideas.stocktwits import stocktwits_rankings
+from trade_ideas.stocktwits import stocktwits_store
+from trade_ideas.ui import stocktwits_ui
+from trade_ideas.core.extractors import ExtractionError, TradeTip
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -723,7 +723,7 @@ class ClientTests(unittest.TestCase):
                 asyncio.run(provider.context.redirect_handler("https://auth.example/authorize"))
 
     def test_saved_browser_retries_in_a_window_but_never_when_a_person_is_needed(self):
-        import stocktwits_browser
+        from trade_ideas.stocktwits import stocktwits_browser
 
         def run(outcomes):
             modes = []
@@ -1237,7 +1237,7 @@ class RankingTests(unittest.TestCase):
                 "import os, time\n"
                 "from pathlib import Path\n"
                 "from types import SimpleNamespace as N\n"
-                "import extractors\n"
+                "from trade_ideas.core import extractors\n"
                 "class FakeExtractor:\n"
                 "    def __init__(self, model, client=None):\n"
                 "        self.client = N(chat=N(completions=N(parse=self.parse)))\n"
@@ -1260,7 +1260,7 @@ class RankingTests(unittest.TestCase):
             try:
                 result = subprocess.run(
                     [sys.executable, "-c",
-                     "import sys; from pathlib import Path; import stocktwits_rankings; "
+                     "import sys; from pathlib import Path; from trade_ideas.stocktwits import stocktwits_rankings; "
                      "assert stocktwits_rankings.start(Path(sys.argv[1]), '2026-12-01', '2026-12-01')",
                      str(db_path)],
                     cwd=ROOT, env=env, capture_output=True, text=True, timeout=20,
@@ -1297,7 +1297,7 @@ class AnalysisWorkerTests(unittest.TestCase):
             (root / "sitecustomize.py").write_text(
                 "import os, time\n"
                 "from pathlib import Path\n"
-                "import extractors\n"
+                "from trade_ideas.core import extractors\n"
                 "class FakeExtractor:\n"
                 "    label = 'ollama:fake'\n"
                 "    def extract(self, post):\n"
@@ -1317,7 +1317,7 @@ class AnalysisWorkerTests(unittest.TestCase):
             try:
                 result = subprocess.run(
                     [sys.executable, "-c",
-                     "import sys; from pathlib import Path; import stocktwits_analysis; "
+                     "import sys; from pathlib import Path; from trade_ideas.stocktwits import stocktwits_analysis; "
                      "assert stocktwits_analysis.start(Path(sys.argv[1]))", str(db_path)],
                     cwd=ROOT, env=env, capture_output=True, text=True, timeout=20,
                 )
@@ -1482,7 +1482,7 @@ class PageTests(unittest.TestCase):
             with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
                 combined_rankings.extractors, "missing_key", return_value="GEMINI_API_KEY"
             ):
-                at = AppTest.from_file(str(ROOT / "combined_ideas.py")).run(timeout=30)
+                at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "combined" / "combined_ideas.py")).run(timeout=30)
             self.assertEqual(len(at.exception), 0, at.exception)
             self.assertTrue(any("GEMINI_API_KEY" in warning.value for warning in at.warning))
             button = next(b for b in at.button if b.label == "Consolidate with Gemini")
@@ -1565,7 +1565,7 @@ class PageTests(unittest.TestCase):
             ), patch.object(
                 combined_rankings, "list_gemini_chat_models", return_value=["gemini-2.5-pro", "gemini-2.5-flash"]
             ):
-                at = AppTest.from_file(str(ROOT / "combined_ideas.py"))
+                at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "combined" / "combined_ideas.py"))
                 # One shared window for both sources: X keeps x2 (11-29), Stocktwits keeps 101 and 102.
                 at.session_state["date_window_state"] = ("Custom", date(2026, 11, 29), date(2026, 12, 3))
                 at.run(timeout=30)
@@ -1623,7 +1623,7 @@ class PageTests(unittest.TestCase):
             with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
                 combined_rankings.extractors, "missing_key", return_value=None
             ), patch.object(combined_rankings, "list_gemini_chat_models", return_value=["gemini-2.5-flash"]):
-                at = AppTest.from_file(str(ROOT / "combined_ideas.py"))
+                at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "combined" / "combined_ideas.py"))
                 # The older single-day ranking wins when that day is the period being viewed.
                 at.session_state["date_window_state"] = ("Custom", date(2026, 12, 8), date(2026, 12, 8))
                 at.run(timeout=30)
@@ -1665,7 +1665,7 @@ class PageTests(unittest.TestCase):
             ), patch.object(
                 combined_rankings, "list_gemini_chat_models", side_effect=fake_list_models
             ), patch.object(combined_rankings, "chat_reply", side_effect=fake_chat_reply):
-                at = AppTest.from_file(str(ROOT / "combined_ideas.py")).run(timeout=30)
+                at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "combined" / "combined_ideas.py")).run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 # Initial page load must NOT trigger a blocking live network model fetch.
                 self.assertEqual(fetch_calls, [False])
@@ -1706,7 +1706,7 @@ class PageTests(unittest.TestCase):
                 dashboard, "trade_ideas_tab", create=True,
                 side_effect=AssertionError("Stocktwits must not depend on a cached dashboard tab"),
             ):
-                at = AppTest.from_file(str(ROOT / "stocktwits_pages" / "feed.py"))
+                at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "stocktwits" / "feed.py"))
                 at.query_params["start"] = "2026-12-01"
                 at.query_params["end"] = "2026-12-01"
                 at.run(timeout=30)
@@ -1739,7 +1739,7 @@ class PageTests(unittest.TestCase):
             with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
                 stocktwits_client, "is_connected", return_value=True
             ):
-                at = AppTest.from_file(str(ROOT / "stocktwits_pages" / "feed.py"))
+                at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "stocktwits" / "feed.py"))
                 at.query_params["start"] = "2026-11-20"
                 at.query_params["end"] = "2026-12-01"
                 at.run(timeout=30)
@@ -1787,7 +1787,7 @@ class PageTests(unittest.TestCase):
             with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
                 stocktwits_client, "is_connected", return_value=True
             ):
-                at = AppTest.from_file(str(ROOT / "stocktwits_pages" / "feed.py"))
+                at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "stocktwits" / "feed.py"))
                 at.query_params["start"] = "2026-12-01"
                 at.query_params["end"] = "2026-12-01"
                 at.run(timeout=30)
@@ -1817,7 +1817,7 @@ class PageTests(unittest.TestCase):
             ), patch.object(
                 stocktwits_analysis, "start", return_value=True,
             ) as classify:
-                at = AppTest.from_file(str(ROOT / "stocktwits_pages" / "feed.py")).run(timeout=30)
+                at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "stocktwits" / "feed.py")).run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 button = next(button for button in at.button if button.label.startswith("Classify all"))
                 button.click().run(timeout=30)
@@ -1832,7 +1832,7 @@ class PageTests(unittest.TestCase):
             with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
                 stocktwits_client, "is_connected", return_value=True
             ), patch.object(stocktwits_analysis, "status", side_effect=real_status) as status:
-                at = AppTest.from_file(str(ROOT / "stocktwits_pages" / "feed.py"))
+                at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "stocktwits" / "feed.py"))
                 at.session_state["st_analysis_status"] = stocktwits_analysis.AnalysisStatus(state="running", total=2)
                 at.query_params["start"] = "2026-12-01"
                 at.query_params["end"] = "2026-12-01"
@@ -1869,13 +1869,13 @@ class PageTests(unittest.TestCase):
                     stocktwits_store.extractors, "build_extractor", return_value=BlockingExtractor()
                 ), patch.object(stocktwits_analysis, "_spawn", side_effect=threaded_worker_process):
                     at = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
-                    at.switch_page("stocktwits_pages/feed.py").run(timeout=30)
+                    at.switch_page("trade_ideas/pages/stocktwits/feed.py").run(timeout=30)
                     self.assertEqual(len(at.exception), 0, at.exception)
                     next(button for button in at.button if button.label.startswith("Classify all")).click()
                     at.run(timeout=30)
                     self.assertTrue(entered.wait(5))
                     connected.return_value = False
-                    at.switch_page("stocktwits_pages/connection.py").run(timeout=30)
+                    at.switch_page("trade_ideas/pages/stocktwits/connection.py").run(timeout=30)
                     self.assertEqual(len(at.exception), 0, at.exception)
                     self.assertEqual(stocktwits_analysis.status(db_path).state, "running")
                     release.set()
@@ -1883,7 +1883,7 @@ class PageTests(unittest.TestCase):
                     while stocktwits_analysis.status(db_path).state == "running" and time.monotonic() < deadline:
                         time.sleep(0.01)
                     connected.return_value = True
-                    at.switch_page("stocktwits_pages/feed.py").run(timeout=30)
+                    at.switch_page("trade_ideas/pages/stocktwits/feed.py").run(timeout=30)
                     self.assertEqual(len(at.exception), 0, at.exception)
                     self.assertEqual(stocktwits_analysis.status(db_path).state, "completed")
                     with closing(medallion.connect(db_path)) as db:
@@ -1894,10 +1894,12 @@ class PageTests(unittest.TestCase):
     def test_shared_feed_module_imports_cleanly_in_any_order(self):
         # The live app imports dashboard -> feed_ui first; a module-level cycle once left
         # trade_ideas_ui holding a half-initialised feed_ui (tests import in a different order).
-        for order in ("feed_ui, dashboard, trade_ideas_ui", "dashboard, feed_ui, trade_ideas_ui", "trade_ideas_ui"):
+        ui, page = "trade_ideas.ui", "trade_ideas.pages.x"
+        for order in (f"{ui}.feed_ui, {page}.dashboard, {ui}.trade_ideas_ui",
+                      f"{page}.dashboard, {ui}.feed_ui, {ui}.trade_ideas_ui", f"{ui}.trade_ideas_ui"):
             with self.subTest(order=order):
                 result = subprocess.run(
-                    [sys.executable, "-c", f"import {order}; import trade_ideas_ui as t; t.feed_ui.profile_links"],
+                    [sys.executable, "-c", f"import {order}; import trade_ideas.ui.trade_ideas_ui as t; t.feed_ui.profile_links"],
                     cwd=ROOT, capture_output=True, text=True, timeout=120,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr[-2000:])
@@ -1910,12 +1912,12 @@ class PageTests(unittest.TestCase):
                 stocktwits_client, "is_connected", return_value=True
             ):
                 at = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
-                at.switch_page("dashboard.py").run(timeout=30)
+                at.switch_page("trade_ideas/pages/x/dashboard.py").run(timeout=30)
                 x_metrics = [m.label for m in at.metric]
                 x_tabs = [t.label for t in at.tabs]
                 x_buttons = [b.label for b in at.button if "sync" in b.key or "refresh_prices" in b.key]
                 x_selects = [s.label for s in at.selectbox]
-                at.switch_page("stocktwits_pages/feed.py").run(timeout=30)
+                at.switch_page("trade_ideas/pages/stocktwits/feed.py").run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 st_metrics = [m.label for m in at.metric]
                 st_tabs = [t.label for t in at.tabs]
@@ -1938,7 +1940,7 @@ class PageTests(unittest.TestCase):
                 at = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 at.sidebar.radio[0].set_value("Last 30 days").run(timeout=30)
-                for page in ("stocktwits_pages/feed.py", "combined_ideas.py", "dashboard.py"):
+                for page in ("trade_ideas/pages/stocktwits/feed.py", "trade_ideas/pages/combined/combined_ideas.py", "trade_ideas/pages/x/dashboard.py"):
                     with self.subTest(page=page):
                         at.switch_page(page).run(timeout=30)
                         self.assertEqual(len(at.exception), 0, at.exception)
@@ -1947,7 +1949,7 @@ class PageTests(unittest.TestCase):
                         self.assertEqual(radios[0].value, "Last 30 days")
                 next(d for d in at.sidebar.date_input if d.label == "Created from").set_value(date(2026, 11, 1))
                 at.run(timeout=30)
-                at.switch_page("stocktwits_pages/feed.py").run(timeout=30)
+                at.switch_page("trade_ideas/pages/stocktwits/feed.py").run(timeout=30)
                 self.assertEqual(next(r for r in at.sidebar.radio if r.label == "Period").value, "Custom")
                 self.assertEqual(
                     next(d for d in at.sidebar.date_input if d.label == "Created from").value, date(2026, 11, 1)
@@ -1991,7 +1993,7 @@ class PageTests(unittest.TestCase):
             with patch.dict(os.environ, {"DB_PATH": str(db_path)}), patch.object(
                 stocktwits_client, "is_connected", return_value=True
             ), patch.object(stocktwits_client, "call", side_effect=fake_call):
-                at = AppTest.from_file(str(ROOT / "stocktwits_pages" / "pulse.py")).run(timeout=30)
+                at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "stocktwits" / "pulse.py")).run(timeout=30)
             self.assertEqual(len(at.exception), 0, at.exception)
             self.assertEqual(at.metric[0].value, "n/a")  # price
             self.assertEqual(at.metric[3].value, "n/a")  # bull_pct=None
@@ -2009,8 +2011,8 @@ class PageTests(unittest.TestCase):
 
         with patch.object(stocktwits_client, "is_connected", return_value=True), patch.object(
             stocktwits_client, "whoami", side_effect=fake_whoami
-        ), patch("admin_ops.get_stocktwits_schedule", return_value={"exists": False}):
-            at = AppTest.from_file(str(ROOT / "stocktwits_pages" / "connection.py"))
+        ), patch("trade_ideas.core.admin_ops.get_stocktwits_schedule", return_value={"exists": False}):
+            at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "stocktwits" / "connection.py"))
             at.run(timeout=30)
             at.run(timeout=30)
         self.assertEqual(len(at.exception), 0, at.exception)
@@ -2019,3 +2021,36 @@ class PageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LatestReviewAcrossJobsTests(unittest.TestCase):
+    """A longer period counts every reviewed post, not just the ones in the newest review run."""
+
+    def test_counts_span_review_runs_and_use_each_posts_latest_review(self):
+        import tempfile
+        from contextlib import closing
+
+        from trade_ideas.core import medallion
+        from trade_ideas.stocktwits import stocktwits_rankings as rankings
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "t.db"
+            with closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                for tid, day in (("a", "2026-12-07"), ("b", "2026-12-08"), ("c", "2026-12-09")):
+                    db.execute("INSERT INTO silver_tips (tweet_id, author, url, text, is_trading_tip, ticker, model, "
+                               "processed_at, market_date) VALUES (?, '@x', 'u', 't', 1, ?, 'm', 'now', ?)",
+                               (tid, tid.upper(), day))
+                for job, started, rows in (("old", 1.0, (("a", 30), ("b", 50))), ("new", 2.0, (("b", 70), ("c", 90)))):
+                    db.execute("INSERT INTO x_ranking_jobs (job_id, start_date, end_date, model, review_version, status, "
+                               "started_at, heartbeat_at) VALUES (?, 'd', 'd', 'm', ?, 'completed', ?, ?)",
+                               (job, rankings.REVIEW_VERSION, started, started))
+                    db.executemany("INSERT INTO x_ranking_queue (job_id, message_id, status, score) VALUES (?, ?, 'scored', ?)",
+                                   [(job, mid, score) for mid, score in rows])
+                db.commit()
+            self.assertEqual(rankings.scored_count(path, source="x", start_date="2026-12-09", end_date="2026-12-09"), 1)
+            self.assertEqual(rankings.scored_count(path, source="x", start_date="2026-12-07", end_date="2026-12-09"), 3)
+            ideas = rankings.top_ideas(path, source="x", limit=10, start_date="2026-12-07", end_date="2026-12-09")
+            self.assertEqual([(i["message_id"], i["score"]) for i in ideas], [("c", 90), ("b", 70), ("a", 30)])
+            self.assertEqual(rankings.available_tickers(path, source="x", start_date="2026-12-07", end_date="2026-12-08"),
+                             ["A", "B"])

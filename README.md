@@ -83,8 +83,8 @@ ollama pull llama3.2:latest            # reads the posts
 ollama pull nomic-embed-text           # helps "For you" match posts by meaning (optional; auto-downloaded)
 
 # 3. One-time sign-ins (both with Google)
-python x_trade_scraper.py --login
-python stocktwits_client.py login --browser
+python -m trade_ideas.x.x_trade_scraper --login
+python -m trade_ideas.stocktwits.stocktwits_client login --browser
 
 # 4. Open the app
 streamlit run app.py                   # http://localhost:8501
@@ -97,7 +97,7 @@ Then:
 3. In `config.toml`, set `[risk] account_size` and `risk_per_trade_pct` for your account.
 4. Optional: add email or phone alerts in `.env` (see `.env.example`).
 
-`.\install_shortcut.ps1` adds a desktop shortcut that opens the app in its own window.
+`.\scripts\install_shortcut.ps1` adds a desktop shortcut that opens the app in its own window.
 
 ---
 
@@ -164,11 +164,41 @@ flowchart LR
   that, retraining takes seconds.
 - **It stays on your PC.** Nothing about your likes or the model leaves it.
 
+### For you next to the Gemini ranking
+
+Your taste is shown beside the ranking, but it isn't trusted until it proves itself:
+
+```mermaid
+flowchart LR
+    R[✨ Gemini ranked table] --> C[⭐ taste column<br/>+ ⭐🎯 badge when a top-10 pick<br/>also matches your taste]
+    T[⭐ Taste model] --> C
+    T --> M[You'd like these, but they weren't ranked<br/>+ the reason for each]
+    T --> Q{Does your taste make money?<br/>unliked feed calls it rates highest<br/>vs the rest, 5 days vs SPY}
+    Q -- proven --> B[Taste breaks ties between ideas<br/>with similar evidence · optional alerts]
+    Q -- not proven --> D[Display only]
+```
+
+1. **Taste column and ⭐🎯 badge.** Each ranked idea shows how well its post matches your taste. The order
+   doesn't change.
+2. **"You'd like these, but they weren't ranked."** Under the table, posts from the ranking's period that
+   match your taste, each with the reason it was left out:
+   - not a trade idea;
+   - too little detail;
+   - weaker evidence or safety flags;
+   - muted author;
+   - not reviewed yet.
+3. **Does your taste make money?** For you › **Test my taste** (the pipeline also runs it after each
+   retrain). It prices every call with the Track record's honest rules and checks whether the unliked
+   calls the model rates highest beat the rest.
+   - Only if they clearly do does taste break ties in the ranking.
+   - If you set `[alerts] taste_min`, it can also trigger alerts.
+   - Until then, taste stays display-only.
+
 ---
 
 ## The automatic pipeline
 
-One Windows scheduled task (`auto_pipeline.py`) does everything:
+One Windows scheduled task (`trade_ideas/combined/auto_pipeline.py`) does everything:
 
 ```mermaid
 flowchart TD
@@ -221,6 +251,8 @@ flowchart LR
 ## Pages
 
 The sidebar has the section switcher and **one date panel**, shared by every page and by the pipeline.
+It defaults to **Last 3 days**, so a run early in the morning still ranks the previous session's ideas
+instead of the few posts made since midnight.
 
 | Section | Page | What it's for |
 |---|---|---|
@@ -249,7 +281,7 @@ The sidebar has the section switcher and **one date panel**, shared by every pag
 | `config.toml` (in git, no secrets) | Every default, by section: `[llm]` · `[scraper]` · `[stocktwits]` · `[pipeline]` · `[market]` · `[edge]` · `[safety]` · `[risk]` · `[alerts]` · `[chat]` · `[taste]` (For you) |
 | `.env` (never committed) | `GEMINI_API_KEY`, optional `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`, `ADMIN_PASSWORD`, alert channels (`SMTP_*`, `ALERT_EMAIL_TO`, `ALERT_NTFY_TOPIC`) |
 
-`python settings.py` prints the active settings.
+`python -m trade_ideas.core.settings` prints the active settings.
 
 ## What leaves your PC
 
@@ -270,14 +302,14 @@ this tool.
 ## Useful commands
 
 ```powershell
-python auto_pipeline.py                     # run the whole pipeline once, now
-python auto_pipeline.py --skip x_scrape     # leave out a step
-python auto_pipeline.py --force-gemini      # re-rank even if nothing is new
-python x_trade_scraper.py --max-posts 50    # scrape X only
-python stocktwits_client.py status          # check the Stocktwits sign-in
-python likes.py                             # collect new X and Stocktwits likes
-python likes.py --source x --full           # re-read all your X likes (backfill)
-python settings.py taste                    # show one settings section
+python -m trade_ideas.combined.auto_pipeline                     # run the whole pipeline once, now
+python -m trade_ideas.combined.auto_pipeline --skip x_scrape     # leave out a step
+python -m trade_ideas.combined.auto_pipeline --force-gemini      # re-rank even if nothing is new
+python -m trade_ideas.x.x_trade_scraper --max-posts 50    # scrape X only
+python -m trade_ideas.stocktwits.stocktwits_client status          # check the Stocktwits sign-in
+python -m trade_ideas.taste.likes                             # collect new X and Stocktwits likes
+python -m trade_ideas.taste.likes --source x --full           # re-read all your X likes (backfill)
+python -m trade_ideas.core.settings taste                    # show one settings section
 .\.venv\Scripts\python.exe -m unittest discover -s tests   # run the tests
 ```
 
@@ -285,33 +317,37 @@ python settings.py taste                    # show one settings section
 
 | Symptom | Fix |
 |---|---|
-| Automation says the X login expired | `python x_trade_scraper.py --login`, then sign in with Google |
+| Automation says the X login expired | `python -m trade_ideas.x.x_trade_scraper --login`, then sign in with Google |
 | Stocktwits isn't connected | Stocktwits › Connection › **Sign in with saved browser** |
 | No evidence scores or flags | Edge › Setups › **Refresh prices**, or wait for the next run |
 | Track record says "not enough data" | Normal at first: it needs about 30 top-10 ideas at least 5 trading days old |
 | For you says "Not trained yet" | Click **Collect my likes**. It needs 20 likes and some feed posts |
-| For you found few X likes | Run `python likes.py --source x --full`, then **Retrain now** |
+| For you found few X likes | Run `python -m trade_ideas.taste.likes --source x --full`, then **Retrain now** |
+| Taste never changes the ranking order | By design until **Does your taste make money?** passes. It needs 30 priced calls in the top taste quarter and a clear lead |
 | For you collected no X likes | The X sign-in expired (see the first row), or the scraper was using the browser; try again |
 | "Page not found" pop-up on a direct link | Close it. It's a Streamlit quirk right after start-up; the right page is open behind it |
 
 ## Project map
 
 ```
-app.py                     app entry point: sidebar, sections, pages
-auto_pipeline.py           the scheduled end-to-end run
-x_trade_scraper.py         X scraper          x_login.py             X auto re-login
-stocktwits_client.py       Stocktwits API     stocktwits_browser.py  Stocktwits auto sign-in
-extractors.py              LLM providers (Ollama, Gemini, OpenAI, Claude)
-combined_rankings.py       Gemini ranking and chat
-evidence.py · safety.py    evidence score · safety flags
-idea_tracker.py            track record of every ranking
-risk.py · alerts.py        sizing, exposure, decisions · alerts
-earnings.py · market_data.py   earnings calendar · daily and 5-minute prices
-likes.py · taste.py · taste_page.py   your likes · taste model · For you page
-chat_store.py              saved Gemini chats
-date_window.py · feed_ui.py    shared date panel · shared feed layout
-medallion.py · stocktwits_store.py   database schema
-edge_pages/ · stocktwits_pages/      pages          tests/   test suite
+app.py                  app entry point: sidebar, sections, pages (streamlit run app.py)
+launch_app.py           desktop-app launcher (used by the desktop shortcut)
+config.toml             settings          scripts/   Windows scheduled tasks, shortcut installer
+tests/                  test suite        docs/      full reference
+
+trade_ideas/
+  core/         settings, database schema (medallion), LLM providers (extractors), prices,
+                earnings, date window, saved chats, Admin operations, model comparison
+  x/            X scraper, X auto re-login, X review worker
+  stocktwits/   Stocktwits API client, auto sign-in, storage, reviews, scheduled sync
+  edge/         setups, evidence, safety flags, risk, scorecards, track record
+  combined/     Gemini ranking and chat, the scheduled end-to-end pipeline, alerts
+  taste/        your likes, the taste model, taste next to the ranking
+  ui/           shared feed and Stocktwits UI pieces
+  pages/        every Streamlit page: x/, stocktwits/, combined/, edge/
 ```
+
+Command-line tools run as modules from the project folder, e.g.
+`python -m trade_ideas.combined.auto_pipeline`.
 
 📖 Every flag, setting, table and edge case is in [docs/REFERENCE.md](docs/REFERENCE.md).

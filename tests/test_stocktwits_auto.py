@@ -11,12 +11,12 @@ from unittest.mock import patch
 from streamlit.testing.v1 import AppTest
 import streamlit as st
 
-import admin_ops
-import stocktwits_analysis
-import stocktwits_auto
-import stocktwits_client
-import stocktwits_rankings
-import stocktwits_store
+from trade_ideas.core import admin_ops
+from trade_ideas.stocktwits import stocktwits_analysis
+from trade_ideas.stocktwits import stocktwits_auto
+from trade_ideas.stocktwits import stocktwits_client
+from trade_ideas.stocktwits import stocktwits_rankings
+from trade_ideas.stocktwits import stocktwits_store
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -198,7 +198,7 @@ class ScheduleTests(unittest.TestCase):
 class ConnectionPageTests(unittest.TestCase):
     def test_connection_page_points_to_the_single_automation_page(self):
         with patch.object(stocktwits_client, "is_connected", return_value=False):
-            at = AppTest.from_file(str(ROOT / "stocktwits_pages" / "connection.py")).run(timeout=30)
+            at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "stocktwits" / "connection.py")).run(timeout=30)
         self.assertEqual(len(at.exception), 0, at.exception)
         self.assertTrue(any("Combined > Automation" in c.value for c in at.caption))
 

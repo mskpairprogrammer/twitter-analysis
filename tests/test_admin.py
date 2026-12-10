@@ -11,10 +11,10 @@ from unittest.mock import Mock, patch
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
-import admin_ops
-import medallion
+from trade_ideas.core import admin_ops
+from trade_ideas.core import medallion
 
-ADMIN_PAGE = Path(__file__).resolve().parent.parent / "pages" / "Admin.py"
+ADMIN_PAGE = Path(__file__).resolve().parent.parent / "trade_ideas" / "pages" / "x" / "Admin.py"
 
 
 class OpsTests(unittest.TestCase):
@@ -53,7 +53,7 @@ class OpsTests(unittest.TestCase):
         self.assertEqual(pid, 4321)
         self.assertEqual(
             command[2:],
-            ["x_trade_scraper.py", "--max-posts", "50", "--max-scrolls", "12",
+            ["-m", "trade_ideas.x.x_trade_scraper", "--max-posts", "50", "--max-scrolls", "12",
              "--target-url", "https://x.com/home", "--headless"],
         )
         self.assertEqual(popen.call_args.kwargs["cwd"], admin_ops.PROJECT_DIR)
@@ -110,7 +110,7 @@ class OpsTests(unittest.TestCase):
             "triggers": [
                 {"time": "07:00", "days": 62}, {"time": "19:00", "days": 62}, {"time": "11:00", "days": 65},
             ],
-            "arguments": "x_trade_scraper.py --max-posts 80 --max-scrolls 25 --log-file logs\\scrape.log",
+            "arguments": "-m trade_ideas.x.x_trade_scraper --max-posts 80 --max-scrolls 25 --log-file logs\\scrape.log",
         }
         with patch.object(admin_ops, "_powershell", return_value=json.dumps(payload)):
             schedule = admin_ops.get_schedule()

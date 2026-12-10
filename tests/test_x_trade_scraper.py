@@ -8,8 +8,8 @@ from unittest.mock import Mock, patch
 
 from playwright.sync_api import sync_playwright
 
-from extractors import ExtractionError
-from x_trade_scraper import (
+from trade_ideas.core.extractors import ExtractionError
+from trade_ideas.x.x_trade_scraper import (
     STAGNANT_SCROLL_LIMIT,
     FeedProcessor,
     TradeTip,
@@ -123,7 +123,7 @@ class ScraperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as profile, sync_playwright() as playwright:
             context = playwright.chromium.launch_persistent_context(profile, headless=True)
             try:
-                with patch("x_trade_scraper.time.sleep"):
+                with patch("trade_ideas.x.x_trade_scraper.time.sleep"):
                     context.add_cookies([{"name": "auth_token", "value": "x", "url": "https://x.com"}])
                     self.assertTrue(wait_for_manual_login(context))
                     context.pages[0].close()
@@ -218,10 +218,10 @@ class ScraperTests(unittest.TestCase):
         processor.process.return_value = False
         events = []
         page.mouse.wheel.side_effect = lambda x, y: events.append(("scroll", y))
-        with patch("x_trade_scraper.read_tweets", side_effect=lambda _: events.append(("read",)) or []), \
-             patch("x_trade_scraper.time.sleep"), \
-             patch("x_trade_scraper.random.randint", side_effect=[600, 50]), \
-             patch("x_trade_scraper.random.random", return_value=0):
+        with patch("trade_ideas.x.x_trade_scraper.read_tweets", side_effect=lambda _: events.append(("read",)) or []), \
+             patch("trade_ideas.x.x_trade_scraper.time.sleep"), \
+             patch("trade_ideas.x.x_trade_scraper.random.randint", side_effect=[600, 50]), \
+             patch("trade_ideas.x.x_trade_scraper.random.random", return_value=0):
             scrape(page, processor, 1)
         self.assertEqual(events, [("read",), ("scroll", 600), ("read",), ("scroll", -50), ("read",)])
 
@@ -230,7 +230,7 @@ class ScraperTests(unittest.TestCase):
         processor = Mock(max_posts=200, captured=70)
         processor.process.return_value = False
         output = io.StringIO()
-        with patch("x_trade_scraper.read_tweets", return_value=[]), patch("x_trade_scraper.time.sleep"), \
+        with patch("trade_ideas.x.x_trade_scraper.read_tweets", return_value=[]), patch("trade_ideas.x.x_trade_scraper.time.sleep"), \
              contextlib.redirect_stdout(output):
             scrape(page, processor, 2)
         self.assertIn("Limits: up to 200 new posts, 2 scrolls.", output.getvalue())
@@ -278,9 +278,9 @@ class ScraperTests(unittest.TestCase):
         processor = Mock(max_posts=100, captured=1)
         processor.process.return_value = False
         output = io.StringIO()
-        with patch("x_trade_scraper.read_tweets", return_value=[tweet("1")]), \
-             patch("x_trade_scraper.time.sleep"), \
-             patch("x_trade_scraper.random.random", return_value=1.0), \
+        with patch("trade_ideas.x.x_trade_scraper.read_tweets", return_value=[tweet("1")]), \
+             patch("trade_ideas.x.x_trade_scraper.time.sleep"), \
+             patch("trade_ideas.x.x_trade_scraper.random.random", return_value=1.0), \
              contextlib.redirect_stdout(output):
             scrape(page, processor, 20)
         self.assertEqual(page.mouse.wheel.call_count, STAGNANT_SCROLL_LIMIT)
@@ -368,7 +368,7 @@ class ScraperTests(unittest.TestCase):
             self.assertTrue((Path(directory) / "scrape.log.1").exists())
 
     def test_unicode_tip_prints_cleanly_after_utf8_stream_reconfigure(self):
-        from x_trade_scraper import _configure_utf8_streams
+        from trade_ideas.x.x_trade_scraper import _configure_utf8_streams
 
         raw = io.BytesIO()
         stream = io.TextIOWrapper(raw, encoding="cp1252")

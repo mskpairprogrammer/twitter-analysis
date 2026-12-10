@@ -2,7 +2,7 @@ import unittest
 
 from playwright.sync_api import sync_playwright
 
-import stocktwits_browser as sb
+from trade_ideas.stocktwits import stocktwits_browser as sb
 
 
 class StepTests(unittest.TestCase):
