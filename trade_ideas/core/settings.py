@@ -240,7 +240,7 @@ TASTE_DEFAULTS: dict[str, Any] = {
     "max_negatives": 6000,
     "holdout_fraction": 0.25,
     "min_likes": 20,
-    "lookback_days": 3,
+    "lookback_days": 1,
     "top_n": 30,
     "agree_threshold": 0.8,
     "tie_tier_pct": 0.5,

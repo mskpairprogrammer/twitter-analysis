@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -181,6 +182,45 @@ def status(path: Path, *, source: Source = "stocktwits") -> RankingStatus:
     if state == "running" and heartbeat < time.time() - stocktwits_analysis._LEASE_SECONDS:
         state, error = "error", "Review worker stopped responding; resume to retry"
     return RankingStatus(job_id, state, start_date, end_date, model, completed, total, failed, error, reused, version)
+
+
+def review_counts(
+    path: Path, start_date: str, end_date: str, *, source: Source = "stocktwits"
+) -> tuple[int, int]:
+    """(new, eligible): actionable posts in the range, and how many a normal review would send to Ollama.
+
+    Same rule as `start`: a post is reused when a saved review exists for its current text,
+    the current Ollama model and the current review version; every other post is new.
+    """
+    _, model = extractors.resolve_settings("ollama")
+    if source == "x":
+        posts_sql = "SELECT tweet_id, text FROM silver_tips WHERE is_trading_tip=1 AND market_date BETWEEN ? AND ?"
+        cache = "x_ranking_cache"
+    else:
+        posts_sql = (
+            "SELECT message_id, body FROM silver_st_messages "
+            "WHERE analysis_status='classified' AND is_trading_tip=1 AND market_date BETWEEN ? AND ?"
+        )
+        cache = "st_ranking_cache"
+    with closing(medallion.connect(path)) as db:
+        try:
+            posts = db.execute(posts_sql, (start_date, end_date)).fetchall()
+        except sqlite3.OperationalError:  # tables not created yet: nothing to review
+            return 0, 0
+        if not posts:
+            return 0, 0
+        try:
+            saved = set(db.execute(
+                f"SELECT message_id, text_hash FROM {cache} WHERE model=? AND review_version=?",
+                (model, REVIEW_VERSION),
+            ).fetchall())
+        except sqlite3.OperationalError:  # cache table not created yet: nothing reviewed
+            saved = set()
+    new = sum(
+        (message_id, hashlib.sha256((body or "").encode("utf-8")).hexdigest()) not in saved
+        for message_id, body in posts
+    )
+    return new, len(posts)
 
 
 def _dict_rows(cursor, row):

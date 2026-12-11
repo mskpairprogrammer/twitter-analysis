@@ -198,6 +198,105 @@ class TrainingTests(TempDb):
         learned = taste.profile(self.path)
         self.assertEqual(learned["authors"][0][0], "chartguy (Stocktwits)")
 
+    def test_source_offsets_use_likes_on_feed_posts_and_shift_the_rarer_source_down(self):
+        # Feed in the window: 100 X posts (you liked 10 of them) and 100 Stocktwits posts (1 liked).
+        for i in range(100):
+            self.add_x(f"f{i}", "a", f"x post {i}", days_ago=5)
+            self.add_st(5000 + i, "b", f"st post {i}", days_ago=5)
+        for i in range(10):
+            self.like("x", f"f{i}", "a", f"x post {i}", 5)
+        self.like("stocktwits", 5000, "b", "st post 0", 5)
+        for i in range(30):  # X likes on posts that never reached the feed must not count
+            self.like("x", f"elsewhere{i}", "c", "found by search", 5)
+        posts = [taste.Post(s, str(i), "a", "t", "u", None) for s in ("x", "stocktwits") for i in range(10)]
+        y = np.array(([1] + [0] * 9) * 2)  # training gives both sources the same 10% like rate
+        with self.db() as db:
+            offsets = taste.source_offsets(db, posts, y, until=NOW.isoformat())
+        self.assertEqual(offsets["x"], 0.0)
+        real_x, real_st = 11 / 102, 2 / 102  # smoothed (liked + 1) / (feed + 2)
+        expected = np.log(real_st / (1 - real_st)) - np.log(real_x / (1 - real_x))
+        self.assertAlmostEqual(offsets["stocktwits"], expected, places=3)
+
+        shifted = taste._shift(np.array([0.8, 0.8]), [posts[0], posts[10]], offsets)
+        self.assertAlmostEqual(shifted[0], 0.8)
+        self.assertLess(shifted[1], 0.5)
+        with self.db() as db:  # one source alone: nothing to compare, no shift
+            self.assertEqual(taste.source_offsets(db, posts[:10], y[:10], until=NOW.isoformat()), {})
+
+    def test_hidden_tickers_are_never_suggested_and_the_list_stays_full(self):
+        self.taste_world()
+        taste.train(self.path)
+        self.add_st(3001, "chartguy", "$AAA weekly chart breakout", 0.5, symbols=["AAA"])
+        self.add_st(3002, "chartguy", "$MU weekly chart breakout", 0.4)                 # cashtag only
+        self.add_st(3003, "other", "memory names breaking out", 0.3, symbols=["MU"])  # source tag only
+        self.add_st(3004, "other2", "$AAA and $MU weekly chart", 0.2, symbols=["AAA", "MU"])
+        self.add_st(3005, "other3", "$AAA chart", 0.1, symbols=["AAA"])
+        self.add_st(3006, "other4", "$BBB breakout above resistance", 0.05, symbols=["BBB"])
+        before = taste.suggestions(self.path, days=1, top=3, now=NOW)
+        self.assertIn("MU", {t for p in before for t in p["tickers"]})
+
+        self.assertEqual(taste.set_hidden_tickers(self.path, ["$mu", " MU ", ""]), ["MU"])
+        self.assertEqual(taste.hidden_tickers(self.path), ["MU"])
+        after = taste.suggestions(self.path, days=1, top=3, now=NOW)
+        self.assertEqual(len(after), 3)  # hidden posts are dropped before the top 3 are picked
+        self.assertFalse({"3002", "3003", "3004"} & {p["post_id"] for p in after})
+
+        only_aaa = taste.suggestions(self.path, days=1, top=3, only=["$aaa"], now=NOW)
+        self.assertTrue(only_aaa)
+        self.assertTrue(all("AAA" in p["tickers"] for p in only_aaa))
+        self.assertNotIn("MU", taste.window_tickers(self.path, days=1, now=NOW))  # hidden stays out
+        self.assertEqual(taste.window_tickers(self.path, days=1, now=NOW)[0], "AAA")  # most mentioned first
+
+        taste.set_hidden_tickers(self.path, [])
+        self.assertEqual(taste.hidden_tickers(self.path), [])
+
+    def test_for_you_page_hides_a_ticker_and_remembers_it(self):
+        import os
+        from streamlit.testing.v1 import AppTest
+
+        self.taste_world()
+        taste.train(self.path)
+        # The page uses the real clock and a 1-day default window: date these posts an hour ago, for real.
+        an_hour_ago = (NOW - datetime.now(timezone.utc)).total_seconds() / 86400 + 1 / 24
+        self.add_st(3001, "chartguy", "$AAA weekly chart breakout", an_hour_ago, symbols=["AAA"])
+        self.add_st(3002, "chartguy", "$MU weekly chart breakout", an_hour_ago, symbols=["MU"])
+        self.add_st(3003, "chartguy", "$BBB weekly chart breakout", an_hour_ago, symbols=["BBB"])
+        root = Path(__file__).resolve().parents[1]
+
+        def open_page():
+            app = AppTest.from_file(str(root / "app.py"), default_timeout=60).run()
+            app.switch_page("trade_ideas/pages/combined/taste_page.py").run()
+            self.assertFalse(app.exception, app.exception)
+            return app
+
+        def shown(app):  # the exact post texts on the page (cards, not "because you liked" excerpts)
+            return {m.value for m in app.markdown}
+
+        with patch.dict(os.environ, {"DB_PATH": str(self.path)}):
+            app = open_page()
+            self.assertIn("\\$MU weekly chart breakout", shown(app))
+            box = next(m for m in app.multiselect if m.label == "Hide tickers")
+            self.assertIn("MU", box.options)
+            box.set_value(["MU"]).run()
+            self.assertFalse(app.exception, app.exception)
+            self.assertEqual(taste.hidden_tickers(self.path), ["MU"])
+            self.assertNotIn("\\$MU weekly chart breakout", shown(app))
+            self.assertIn("\\$AAA weekly chart breakout", shown(app))
+
+            only = next(m for m in app.multiselect if m.label == "Show only tickers")
+            self.assertNotIn("MU", only.options)  # hidden tickers aren't offered
+            only.set_value(["BBB"]).run()
+            self.assertFalse(app.exception, app.exception)
+            self.assertIn("\\$BBB weekly chart breakout", shown(app))
+            self.assertNotIn("\\$AAA weekly chart breakout", shown(app))
+
+            reopened = open_page()  # a fresh session still hides MU, and Show only starts empty
+            self.assertEqual(next(m for m in reopened.multiselect if m.label == "Hide tickers").value, ["MU"])
+            self.assertEqual(next(m for m in reopened.multiselect if m.label == "Show only tickers").value, [])
+            self.assertEqual(next(s for s in reopened.slider if s.label == "Posted in the last (days)").value, 1)
+            self.assertNotIn("\\$MU weekly chart breakout", shown(reopened))
+            self.assertIn("\\$AAA weekly chart breakout", shown(reopened))
+
     def test_embeddings_are_cached_and_used(self):
         self.taste_world()
         self.overrides = {"use_embeddings": True}
