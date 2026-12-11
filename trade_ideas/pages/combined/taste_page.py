@@ -38,9 +38,15 @@ def _when(stamp: str | None) -> str:
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def _suggestions(db_path: str, source: str | None, days: int, top: int, version: tuple) -> list[dict]:
+def _suggestions(db_path: str, source: str | None, days: int, top: int, only: tuple, version: tuple) -> list[dict]:
     del version  # part of the cache key: a new model, like or verdict refreshes the list
-    return taste.suggestions(Path(db_path), source=source, days=days, top=top)
+    return taste.suggestions(Path(db_path), source=source, days=days, top=top, only=only)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _window_tickers(db_path: str, source: str | None, days: int, version: tuple) -> list[str]:
+    del version
+    return taste.window_tickers(Path(db_path), source=source, days=days)
 
 
 def _version(path: Path) -> tuple:
@@ -54,6 +60,11 @@ def _version(path: Path) -> tuple:
             if db.execute("SELECT name FROM sqlite_master WHERE name = 'st_messages'").fetchone() else "",
             db.execute("SELECT COALESCE(MAX(scraped_at), '') FROM bronze_tweets").fetchone()[0],
         )
+
+
+def _save_hidden(path: Path) -> None:
+    taste.set_hidden_tickers(path, st.session_state.get("taste_hidden", []))
+    _suggestions.clear()
 
 
 def collect_x(path: Path) -> str:
@@ -255,12 +266,30 @@ def main() -> None:
     days = mid.slider("Posted in the last (days)", 1, 14, int(cfg["lookback_days"]), key="taste_days")
     top = right.number_input("Show", 5, 100, int(cfg["top_n"]), step=5, key="taste_top")
     source = next((s for s, n in SOURCE_NAMES.items() if n == choice), None)
+    filter_slot = st.container()
     missing = [SOURCE_NAMES[s] for s in likes.SOURCES if s not in trained]
     if missing:
         st.caption(f"No likes collected from {', '.join(missing)} yet, so its posts aren't scored.")
-    picks = _suggestions(str(path), source, int(days), int(top), _version(path))
+    hidden = taste.hidden_tickers(path)
+    version = (*_version(path), tuple(hidden))
+    in_window = _window_tickers(str(path), source, int(days), version)  # most mentioned first
+    only = filter_slot.multiselect(
+        "Show only tickers", list(dict.fromkeys([*st.session_state.get("taste_only", []), *in_window])),
+        key="taste_only", accept_new_options=True, placeholder="All tickers",
+        help="Only suggest posts that mention at least one of these. Lasts for this session.",
+    )
+    filter_slot.multiselect(
+        "Hide tickers", list(dict.fromkeys([*hidden, *in_window])), default=hidden, key="taste_hidden",
+        accept_new_options=True, placeholder="Pick or type a ticker, e.g. MU",
+        on_change=_save_hidden, args=(path,),
+        help="Posts that mention any of these are never suggested. Saved, so they stay hidden next time. "
+             "This only filters the list; it doesn't teach the model anything.",
+    )
+    only = tuple(sorted({t.strip().lstrip("$").upper() for t in only if t.strip()}))
+    picks = _suggestions(str(path), source, int(days), int(top), only, version)
     if not picks:
-        st.info("No new feed posts in that window that you haven't liked or dismissed.")
+        st.info("No new feed posts in that window that you haven't liked or dismissed"
+                + (f" mentioning {', '.join(only)}." if only else ", outside your hidden tickers."))
     for index, item in enumerate(picks):
         suggestion_card(path, item, index)
     learned_section(path)

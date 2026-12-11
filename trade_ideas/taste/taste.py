@@ -26,13 +26,14 @@ import json
 import math
 import os
 import re
+import sqlite3
 import urllib.request
 import zlib
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 import numpy as np
 
@@ -65,6 +66,10 @@ CREATE TABLE IF NOT EXISTS taste_embeddings (
     vector BLOB NOT NULL,
     PRIMARY KEY (key, model)
 );
+CREATE TABLE IF NOT EXISTS taste_hidden_tickers (
+    ticker   TEXT PRIMARY KEY,
+    added_at TEXT NOT NULL
+);
 """
 
 
@@ -93,6 +98,13 @@ def ensure_schema(db) -> None:
 # ------------------------------------------------------------------ features
 
 
+def post_tickers(post: Post) -> set[str]:
+    """The post's tickers: its $cashtags plus the symbols its source tagged it with."""
+    text = html.unescape(post.text or "")
+    tickers = {t[1:].upper().rstrip(".") for t in re.findall(r"\$[A-Za-z][A-Za-z.]{0,6}", text)}
+    return tickers | {s.upper() for s in post.symbols}
+
+
 def tokens(post: Post) -> list[str]:
     """Readable feature names for one post (hashed into the model; kept for explanations)."""
     text = html.unescape(post.text or "")
@@ -100,8 +112,7 @@ def tokens(post: Post) -> list[str]:
     words = [w for w in _WORD.findall(lowered) if w not in _STOP and not w.startswith("$")]
     out = [f"w:{w}" for w in dict.fromkeys(words)]
     out += [f"b:{a}_{b}" for a, b in dict.fromkeys(zip(words, words[1:]))]
-    tickers = {t[1:].upper().rstrip(".") for t in re.findall(r"\$[A-Za-z][A-Za-z.]{0,6}", text)}
-    tickers |= {s.upper() for s in post.symbols}
+    tickers = post_tickers(post)
     out += [f"$:{t}" for t in sorted(tickers)]
     out.append(f"a:{post.source}:{post.author.lower().lstrip('@')}")
     out.append(f"src:{post.source}")
@@ -346,6 +357,29 @@ def feedback(db) -> dict[str, str]:
     return {f"{s}:{p}": v for s, p, v in db.execute("SELECT source, post_id, verdict FROM taste_feedback")}
 
 
+def _clean_ticker(ticker: str) -> str:
+    return ticker.strip().lstrip("$").upper().rstrip(".")
+
+
+def hidden_tickers(path: Path) -> list[str]:
+    """Tickers you never want suggested, sorted."""
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        return [t for (t,) in db.execute("SELECT ticker FROM taste_hidden_tickers ORDER BY ticker")]
+
+
+def set_hidden_tickers(path: Path, tickers: Iterable[str]) -> list[str]:
+    """Replace the hidden list (`mu`, `$MU` and `MU` are the same ticker). Returns the saved list."""
+    wanted = sorted({t for t in map(_clean_ticker, tickers) if t})
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        db.execute("DELETE FROM taste_hidden_tickers")
+        db.executemany("INSERT INTO taste_hidden_tickers(ticker, added_at) VALUES (?, ?)",
+                       [(t, medallion.utc_now()) for t in wanted])
+        db.commit()
+    return wanted
+
+
 def training_set(db, max_negatives: int) -> tuple[list[Post], np.ndarray, np.ndarray]:
     """Posts, labels (1 liked) and sample weights.
 
@@ -374,6 +408,60 @@ def training_set(db, max_negatives: int) -> tuple[list[Post], np.ndarray, np.nda
     for post in posts:
         post.tokens = tokens(post)
     return posts, y, weights
+
+
+def source_offsets(
+    db, posts: Sequence[Post], y: np.ndarray, *, until: str | None = None, days: int = 60, min_feed: int = 50,
+) -> dict[str, float]:
+    """Log-odds shift per source, so X and Stocktwits posts compare by how often you really like each.
+
+    Training gives every source the same like rate (negatives are split by likes), but in your feed
+    you may like, say, 1.5% of X posts and 0.2% of Stocktwits posts. Without this, a Stocktwits post
+    scores as if it were as likely to be liked as a similar X post. The shift is
+    log(real odds / training odds), measured over the `days` before `until` (default now), and is
+    scaled so the best source keeps its scores (shift 0) and the others move down. Sources with
+    fewer than `min_feed` feed posts in that window are left unshifted.
+    """
+    end = datetime.fromisoformat(until) if until else datetime.now(timezone.utc)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    start = (end - timedelta(days=days)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    stop = end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    # Feed posts in the window, and how many of those exact posts you liked. Likes on posts that never
+    # reached the stored feed (found by search, on a profile...) say nothing about this feed's rate.
+    feed_sql = {
+        "x": ("SELECT COUNT(*), COUNT(l.post_id) FROM bronze_tweets b "
+              "LEFT JOIN liked_posts l ON l.source = 'x' AND l.post_id = b.tweet_id "
+              "WHERE COALESCE(b.posted_at, b.scraped_at) >= ? AND COALESCE(b.posted_at, b.scraped_at) < ?"),
+        "stocktwits": ("SELECT COUNT(*), COUNT(l.post_id) FROM st_messages m "
+                       "LEFT JOIN liked_posts l ON l.source = 'stocktwits' AND l.post_id = CAST(m.message_id AS TEXT) "
+                       "WHERE m.created_at >= ? AND m.created_at < ?"),
+    }
+    shifts: dict[str, float] = {}
+    for source in sorted({p.source for p in posts}):
+        mask = np.array([p.source == source for p in posts])
+        train_likes, train_other = int(y[mask].sum()), int((1 - y[mask]).sum())
+        try:
+            feed, liked_n = db.execute(feed_sql[source], (start, stop)).fetchone()
+        except sqlite3.OperationalError:  # feed table missing
+            continue
+        if feed < min_feed or not train_likes or not train_other:
+            continue
+        real = (liked_n + 1) / (feed + 2)  # smoothed so a quiet month can't send it to zero
+        shifts[source] = math.log(real / (1 - real)) - math.log(train_likes / train_other)
+    if len(shifts) < 2:
+        return {}
+    best = max(shifts.values())
+    return {source: round(shift - best, 4) for source, shift in shifts.items()}
+
+
+def _shift(scores: np.ndarray, posts: Sequence[Post], offsets: dict[str, float] | None) -> np.ndarray:
+    """Apply per-source log-odds offsets to would-like probabilities."""
+    if not offsets:
+        return scores
+    clipped = np.clip(scores, 1e-9, 1 - 1e-9)
+    z = np.log(clipped / (1 - clipped)) + np.array([offsets.get(p.source, 0.0) for p in posts])
+    return sigmoid(z)
 
 
 def time_split(posts: Sequence[Post], y: np.ndarray, holdout: float) -> tuple[np.ndarray, np.ndarray]:
@@ -441,10 +529,16 @@ def train(
                                    "by_source": {s: int(sum(1 for p, l in zip(posts, y) if l and p.source == s))
                                                  for s in likes.SOURCES}}
         metrics["sources"] = [s for s, n in metrics["by_source"].items() if n]
+        # One per-source shift for the check and the saved model. It uses your recent feed (two numbers,
+        # not individual answers): the held-back likes reach back further than the stored feed does.
+        offsets = source_offsets(db, posts, y)
+        metrics["source_offset"] = offsets
         if len(test_idx) and y[train_idx].min() == 0 and y[train_idx].max() == 1:
             held = fit(X.take(train_idx), y[train_idx], weights[train_idx],
                        dense[train_idx] if dense is not None else None)
             scores = predict(held, X.take(test_idx), dense[test_idx] if dense is not None else None)
+            metrics["auc_without_source_adjust"] = auc(y[test_idx], scores)
+            scores = _shift(scores, [posts[int(i)] for i in test_idx], offsets)
             yt = y[test_idx]
             base = float(yt.mean())
             p10 = precision_at(yt, scores, 10)
@@ -492,7 +586,9 @@ def load(db) -> tuple[dict[str, Any], dict[str, Any]] | None:
         return None
     params = _unpack(row[1])
     params["embed_model"] = row[2]
-    return json.loads(row[0]), params
+    metrics = json.loads(row[0])
+    params["source_offset"] = metrics.get("source_offset") or {}  # older models: no shift
+    return metrics, params
 
 
 def load_metrics(path: Path) -> dict[str, Any] | None:
@@ -586,7 +682,8 @@ def _score(db, params: dict[str, Any], posts: Sequence[Post],
             dense = None
     if dense is None and params["v"].size:
         params = {**params, "v": np.zeros(0)}
-    return predict(params, Sparse([_row(p.tokens) for p in posts]), dense), params
+    scores = predict(params, Sparse([_row(p.tokens) for p in posts]), dense)
+    return _shift(scores, posts, params.get("source_offset")), params
 
 
 def posts_by_keys(db, keys: Sequence[tuple[str, str]]) -> list[Post]:
@@ -649,27 +746,60 @@ def window_posts(db, sources: Sequence[str], bounds: dict[str, tuple[str, str]],
     return posts_by_keys(db, keys)
 
 
+def _candidates(
+    db, metrics: dict[str, Any], liked_posts: Sequence[Post], *, source: str | None, days: int | None,
+    now: datetime | None,
+) -> list[Post]:
+    """Feed posts in the window from trained sources, not liked, dismissed or hidden by ticker."""
+    window = int(days or settings.taste()["lookback_days"])
+    since = ((now or datetime.now(timezone.utc)) - timedelta(days=window)).isoformat(timespec="seconds")
+    skip = {p.key for p in liked_posts} | set(feedback(db))
+    ensure_schema(db)
+    hidden = {t for (t,) in db.execute("SELECT ticker FROM taste_hidden_tickers")}
+    trained = metrics.get("sources") or list(likes.SOURCES)
+    wanted = [s for s in trained if source in (None, s)]
+    # SQL compares the stored text form; X stores ...000Z, Stocktwits ...Z, both sort as ISO.
+    return [p for p in _feed_posts(db, since=since[:19], sources=wanted)
+            if p.key not in skip and p.text.strip() and (p.posted_at or "") >= since
+            and not (hidden and post_tickers(p) & hidden)]
+
+
+def window_tickers(
+    path: Path, *, source: str | None = None, days: int | None = None, now: datetime | None = None,
+) -> list[str]:
+    """Tickers in the posts For you could suggest right now, most mentioned first."""
+    with closing(medallion.connect(path)) as db:
+        loaded = load(db)
+        if loaded is None:
+            return []
+        counts: dict[str, int] = {}
+        for post in _candidates(db, loaded[0], liked(db), source=source, days=days, now=now):
+            for ticker in post_tickers(post):
+                counts[ticker] = counts.get(ticker, 0) + 1
+    return sorted(counts, key=lambda t: (-counts[t], t))
+
+
 def suggestions(
     path: Path, *, source: str | None = None, days: int | None = None, top: int | None = None,
+    only: Iterable[str] | None = None,
     embed: Callable[[str, list[str]], list[list[float]]] | None = None, now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Recent feed posts you haven't liked or dismissed, best match first, with the reasons."""
+    """Recent feed posts you haven't liked or dismissed, best match first, with the reasons.
+
+    `only` keeps posts that mention at least one of those tickers. Like hidden tickers, it is applied
+    before the best `top` are picked, so the list stays full.
+    """
     cfg = settings.taste()
-    window = int(days or cfg["lookback_days"])
-    since = ((now or datetime.now(timezone.utc)) - timedelta(days=window)).isoformat(timespec="seconds")
+    wanted_tickers = {t for t in map(_clean_ticker, only or ()) if t}
     with closing(medallion.connect(path)) as db:
         loaded = load(db)
         if loaded is None:
             return []
         _metrics, params = loaded
         liked_posts = liked(db)
-        skip = {p.key for p in liked_posts} | set(feedback(db))
-        # SQL compares the stored text form; X stores ...000Z, Stocktwits ...Z, both sort as ISO.
-        trained = _metrics.get("sources") or list(likes.SOURCES)
-        wanted = [s for s in trained if source in (None, s)]
-        candidates = [p for p in _feed_posts(db, since=since[:19], sources=wanted)
-                      if p.key not in skip and p.text.strip()]
-        candidates = [p for p in candidates if (p.posted_at or "") >= since]
+        candidates = _candidates(db, _metrics, liked_posts, source=source, days=days, now=now)
+        if wanted_tickers:
+            candidates = [p for p in candidates if post_tickers(p) & wanted_tickers]
         if not candidates:
             return []
         scores, params = _score(db, params, candidates, embed)
@@ -686,7 +816,7 @@ def suggestions(
             out.append({
                 "source": post.source, "post_id": post.post_id, "author": post.author, "text": post.text,
                 "url": post.url, "posted_at": post.posted_at, "score": float(scores[int(i)]),
-                "reasons": _reasons(post, params),
+                "tickers": sorted(post_tickers(post)), "reasons": _reasons(post, params),
                 "because": None if similar is None else {
                     "author": similar.author, "text": similar.text, "url": similar.url, "source": similar.source},
             })

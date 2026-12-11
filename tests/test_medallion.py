@@ -233,7 +233,35 @@ class MedallionTests(unittest.TestCase):
         )
 
 
+def save_review(db, tweet_id, text, *, model=None, version=None):
+    """Write a saved review for a post, as a finished review would."""
+    import hashlib
+
+    db.execute(
+        "INSERT INTO x_ranking_cache (message_id,text_hash,model,review_version,score) VALUES (?,?,?,?,1)",
+        (tweet_id, hashlib.sha256(text.encode("utf-8")).hexdigest(),
+         model or stocktwits_rankings.extractors.resolve_settings("ollama")[1],
+         version or stocktwits_rankings.REVIEW_VERSION),
+    )
+
+
 class XRankingTests(unittest.TestCase):
+    def test_review_counts_skip_posts_with_a_current_saved_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                for i in range(1, 6):
+                    add_tip(db, str(i), "@a", "ABC", "bullish", "2026-11-27T15:00:00Z", is_tip=i != 5)
+                save_review(db, "1", "t")                       # current: reused
+                save_review(db, "2", "edited text")             # text changed since: review again
+                save_review(db, "3", "t", model="other-model")  # different model: review again
+                save_review(db, "4", "t", version="old")        # older prompt: review again
+                db.commit()
+            counts = stocktwits_rankings.review_counts
+            self.assertEqual(counts(path, "2026-11-27", "2026-11-27", source="x"), (3, 4))  # post 5 is not a tip
+            self.assertEqual(counts(path, "2026-11-28", "2026-11-28", source="x"), (0, 0))
+
     def test_x_review_snapshots_actionable_posts_and_resumes_failures(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "test.db"
@@ -1063,6 +1091,43 @@ class AnalyticsTests(unittest.TestCase):
 
 
 class DashboardTests(unittest.TestCase):
+    def test_review_button_counts_new_posts_and_turns_off_when_range_is_fully_reviewed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                for i in range(1, 4):
+                    add_tip(db, str(i), "@a", "ABC", "bullish", "2026-11-27T15:00:00Z")
+                    save_review(db, str(i), "t")
+                db.execute(
+                    "INSERT INTO x_ranking_jobs (job_id,start_date,end_date,model,review_version,status,started_at,heartbeat_at) "
+                    "VALUES ('done','2026-11-27','2026-11-27','m',?,'completed',?,?)",
+                    (stocktwits_rankings.REVIEW_VERSION, time.time(), time.time()),
+                )
+                db.executemany(
+                    "INSERT INTO x_ranking_queue (job_id,message_id,status,score,reused) VALUES ('done',?,'scored',1,1)",
+                    [(str(i),) for i in range(1, 4)],
+                )
+                db.commit()
+
+            def review_button(start):
+                app = AppTest.from_file(str(DASHBOARD), default_timeout=30)
+                app.query_params["start"] = app.query_params["end"] = start
+                app.run()
+                self.assertFalse(app.exception, app.exception)
+                return next(b for b in app.button if b.label.startswith("Review new or changed posts"))
+
+            with patch.dict(os.environ, {"DB_PATH": str(path)}):
+                done = review_button("2026-11-27")
+                self.assertEqual(done.label, "Review new or changed posts (0 new of 3)")
+                self.assertTrue(done.disabled)
+                with contextlib.closing(medallion.connect(path)) as db:
+                    add_tip(db, "4", "@a", "ABC", "bullish", "2026-11-27T16:00:00Z")
+                    db.commit()
+                fresh = review_button("2026-11-27")
+                self.assertEqual(fresh.label, "Review new or changed posts (1 new of 4)")
+                self.assertFalse(fresh.disabled)
+
     def test_x_top_ideas_limit_is_adjustable_without_starting_review(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "test.db"
@@ -1089,7 +1154,7 @@ class DashboardTests(unittest.TestCase):
                 ranked = next(table.value for table in app.dataframe if "score" in table.value.columns)
                 self.assertEqual(ranked.score.tolist(), list(range(55, 45, -1)))
                 self.assertTrue((ranked.entry == "Not extracted").all())
-                self.assertTrue(any("Review new or changed posts (55 eligible)" == button.label for button in app.button))
+                self.assertTrue(any("Review new or changed posts (55 new of 55)" == button.label for button in app.button))
                 slider = next(s for s in app.slider if s.label == "Number of ideas")
                 self.assertEqual((slider.min, slider.max, slider.value), (1, 50, 10))
                 slider.set_value(50).run()

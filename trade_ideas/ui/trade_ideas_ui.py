@@ -34,7 +34,6 @@ def trade_ideas_tab(
     )
     current = stocktwits_rankings.status(path, source=source)
     if source == "x":
-        eligible_sql = "SELECT COUNT(*) FROM silver_tips WHERE is_trading_tip=1 AND market_date BETWEEN ? AND ?"
         result_sql = (
             "SELECT q.score, COALESCE(m.posted_at,m.processed_at) AS created_at, m.author, m.url, m.text, "
             "q.ticker_quote AS ticker, q.direction_quote AS direction, q.entry_quote AS entry, "
@@ -50,10 +49,6 @@ def trade_ideas_tab(
         }
         key = "x"
     else:
-        eligible_sql = (
-            "SELECT COUNT(*) FROM silver_st_messages "
-            "WHERE analysis_status='classified' AND is_trading_tip=1 AND market_date BETWEEN ? AND ?"
-        )
         result_sql = (
             "SELECT q.score, m.created_at, m.username, m.url, m.body, q.ticker_quote AS ticker, "
             "q.direction_quote AS direction, q.entry_quote AS entry, q.target_quote AS target, "
@@ -68,19 +63,23 @@ def trade_ideas_tab(
             "body": st.column_config.TextColumn(width="large"),
         }
         key = "st"
-    if current.state == "running":
-        with closing(medallion.connect(path)) as db:
-            eligible = db.execute(eligible_sql, (start, end)).fetchone()[0]
-    else:
-        eligible = int(dashboard.load(str(path), eligible_sql, (start, end)).iloc[0, 0])
+    # One fresh read for both numbers, so the label never mixes cached and live counts.
+    unreviewed, eligible = stocktwits_rankings.review_counts(path, start, end, source=source)
     same_period = (current.start_date, current.end_date) == (start, end)
-    can_resume = same_period and current.review_version == stocktwits_rankings.REVIEW_VERSION and (
+    current_version = current.review_version == stocktwits_rankings.REVIEW_VERSION
+    can_resume = same_period and current_version and (
         current.state == "error" or (current.state == "completed" and current.failed > 0)
+    )
+    # Nothing to send to Ollama and the shown snapshot already covers exactly these posts.
+    up_to_date = (
+        unreviewed == 0 and same_period and current_version and current.state == "completed"
+        and current.failed == 0 and current.total == eligible
     )
     left, refresh, right = st.columns(3)
     if left.button(
-        f"Review new or changed posts ({eligible:,} eligible)",
-        disabled=eligible == 0 or current.state == "running",
+        f"Review new or changed posts ({unreviewed:,} new of {eligible:,})",
+        disabled=eligible == 0 or current.state == "running" or up_to_date,
+        help="Every post in this range already has a saved review." if up_to_date else None,
         key=f"{key}_rank_start",
     ):
         try:
