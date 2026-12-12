@@ -247,6 +247,16 @@ TASTE_DEFAULTS: dict[str, Any] = {
     "edge_min_calls": 30,
     "missed_scan": 600,
 }
+REGIME_DEFAULTS: dict[str, Any] = {
+    "index": "SPY",
+    "volatility": "VIX",
+    "trend_ma": 50,
+    "slope_ma": 20,
+    "slope_days": 5,
+    "vix_calm": 15.0,
+    "vix_stressed": 25.0,
+    "hard_filter": False,
+}
 
 def _with_defaults(name: str, defaults: dict[str, Any]) -> dict[str, Any]:
     try:
@@ -273,6 +283,11 @@ def alerts() -> dict[str, Any]:
 def taste() -> dict[str, Any]:
     """Liked-post collection and the "For you" taste model."""
     return _with_defaults("taste", TASTE_DEFAULTS)
+
+
+def regime() -> dict[str, Any]:
+    """Market regime (index trend and volatility) used to tag calls and flag ideas."""
+    return _with_defaults("regime", REGIME_DEFAULTS)
 
 def display_timezone() -> str:
     try:

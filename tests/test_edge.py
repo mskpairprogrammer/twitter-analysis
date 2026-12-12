@@ -13,6 +13,7 @@ from streamlit.testing.v1 import AppTest
 from trade_ideas.combined import combined_rankings
 from trade_ideas.edge import edge_store
 from trade_ideas.edge import evidence
+from trade_ideas.edge import flow_journal
 from trade_ideas.core import market_data
 from trade_ideas.core import medallion
 from trade_ideas.edge import scorecard
@@ -553,6 +554,296 @@ class EdgePageTests(unittest.TestCase):
                 self.assertEqual(len(at.exception), 0, (name, at.exception))
             journal = self.run_page("journal_page.py", path)
             self.assertEqual(journal.dataframe[0].value.loc[0, "outcome"], "🟢 Open")
+
+
+class FlowJournalTests(unittest.TestCase):
+    def add_put(self, path, **extra):
+        return flow_journal.add_trade(
+            path, ticker="nvda", instrument="put", action="sell", quantity=2, strike=125, expiry="2026-12-11",
+            opened_at="2026-12-11T10:07:00-06:00", underlying_entry=125.05, support=125.0, support_size=73239,
+            cvd=-5185988, cvd_trend="rising", book_pct=-53, **extra,
+        )
+
+    def test_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "f.db"
+            base = dict(ticker="NVDA", action="sell", quantity=1, opened_at="2026-12-11T10:00:00-06:00")
+            with self.assertRaises(ValueError):
+                flow_journal.add_trade(path, instrument="put", **base)  # option without strike/expiry
+            with self.assertRaises(ValueError):
+                flow_journal.add_trade(path, instrument="future", **base)
+            with self.assertRaises(ValueError):
+                flow_journal.add_trade(path, instrument="stock", **{**base, "ticker": "bad ticker"})
+            with self.assertRaises(ValueError):
+                flow_journal.add_trade(path, instrument="stock", **{**base, "quantity": 0})
+            stock = flow_journal.add_trade(path, instrument="stock", strike=100, expiry="2026-12-11", **base)
+            row = flow_journal.trades(path).set_index("id").loc[stock]
+            self.assertTrue(pd.isna(row.strike))  # strike/expiry ignored for stock
+            with self.assertRaises(ValueError):
+                flow_journal.update_trade(path, stock, label="great")
+            with self.assertRaises(ValueError):
+                flow_journal.update_trade(path, stock, ticker="AMD")
+
+    def test_short_put_pnl_labels_and_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "f.db"
+            win = self.add_put(path)  # premium unknown at first
+            loss = flow_journal.add_trade(path, ticker="SPY", instrument="stock", action="buy", quantity=10,
+                                          opened_at="2026-12-10T09:00:00-06:00", entry_price=600)
+            still_open = self.add_put(path, entry_price=0.5)
+            out = flow_journal.evaluate(flow_journal.trades(path)).set_index("id")
+            self.assertEqual(out.loc[win, "ticker"], "NVDA")
+            self.assertEqual(out.loc[win, "result"], "open")
+            self.assertEqual(out.loc[win, "support_gap"], 0.05)
+            self.assertEqual(out.loc[win, "strike_gap"], 0.05)
+
+            flow_journal.update_trade(path, win, status="closed", entry_price=0.85, exit_price=0.0, label="textbook")
+            flow_journal.update_trade(path, loss, status="closed", exit_price=595.5, label="not my setup")
+            out = flow_journal.evaluate(flow_journal.trades(path)).set_index("id")
+            self.assertEqual(out.loc[win, "pnl"], 170.0)  # sold 2 contracts at 0.85, expired worthless
+            self.assertEqual(out.loc[win, "result"], "win")
+            self.assertEqual(out.loc[loss, "pnl"], -45.0)
+            self.assertTrue(pd.isna(out.loc[still_open, "pnl"]))
+            first_close = out.loc[win, "closed_at"]
+            flow_journal.update_trade(path, win, status="closed", lesson="wall held")
+            self.assertEqual(flow_journal.trades(path).set_index("id").loc[win, "closed_at"], first_close)
+
+            stats = flow_journal.summary(out.reset_index())
+            self.assertEqual((stats["trades"], stats["open"], stats["closed"]), (3, 1, 2))
+            self.assertEqual(stats["win_rate"], 0.5)
+            self.assertEqual(stats["total_pnl"], 125.0)
+            self.assertEqual((stats["textbook_closed"], stats["textbook_win_rate"]), (1, 1.0))
+            self.assertIn(b"textbook", flow_journal.export_csv(out.reset_index()))
+            self.assertIsNone(flow_journal.summary(flow_journal.evaluate(flow_journal.trades(path).iloc[0:0]))["win_rate"])
+
+    def test_screenshots_replace_and_delete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "f.db"
+            trade = self.add_put(path)
+            with self.assertRaises(ValueError):
+                flow_journal.save_screenshot(path, trade, "entry", b"x", "notes.txt")
+            first = flow_journal.save_screenshot(path, trade, "entry", b"png1", "chart.PNG")
+            folder = flow_journal.screenshot_dir(path)
+            self.assertEqual((folder / first).read_bytes(), b"png1")
+            with patch.object(flow_journal, "datetime", wraps=flow_journal.datetime) as clock:
+                clock.now.return_value = pd.Timestamp("2030-01-01 00:00:00").to_pydatetime()
+                second = flow_journal.save_screenshot(path, trade, "entry", b"png2", "chart.png")
+            self.assertFalse((folder / first).exists())
+            self.assertEqual(flow_journal.trades(path).loc[0, "entry_shot"], second)
+            flow_journal.delete_trade(path, trade)
+            self.assertFalse((folder / second).exists())
+            self.assertTrue(flow_journal.trades(path).empty)
+
+    def test_page_renders_adds_and_closes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "f.db"
+            page = str(ROOT / "trade_ideas" / "pages" / "edge" / "trade_journal_page.py")
+            with patch.dict(os.environ, {"DB_PATH": str(path)}):
+                at = AppTest.from_file(page, default_timeout=30).run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                self.assertTrue(any("No trades yet" in i.value for i in at.info))
+                self.add_put(path, entry_price=0.85)
+                at = AppTest.from_file(page, default_timeout=30).run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+                table = at.dataframe[0].value
+                self.assertEqual(table.loc[0, "contract"], "sell 2 NVDA 125 put exp 2026-12-11")
+                self.assertEqual(table.loc[0, "result"], "open")
+                at.number_input[1].set_value(0.0)  # exit price in the close form
+                at.selectbox[1].set_value("closed")
+                at.selectbox[2].set_value("textbook")
+                next(b for b in at.button if b.label == "Save").click().run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+            row = flow_journal.evaluate(flow_journal.trades(path)).iloc[0]
+            self.assertEqual((row.status, row.pnl, row.label), ("closed", 170.0, "textbook"))
+
+
+def five_minute_bars(symbol, day, start, rows):
+    """``rows`` = [(high, low), ...] of consecutive 5-minute bars from ``start`` (HH:MM, market timezone)."""
+    first = pd.Timestamp(f"{day} {start}", tz=medallion.market_tz())
+    stamps = [(first + pd.Timedelta(minutes=5 * i)).tz_convert("UTC").isoformat() for i in range(len(rows))]
+    return pd.DataFrame({
+        "symbol": symbol, "ts": stamps, "open": [l for _, l in rows], "high": [h for h, _ in rows],
+        "low": [l for _, l in rows], "close": [l for _, l in rows], "volume": 1000.0,
+    })
+
+
+class FlowJournalOutcomeTests(unittest.TestCase):
+    DAY = "2026-12-11"
+
+    def row(self, **overrides):
+        base = {"instrument": "put", "action": "sell", "underlying_entry": 125.05, "support": 125.0,
+                "resistance": 126.2, "opened_at": pd.Timestamp(f"{self.DAY} 11:07", tz=medallion.market_tz()).isoformat()}
+        return pd.Series({**base, **overrides})
+
+    def replay(self, rows, start="11:10", now="2026-12-11 17:00", **overrides):
+        bars = five_minute_bars("NVDA", self.DAY, start, rows)
+        return flow_journal.replay(self.row(**overrides), bars, pd.Timestamp(now, tz=medallion.market_tz()))
+
+    def test_bias_from_instrument_and_action(self):
+        self.assertEqual(flow_journal.bias("put", "sell"), "bullish")
+        self.assertEqual(flow_journal.bias("call", "buy"), "bullish")
+        self.assertEqual(flow_journal.bias("stock", "buy"), "bullish")
+        self.assertEqual(flow_journal.bias("put", "buy"), "bearish")
+        self.assertEqual(flow_journal.bias("call", "sell"), "bearish")
+        self.assertEqual(flow_journal.bias("stock", "sell"), "bearish")
+
+    def test_replay_outcomes(self):
+        win = self.replay([(125.5, 125.03), (125.9, 125.4), (126.25, 125.8)])
+        self.assertEqual(win, {"pattern_outcome": "target first", "mfe_r": 10.67, "mae_r": -0.18,
+                               "run_r": 10.67, "target2_outcome": None, "complete": False})
+        # a wick 3 cents through 125.00 is inside the 0.05% tolerance (6 cents), so the level held
+        self.assertEqual(self.replay([(125.4, 124.97), (126.3, 125.5)])["pattern_outcome"], "target first")
+        self.assertEqual(self.replay([(125.4, 124.9), (126.3, 125.5)])["pattern_outcome"], "broke first")
+        self.assertEqual(self.replay([(126.3, 124.8)])["pattern_outcome"], "both in one bar")
+        # bars before the entry time are ignored
+        self.assertEqual(self.replay([(125.2, 124.5), (126.3, 125.5)], start="11:05")["pattern_outcome"], "target first")
+        bearish = self.replay([(125.3, 124.9)], instrument="call", action="sell", underlying_entry=126.1)
+        self.assertEqual(bearish["pattern_outcome"], "target first")  # aims at support
+        self.assertEqual(bearish["mfe_r"], 7.36)
+
+    def test_replay_unfinished_and_missing(self):
+        quiet = [(125.6, 125.2)]
+        self.assertEqual(self.replay(quiet, now="2026-12-11 12:00")["pattern_outcome"], "pending")
+        self.assertEqual(self.replay(quiet)["pattern_outcome"], "pending")  # close, but the last bars are missing
+        all_day = [(125.6, 125.2)] * 59  # 11:10 .. 15:55
+        self.assertEqual(self.replay(all_day)["pattern_outcome"], "neither by close")
+        self.assertEqual(self.replay([], start="11:10")["pattern_outcome"], "no bar data")
+        self.assertEqual(self.replay(quiet, resistance=None)["pattern_outcome"], "needs levels")
+
+    def test_add_passed_geometry_settle_and_outcome_table(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "f.db"
+            common = dict(instrument="put", action="sell", quantity=1, strike=125, expiry=self.DAY,
+                          opened_at=self.row()["opened_at"])
+            with self.assertRaises(ValueError):
+                flow_journal.add_trade(path, ticker="NVDA", support=126, resistance=125, **common)
+            with self.assertRaises(ValueError):
+                flow_journal.add_trade(path, ticker="NVDA", underlying_entry=127, support=125, resistance=126.2, **common)
+            with self.assertRaises(ValueError):
+                flow_journal.add_trade(path, ticker="NVDA", status="closed", **common)
+            taken = flow_journal.add_trade(path, ticker="NVDA", underlying_entry=125.05, support=125, resistance=126.2,
+                                           **common)
+            passed = flow_journal.add_trade(path, ticker="AMD", status="passed", underlying_entry=150.2, support=150,
+                                            resistance=152, **common)
+            waiting = flow_journal.add_trade(path, ticker="SPY", underlying_entry=600.5, support=600, resistance=603,
+                                             **common)
+            out = flow_journal.evaluate(flow_journal.trades(path)).set_index("id")
+            self.assertEqual(out.loc[taken, ["bias", "risk", "room", "rr"]].tolist(), ["bullish", 0.11, 1.15, 10.2])
+            self.assertEqual(out.loc[passed, "result"], "passed")
+            self.assertEqual(flow_journal.summary(out.reset_index())["passed"], 1)
+            self.assertEqual(flow_journal.unsettled_tickers(flow_journal.trades(path)), ["AMD", "NVDA", "SPY"])
+
+            bars = pd.concat([
+                five_minute_bars("NVDA", self.DAY, "11:10", [(126.3, 125.4)] * 59),  # through the close
+                five_minute_bars("AMD", self.DAY, "11:10", [(150.5, 149.5)]),
+                five_minute_bars("SPY", self.DAY, "11:10", [(601, 600.2)]),
+            ])
+            now = pd.Timestamp(f"{self.DAY} 17:00", tz=medallion.market_tz())
+            early = pd.Timestamp(f"{self.DAY} 12:00", tz=medallion.market_tz())
+            self.assertEqual(flow_journal.settle(path, bars, early), 1)  # only AMD: broken, so its run is over
+            self.assertEqual(flow_journal.settle(path, bars, now), 1)  # NVDA after the close; SPY's bars stop early
+            stored = flow_journal.trades(path).set_index("id")
+            self.assertEqual(stored.loc[taken, "pattern_outcome"], "target first")
+            self.assertEqual(stored.loc[passed, "pattern_outcome"], "broke first")
+            self.assertTrue(pd.isna(stored.loc[waiting, "pattern_outcome"]))
+            live = flow_journal.evaluate(flow_journal.trades(path), bars, now).set_index("id")
+            self.assertEqual(live.loc[waiting, "pattern_outcome"], "pending")
+            self.assertEqual(flow_journal.unsettled_tickers(flow_journal.trades(path)), ["SPY"])
+
+            flow_journal.update_trade(path, taken, status="closed", exit_price=0.2, entry_price=0.85, label="textbook")
+            table = flow_journal.outcome_table(flow_journal.evaluate(flow_journal.trades(path))).set_index("group")
+            self.assertEqual(table.loc["all", ["settled", "target_first"]].tolist(), [2, 1])
+            self.assertEqual(table.loc["taken", "hit_rate"], 1.0)
+            self.assertEqual(table.loc["passed", "hit_rate"], 0.0)
+            self.assertEqual(table.loc["label: textbook", "settled"], 1)
+            self.assertEqual(table.loc["label: unlabelled", "settled"], 1)
+
+            flow_journal.update_trade(path, passed, opened_at="2026-12-11T10:05:41-06:00", quantity=20)
+            moved = flow_journal.trades(path).set_index("id").loc[passed]
+            self.assertTrue(pd.isna(moved.pattern_outcome))  # a new entry time clears the outcome
+            self.assertEqual(moved.quantity, 20)
+            with self.assertRaises(ValueError):
+                flow_journal.update_trade(path, passed, quantity=0)
+            flow_journal.update_trade(path, taken, resistance=126.5)  # moving a level clears the outcome
+            self.assertTrue(pd.isna(flow_journal.trades(path).set_index("id").loc[taken, "pattern_outcome"]))
+            with self.assertRaises(ValueError):
+                flow_journal.update_trade(path, taken, support=127)
+            self.assertTrue(flow_journal.outcome_table(flow_journal.evaluate(flow_journal.trades(path).iloc[0:0])).empty)
+
+    def test_run_to_close_and_second_target(self):
+        rows = [(125.5, 125.03), (126.25, 125.8), (127.0, 126.1), (127.55, 126.8), (126.5, 126.2)]
+        live = self.replay(rows, now="2026-12-11 12:00", target2=127.0)
+        self.assertEqual(live["pattern_outcome"], "target first")
+        self.assertEqual((live["mfe_r"], live["run_r"]), (10.67, 22.22))  # stopped at 126.20 vs ran to 127.55
+        self.assertEqual(live["target2_outcome"], "reached")
+        self.assertFalse(live["complete"])  # target hit but the session is still running
+        self.assertEqual(self.replay(rows, now="2026-12-11 12:00", target2=128)["target2_outcome"], None)
+        full = self.replay(rows + [(126.5, 126.2)] * 54, target2=128)
+        self.assertEqual((full["target2_outcome"], full["complete"]), ("not reached", True))
+        # a later break ends the run; the breaking bar's high is ignored
+        broken = self.replay([(126.3, 125.4), (126.6, 125.9), (127.9, 124.8)], now="2026-12-11 12:00", target2=127.5)
+        self.assertEqual((broken["pattern_outcome"], broken["run_r"]), ("target first", 13.78))
+        self.assertEqual((broken["target2_outcome"], broken["complete"]), ("not reached", True))
+        self.assertIsNone(self.replay(rows)["target2_outcome"])
+
+    def test_second_target_validation_and_reset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "f.db"
+            common = dict(ticker="NVDA", quantity=1, strike=125, expiry=self.DAY, opened_at=self.row()["opened_at"],
+                          underlying_entry=125.05, support=125, resistance=126.2)
+            with self.assertRaises(ValueError):
+                flow_journal.add_trade(path, instrument="put", action="sell", target2=126.0, **common)
+            with self.assertRaises(ValueError):  # bearish: target 2 must be below support
+                flow_journal.add_trade(path, instrument="call", action="sell", target2=127.0, **common)
+            bearish = flow_journal.add_trade(path, instrument="call", action="sell", target2=124.0, **common)
+            trade = flow_journal.add_trade(path, instrument="put", action="sell", target2=127.0, **common)
+            out = flow_journal.evaluate(flow_journal.trades(path)).set_index("id")
+            self.assertEqual(out.loc[trade, ["room2", "rr2"]].tolist(), [1.95, 17.3])
+            self.assertEqual(out.loc[bearish, "room2"], 1.05)
+            bars = five_minute_bars("NVDA", self.DAY, "11:10", [(127.6, 125.4)] + [(126.5, 126.2)] * 58)
+            flow_journal.settle(path, bars, pd.Timestamp(f"{self.DAY} 17:00", tz=medallion.market_tz()))
+            stored = flow_journal.trades(path).set_index("id").loc[trade]
+            self.assertEqual((stored.target2_outcome, stored.run_r), ("reached", 22.67))
+            with self.assertRaises(ValueError):
+                flow_journal.update_trade(path, trade, target2=125.5)
+            flow_journal.update_trade(path, trade, target2=128.0)
+            reset = flow_journal.trades(path).set_index("id").loc[trade]
+            self.assertTrue(pd.isna(reset.settled_at) and pd.isna(reset.run_r) and pd.isna(reset.target2_outcome))
+
+    def test_second_version_table_gains_target2_columns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "v2.db"
+            v2 = flow_journal._SCHEMA.replace(
+                ",\n    target2          REAL,\n    run_r            REAL,\n    target2_outcome  TEXT", "")
+            self.assertNotIn("target2", v2)
+            with contextlib.closing(medallion.connect(path)) as db:
+                db.executescript(v2)
+                db.execute("INSERT INTO flow_trades (created_at, opened_at, ticker, instrument, action, quantity, "
+                           "pattern_outcome) VALUES ('t', '2026-12-11T10:07:00-06:00', 'NVDA', 'put', 'sell', 1, "
+                           "'target first')")
+                db.commit()
+            frame = flow_journal.trades(path)
+            self.assertEqual(frame.loc[0, "pattern_outcome"], "target first")
+            self.assertTrue(pd.isna(frame.loc[0, "target2"]))
+
+    def test_first_version_table_is_migrated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "old.db"
+            v1 = flow_journal._SCHEMA.split("status           TEXT")[0] + (
+                "status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),"
+                " closed_at TEXT, exit_price REAL, underlying_exit REAL, label TEXT, lesson TEXT, exit_shot TEXT);")
+            with contextlib.closing(medallion.connect(path)) as db:
+                db.executescript(v1)
+                db.execute("INSERT INTO flow_trades (created_at, opened_at, ticker, instrument, action, quantity, "
+                           "status, lesson) VALUES ('t', '2026-12-11T10:07:00-06:00', 'NVDA', 'put', 'sell', 1, "
+                           "'closed', 'kept')")
+                db.commit()
+            frame = flow_journal.trades(path)
+            self.assertEqual(frame.loc[0, "lesson"], "kept")
+            self.assertIn("pattern_outcome", frame.columns)
+            passed = flow_journal.add_trade(path, ticker="AMD", instrument="stock", action="buy", quantity=1,
+                                            opened_at="2026-12-11T10:00:00-06:00", status="passed")
+            self.assertEqual(flow_journal.trades(path).set_index("id").loc[passed, "status"], "passed")
 
 
 if __name__ == "__main__":

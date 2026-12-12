@@ -31,6 +31,7 @@ SOURCES: dict[str, list[st.Page]] = {
         st.Page("trade_ideas/pages/edge/signal_lab_page.py", title="Signal lab", icon="🧪", url_path="edge-signal-lab"),
         st.Page("trade_ideas/pages/edge/confluence_page.py", title="Confluence", icon="🧩", url_path="edge-confluence"),
         st.Page("trade_ideas/pages/edge/journal_page.py", title="Journal", icon="📓", url_path="edge-journal"),
+        st.Page("trade_ideas/pages/edge/trade_journal_page.py", title="Trade journal", icon="📒", url_path="edge-trade-journal"),
         st.Page("trade_ideas/pages/edge/track_record_page.py", title="Track record", icon="📈", url_path="edge-track-record"),
     ],
 }

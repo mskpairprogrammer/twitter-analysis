@@ -9,6 +9,7 @@ import streamlit as st
 
 from trade_ideas.edge import evidence
 from trade_ideas.core import market_data
+from trade_ideas.edge import regime
 from trade_ideas.edge import scorecard
 from trade_ideas.core import settings
 from trade_ideas.pages.edge import _common
@@ -26,8 +27,9 @@ def _featured_outcomes(db_path: str, version: tuple, horizons: tuple[int, ...]) 
         return calls
     universe = scorecard.collect_calls(path)
     scores = scorecard.collect_scores(path)
-    outcomes = scorecard.compute_outcomes(calls, market_data.load_bars(path), list(horizons))
-    return scorecard.add_features(outcomes, universe, scores)
+    bars = market_data.load_bars(path)
+    outcomes = scorecard.compute_outcomes(calls, bars, list(horizons))
+    return scorecard.add_features(outcomes, universe, scores, regime.table(bars))
 
 
 def main() -> None:

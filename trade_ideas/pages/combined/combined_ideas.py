@@ -23,6 +23,7 @@ from trade_ideas.core import extractors
 from trade_ideas.core import market_data
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
+from trade_ideas.edge import regime
 from trade_ideas.edge import setups
 from trade_ideas.stocktwits import stocktwits_rankings
 from trade_ideas.stocktwits import stocktwits_store
@@ -381,7 +382,7 @@ def _render_consolidated_results(
                 "evidence", format="%+.2f%%",
                 help="Expected 5-day return vs SPY from measured history (author record + validated signals).",
             ),
-            "safety_flags": st.column_config.TextColumn("flags", help="Penny stock, thin volume, earnings, stale, hype."),
+            "safety_flags": st.column_config.TextColumn("flags", help="Penny stock, thin volume, earnings, stale, hype, against the market trend."),
             "taste": st.column_config.ProgressColumn(
                 "taste", min_value=0, max_value=100, format="%.0f%%",
                 help="How much this post looks like the ones you like (Combined › For you). 50% is neutral.",
@@ -539,6 +540,20 @@ def _chat_section(
     st.rerun()
 
 
+def _market_badge(path: Path) -> None:
+    """One line on the market regime ideas are judged against (from cached SPY and VIX closes)."""
+    try:
+        state = regime.current(path)
+    except Exception:  # noqa: BLE001 - a badge must never break the page
+        return
+    note = ""
+    if state.trend in ("up", "down"):
+        against = "shorts" if state.trend == "up" else "longs"
+        skipped = " and kept out of alerts" if settings.regime()["hard_filter"] else ""
+        note = f" {against.capitalize()} are flagged *Against market*{skipped}."
+    st.info(f"**Market regime:** {state.summary()}.{note}", icon="🌡️")
+
+
 def main() -> None:
     if not st.session_state.get("_app_shell"):
         st.set_page_config(page_title="Combined trade ideas", page_icon="🧭", layout="wide")
@@ -555,6 +570,7 @@ def main() -> None:
         medallion.init_schema(db)
         stocktwits_store.ensure_schema(db)
         combined_rankings.ensure_schema(db)
+    _market_badge(path)
 
     x_status = stocktwits_rankings.status(path, source="x")
     st_status = stocktwits_rankings.status(path, source="stocktwits")
@@ -606,9 +622,9 @@ def main() -> None:
     )
 
     col1, col2, col3 = st.columns(3)
-    x_limit = col1.slider("X ideas to send", min_value=1, max_value=50, value=10, key="combined_x_limit")
-    st_limit = col2.slider("Stocktwits ideas to send", min_value=1, max_value=50, value=10, key="combined_st_limit")
-    combined_limit = col3.slider("Combined ranking size", min_value=1, max_value=50, value=10, key="combined_limit")
+    x_limit = col1.slider("X ideas to send", min_value=1, max_value=50, value=30, key="combined_x_limit")
+    st_limit = col2.slider("Stocktwits ideas to send", min_value=1, max_value=50, value=30, key="combined_st_limit")
+    combined_limit = col3.slider("Combined ranking size", min_value=1, max_value=50, value=30, key="combined_limit")
 
     missing = extractors.missing_key("gemini")
     no_reviews = x_status.job_id is None and st_status.job_id is None

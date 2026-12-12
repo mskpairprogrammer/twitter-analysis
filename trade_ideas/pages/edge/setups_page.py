@@ -10,6 +10,7 @@ from pathlib import Path
 from trade_ideas.combined import combined_rankings
 from trade_ideas.edge import edge_store
 from trade_ideas.edge import evidence
+from trade_ideas.edge import regime
 from trade_ideas.core import market_data
 from trade_ideas.edge import risk
 from trade_ideas.edge import safety
@@ -38,6 +39,7 @@ def _regime(path) -> None:
             if dist is not None:
                 parts.append(f"{dist:+.1f}% vs {window}d")
         column.metric(symbol, f"${quote['price']:,.2f}", delta=" · ".join(parts) or None, delta_color="off")
+    st.caption(f"**Market regime:** {regime.current(path).summary()}")
 
 
 def main() -> None:
@@ -63,7 +65,8 @@ def main() -> None:
     top_left, top_right = st.columns([4, 1], vertical_alignment="bottom")
     top_left.caption(f"{len(ideas)} ideas · {len(set(symbols)) - 2} tickers")
     if top_right.button("🔄 Refresh prices", key="setups_refresh", width="stretch"):
-        _common.refresh_prices(path, symbols, "setups")
+        market = settings.regime()
+        _common.refresh_prices(path, sorted(set(symbols) | {str(market["index"]), str(market["volatility"])}), "setups")
         st.rerun()
     _common.show_refresh_result("setups")
     _regime(path)

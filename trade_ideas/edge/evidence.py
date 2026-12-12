@@ -7,7 +7,7 @@
   with the average of all authors as if they had `shrinkage_calls` extra average calls, so a lucky
   2-for-2 author doesn't outrank a steady 60-call one.
 * **Signals, walk-forward.** For each Signal-lab feature bucket (setup detail, stated plan, R:R,
-  confluence, velocity) the effect is measured on older calls and re-measured on the newest
+  confluence, velocity, call vs market trend, market volatility) the effect is measured on older calls and re-measured on the newest
   `oos_fraction` of calls. Only buckets whose effect has the same sign in both halves, is more than
   one standard error from zero in each, and has enough calls in each, count; the smaller of the two
   effects is used, shrunk the same way.
@@ -26,6 +26,7 @@ import pandas as pd
 
 from trade_ideas.edge import edge_store
 from trade_ideas.core import market_data
+from trade_ideas.edge import regime
 from trade_ideas.edge import scorecard
 from trade_ideas.core import settings
 from trade_ideas.edge import setups
@@ -43,6 +44,7 @@ class Evidence:
     scores: pd.DataFrame = field(default_factory=pd.DataFrame)
     verdicts: dict[tuple[str, str], str] = field(default_factory=dict)
     notes: dict[tuple[str, str], str] = field(default_factory=dict)
+    regimes: pd.DataFrame = field(default_factory=pd.DataFrame)  # regime.table: one row per index trading day
 
     @property
     def available(self) -> bool:
@@ -100,8 +102,9 @@ def build(path: Path, *, bars: pd.DataFrame | None = None, calls: pd.DataFrame |
         calls = scorecard.backtest_calls(path) if calls is None else calls
         universe = scorecard.collect_calls(path)
         scores = scorecard.collect_scores(path)
+        regimes = regime.table(bars)
         outcomes = scorecard.compute_outcomes(calls, bars)
-        outcomes = scorecard.add_features(outcomes, universe, scores)
+        outcomes = scorecard.add_features(outcomes, universe, scores, regimes)
     except Exception:  # noqa: BLE001 - evidence is enrichment; a failure falls back to detail ranking
         return Evidence(horizon=horizon)
     column, label = scorecard.pick_basis(outcomes, horizon)
@@ -111,7 +114,7 @@ def build(path: Path, *, bars: pd.DataFrame | None = None, calls: pd.DataFrame |
         outcomes[column] = outcomes[column].clip(-cap, cap)
     scored = outcomes[outcomes[column].notna()] if column in outcomes else outcomes.iloc[0:0]
     if scored.empty:
-        return Evidence(horizon=horizon, basis=label, universe=universe, scores=scores)
+        return Evidence(horizon=horizon, basis=label, universe=universe, scores=scores, regimes=regimes)
     global_mean = float(scored[column].mean())
     authors = {}
     for (source, key), group in scored.groupby(["source", "author_key"]):
@@ -124,7 +127,7 @@ def build(path: Path, *, bars: pd.DataFrame | None = None, calls: pd.DataFrame |
     card = scorecard.author_scorecard(outcomes)
     verdicts = scorecard.verdict_map(card)
     notes = {(r.source, r.author_key): n for r in card.itertuples(index=False) if (n := scorecard.author_note(r))}
-    return Evidence(horizon, label, global_mean, authors, effects, oos, universe, scores, verdicts, notes)
+    return Evidence(horizon, label, global_mean, authors, effects, oos, universe, scores, verdicts, notes, regimes)
 
 
 def _dates(frame: pd.DataFrame) -> list[str]:
@@ -159,7 +162,7 @@ def score(ev: Evidence, ideas: pd.DataFrame) -> pd.DataFrame:
         "call_date": [str(d)[:10] for d in _dates(out)],
         "message_id": out["message_id"].astype(str),
     })
-    features = scorecard.add_features(calls, ev.universe, ev.scores) if ev.effects else calls
+    features = scorecard.add_features(calls, ev.universe, ev.scores, ev.regimes) if ev.effects else calls
     evidence, notes, verdicts = [], [], []
     for position, (source, key) in enumerate(zip(out["source"], keys)):
         parts = []
