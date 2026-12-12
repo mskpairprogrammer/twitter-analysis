@@ -177,7 +177,7 @@ sync_interval_minutes = 360     # the pipeline syncs at most this often
 liked_max_pages = 20            # 50 likes per page (1 API quota unit each)
 min_duration_seconds = 180      # skip Shorts and clips shorter than this
 markets_only = true             # suggest only videos about trading, investing, markets or the economy
-lookback_days = 7               # suggest uploads this recent (page default)
+lookback_days = 2               # suggest uploads this recent (page default)
 top_n = 50                      # videos shown (page default); favorite channels are pinned first
 per_channel = 3                 # most picks from one channel (the rest fill in only if the list is short)
 # Names or channel ids: their recent uploads are always shown first, and the markets-only filter is skipped.
