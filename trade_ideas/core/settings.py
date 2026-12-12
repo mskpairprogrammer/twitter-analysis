@@ -253,6 +253,7 @@ TASTE_DEFAULTS: dict[str, Any] = {
     "min_likes": 20,
     "lookback_days": 1,
     "top_n": 30,
+    "per_author": 6,
     "agree_threshold": 0.8,
     "tie_tier_pct": 0.5,
     "edge_min_calls": 30,

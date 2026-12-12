@@ -892,7 +892,8 @@ def suggestions(
         if not candidates:
             return []
         scores, params = _score(db, params, candidates, embed)
-        order = _diverse(candidates, np.argsort(-scores, kind="mergesort"), int(top or cfg["top_n"]))
+        order = _diverse(candidates, np.argsort(-scores, kind="mergesort"), int(top or cfg["top_n"]),
+                         per_author=int(cfg["per_author"]))
         for post in liked_posts:
             post.tokens = tokens(post)
         liked_words = [(p, {t for t in p.tokens if t.startswith(("w:", "$:"))}) for p in liked_posts]
