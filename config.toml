@@ -175,6 +175,7 @@ enabled = true                  # the pipeline syncs and retrains once you've si
 client_secret_file = "youtube_client_secret.json"   # OAuth "Desktop app" client from Google Cloud (git-ignored)
 token_dir = "youtube_tokens"                       # one sign-in per YouTube account, refreshed automatically (git-ignored)
 sync_interval_minutes = 360     # the pipeline syncs at most this often
+sync_window = ["01:00", "06:00"]  # ... and only in these local hours (display_timezone); [] = any time. Sync now works any time
 liked_max_pages = 20            # 50 likes per page (1 API quota unit each)
 min_duration_seconds = 180      # skip Shorts and clips shorter than this
 markets_only = true             # suggest only videos about trading, investing, markets or the economy
@@ -189,11 +190,13 @@ favorite_channels = [
     "SMB Capital",
     "HJTrades",
     "Allen Reminick, Market Forecast Mastery",
+    "The Traveling Trader",
+    "tastylive",
 ]
 max_negatives = 3000            # unliked subscription uploads sampled for training
 min_likes = 20                  # liked videos needed before training
 holdout_fraction = 0.25         # newest share kept back to measure the model honestly
-classify_per_run = 400          # uploads tagged markets / not by the local model per sync
+classify_per_run = 1000         # uploads tagged markets / not by the local model per sync
 
 # Position sizing and exposure (Setups and Journal pages).
 [risk]

@@ -33,6 +33,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from trade_ideas.combined import alerts
 from trade_ideas.youtube import yt_client
@@ -386,6 +387,16 @@ def run_likes(
     return ", ".join(notes)
 
 
+def in_window(moment: datetime, window: list[str] | tuple[str, ...], tz: str) -> bool:
+    """Whether `moment` falls in a ["HH:MM", "HH:MM"] local-time window (it may cross midnight); empty means always."""
+    if not window:
+        return True
+    start, end = (tuple(int(part) for part in str(t).split(":")) for t in window)
+    local = moment.astimezone(ZoneInfo(tz))
+    now = (local.hour, local.minute)
+    return start <= now < end if start <= end else now >= start or now < end
+
+
 def run_youtube(
     path: Path, *,
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
@@ -398,9 +409,12 @@ def run_youtube(
         raise Skipped("YouTube is turned off in config.toml")
     if not yt_client.signed_in():
         raise Skipped("not signed in to YouTube (Combined > YouTube for you)")
+    moment = now()
+    window = cfg.get("sync_window") or []
+    if not in_window(moment, window, settings.display_timezone()):
+        raise Skipped(f"syncs only between {window[0]} and {window[1]} (Sync now works any time)")
     with closing(medallion.connect(path)) as db:
         last = yt_store.last_sync(db)
-    moment = now()
     if last and last["status"] == "ok" and moment - datetime.fromisoformat(last["at"]) < timedelta(
             minutes=int(cfg["sync_interval_minutes"])):
         raise Skipped(f"synced under {cfg['sync_interval_minutes']} min ago")

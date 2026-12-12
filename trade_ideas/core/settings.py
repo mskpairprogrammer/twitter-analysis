@@ -307,7 +307,8 @@ YOUTUBE_DEFAULTS: dict[str, Any] = {
     "max_negatives": 3000,
     "min_likes": 20,
     "holdout_fraction": 0.25,
-    "classify_per_run": 400,
+    "classify_per_run": 1000,
+    "sync_window": [],
 }
 
 
