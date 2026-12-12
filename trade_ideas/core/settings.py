@@ -18,6 +18,14 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parents[2]  # project folder (trade_ideas/core/settings.py)
 load_dotenv(ROOT / ".env")  # does not override variables that are already set
 
+try:  # Verify HTTPS with the Windows certificate store, like browsers do, instead of requests' own list:
+    # antivirus that scans HTTPS (e.g. Norton Web/Mail Shield) re-signs sites with a root only Windows trusts.
+    import truststore
+
+    truststore.inject_into_ssl()
+except ImportError:  # pragma: no cover - optional; without it requests uses certifi
+    pass
+
 
 def resolve_path(value: str | os.PathLike) -> Path:
     path = Path(value)
@@ -237,6 +245,9 @@ TASTE_DEFAULTS: dict[str, Any] = {
     "embed_model": "nomic-embed-text",
     "use_embeddings": True,
     "auto_pull_embed_model": True,
+    "vision_model": "qwen2.5vl:3b",
+    "use_images": True,
+    "max_images_per_run": 150,
     "max_negatives": 6000,
     "holdout_fraction": 0.25,
     "min_likes": 20,
@@ -278,6 +289,28 @@ def risk() -> dict[str, Any]:
 def alerts() -> dict[str, Any]:
     """When and how strong-setup alerts are sent."""
     return _with_defaults("alerts", ALERT_DEFAULTS)
+
+
+YOUTUBE_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "client_secret_file": "youtube_client_secret.json",
+    "token_file": "youtube_token.json",
+    "sync_interval_minutes": 360,
+    "liked_max_pages": 20,
+    "min_duration_seconds": 180,
+    "markets_only": True,
+    "lookback_days": 7,
+    "top_n": 30,
+    "max_negatives": 3000,
+    "min_likes": 20,
+    "holdout_fraction": 0.25,
+    "classify_per_run": 400,
+}
+
+
+def youtube() -> dict[str, Any]:
+    """YouTube likes, subscriptions and the "YouTube for you" model."""
+    return _with_defaults("youtube", YOUTUBE_DEFAULTS)
 
 
 def taste() -> dict[str, Any]:

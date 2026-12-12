@@ -35,6 +35,9 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from trade_ideas.combined import alerts
+from trade_ideas.youtube import yt_client
+from trade_ideas.youtube import yt_store
+from trade_ideas.youtube import yt_taste
 from trade_ideas.combined import combined_rankings
 from trade_ideas.core import date_window
 from trade_ideas.core import earnings
@@ -58,7 +61,7 @@ LOG_PATH = PROJECT_DIR / "logs" / "pipeline.log"
 STATUS_PATH = PROJECT_DIR / "logs" / "pipeline_status.json"
 LOCK_PATH = PROJECT_DIR / "logs" / "pipeline.lock"
 SCRAPE_LOG = PROJECT_DIR / "logs" / "scrape.log"
-STEPS = ("ollama", "x_scrape", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini", "likes", "alerts")
+STEPS = ("ollama", "x_scrape", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini", "likes", "youtube", "alerts")
 STEP_LABELS = {
     "ollama": "Ollama",
     "x_scrape": "X scrape + classify",
@@ -69,6 +72,7 @@ STEP_LABELS = {
     "prices": "Prices + earnings",
     "gemini": "Gemini ranking",
     "likes": "Likes + For you model",
+    "youtube": "YouTube likes + recommendations",
     "alerts": "Alerts",
 }
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -353,6 +357,12 @@ def run_likes(
             notes.append(pulled)
     except (OSError, RuntimeError, ValueError) as error:  # Ollama down: train on words alone
         notes.append(f"embedding model not downloaded ({error})")
+    try:
+        described = taste.describe_images(path)
+        if described.startswith("described"):
+            notes.append(described)
+    except (OSError, RuntimeError, ValueError) as error:  # Ollama down: images wait for the next run
+        notes.append(f"images not described ({error})")
     if taste.needs_training(path, now=moment):
         try:
             metrics = train(path)
@@ -374,6 +384,35 @@ def run_likes(
     if not notes:
         raise Skipped(f"likes were collected under {interval} min ago and the model is current")
     return ", ".join(notes)
+
+
+def run_youtube(
+    path: Path, *,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    sync: Callable[..., dict[str, Any]] = yt_store.sync,
+    train: Callable[[Path], dict[str, Any]] = yt_taste.train,
+) -> str:
+    """Sync YouTube likes and subscription uploads (at most every `[youtube] sync_interval_minutes`), then retrain."""
+    cfg = settings.youtube()
+    if not cfg["enabled"]:
+        raise Skipped("YouTube is turned off in config.toml")
+    if not yt_client.signed_in():
+        raise Skipped("not signed in to YouTube (Combined > YouTube for you)")
+    with closing(medallion.connect(path)) as db:
+        last = yt_store.last_sync(db)
+    moment = now()
+    if last and last["status"] == "ok" and moment - datetime.fromisoformat(last["at"]) < timedelta(
+            minutes=int(cfg["sync_interval_minutes"])):
+        raise Skipped(f"synced under {cfg['sync_interval_minutes']} min ago")
+    result = sync(path)
+    notes = [f"{result['new_likes']} new likes, {result['new_uploads']} new uploads"]
+    if yt_taste.needs_training(path, now=moment):
+        try:
+            metrics = train(path)
+            notes.append(f"model retrained on {metrics['positives']} liked videos")
+        except ValueError as reason:
+            notes.append(f"not trained: {reason}")
+    return ", ".join(notes + result["problems"][:2])
 
 
 def run_alerts(path: Path) -> str:
@@ -466,6 +505,7 @@ def run_pipeline(
     attempt("prices", lambda: run_prices(path, first, last))
     attempt("gemini", lambda: run_gemini(path, cfg, first, last, fresh=fresh, force=force_gemini))
     attempt("likes", lambda: run_likes(path, cfg))
+    attempt("youtube", lambda: run_youtube(path))
     attempt("alerts", lambda: run_alerts(path))
 
     result["finished_at"] = medallion.utc_now()

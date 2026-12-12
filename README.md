@@ -21,6 +21,7 @@ Once it's set up, one scheduled task keeps everything current with no clicks.
 |---|---|---|
 | 🧭 | **Combined ideas** | One ranked list from both networks, with entry, stop, target, evidence and safety flags |
 | ⭐ | **For you** | Recent posts you'd probably like, learned from your own likes. It never likes anything for you |
+| 📺 | **YouTube for you** | New uploads from your YouTube subscriptions about markets, ranked by the videos you've liked. Read-only |
 | 🎯 | **Setups** | Is the price still at the entry? Reward:risk, earnings soon, position size, take or pass |
 | 📈 | **Track record** | Do the top picks beat a random idea from the same feed? It tells you when they don't |
 | 🔔 | **Alerts** | Windows pop-up, and optionally email or phone, when a strong setup appears before its entry |
@@ -80,6 +81,7 @@ copy .env.example .env                    # put your GEMINI_API_KEY in .env
 # 2. Local AI models (free, run on your PC)
 ollama pull llama3.2:latest               # reads the posts
 ollama pull nomic-embed-text              # helps For you match posts by meaning (optional)
+ollama pull qwen2.5vl:3b                  # lets For you read charts and images in posts (optional, ~3 GB)
 
 # 3. Sign in to X once (with Google, in the scraper's own Chrome profile)
 python -m trade_ideas.x.x_trade_scraper --login
@@ -136,7 +138,7 @@ flowchart LR
     LS[Your Stocktwits likes] --> M
     F[Feed posts you<br/>didn't like] --> M
     V[👍 / 👎 in the app] --> M
-    M[Local model<br/>words · $tickers · authors · style<br/>+ meaning via nomic-embed-text] --> B[Balanced by how often you<br/>really like each source]
+    M[Local model<br/>words · $tickers · authors · style<br/>+ meaning via nomic-embed-text<br/>+ charts read by qwen2.5vl] --> B[Balanced by how often you<br/>really like each source]
     B --> Q{Tested on your newest<br/>posts it never saw}
     Q --> S[Ranked picks with<br/>'why' and 'because you liked…']
     S -- you like it yourself --> LX

@@ -28,6 +28,7 @@ from typing import Any, Callable, Iterable
 
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
+from trade_ideas.taste import images
 
 SOURCES = ("x", "stocktwits")
 ST_LIKED_URL = "https://api.stocktwits.com/api/2/streams/user/liked/{user}.json"
@@ -171,6 +172,12 @@ def parse_stocktwits(payload: dict[str, Any]) -> list[LikedPost]:
     return posts
 
 
+def stocktwits_image(message: dict[str, Any]) -> str | None:
+    """The chart or picture attached to a Stocktwits message, if any."""
+    chart = (message.get("entities") or {}).get("chart") or {}
+    return message.get("image_url") or chart.get("large") or chart.get("original") or chart.get("url") or None
+
+
 def _http_json(url: str) -> dict[str, Any]:
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
     with urllib.request.urlopen(request, timeout=30) as response:
@@ -209,6 +216,9 @@ def collect_stocktwits(
         payload = fetch(url)
         posts = parse_stocktwits(payload)
         seen += len(posts)
+        for message in payload.get("messages") or []:
+            if message.get("id") and (link := stocktwits_image(message)):
+                images.save(db, "stocktwits", str(message["id"]), [(link, None)], origin="likes")
         fresh = [post for post in posts if post.post_id not in known]
         new += save(db, fresh)
         known.update(post.post_id for post in fresh)
@@ -280,6 +290,9 @@ def collect_x(db, *, full: bool = False, max_scrolls: int | None = None, headles
             for _ in range(scrolls + 1):
                 batch = xs.read_tweets(page, skip_reposts=False, skip_reply_parents=False)
                 fresh_on_page = [t for t in batch if t.id not in seen_ids]
+                for tweet in fresh_on_page:  # also for likes stored before images were kept
+                    if tweet.images:
+                        images.save(db, "x", tweet.id, tweet.images, origin="likes")
                 seen_ids.update(t.id for t in batch)
                 fresh = [t for t in fresh_on_page if t.id not in known]
                 if fresh:

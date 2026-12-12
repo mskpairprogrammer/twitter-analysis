@@ -1,0 +1,192 @@
+import json
+import os
+import tempfile
+import unittest
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from streamlit.testing.v1 import AppTest
+
+from trade_ideas.combined import auto_pipeline
+from trade_ideas.core import medallion
+from trade_ideas.core import settings
+from trade_ideas.taste import taste
+from trade_ideas.youtube import yt_client
+from trade_ideas.youtube import yt_store
+from trade_ideas.youtube import yt_taste
+
+ROOT = Path(__file__).resolve().parents[1]
+NOW = datetime.now(timezone.utc)
+
+
+def ago(days: float) -> str:
+    return (NOW - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def item(video_id, title, channel="Trader Joe", days=10, duration="PT20M", tags=()):
+    return {"id": video_id, "snippet": {"channelId": f"c-{channel}", "channelTitle": channel, "title": title,
+                                         "description": f"{title} explained", "publishedAt": ago(days),
+                                         "tags": list(tags), "thumbnails": {"high": {"url": f"https://i/{video_id}"}}},
+            "contentDetails": {"duration": duration}}
+
+
+FEED_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
+  <entry><yt:videoId>{a}</yt:videoId><yt:channelId>{c}</yt:channelId><title>First</title>
+    <published>2026-12-10T14:00:00+00:00</published></entry>
+  <entry><yt:videoId>{b}</yt:videoId><yt:channelId>{c}</yt:channelId><title>Second</title>
+    <published>2026-12-09T14:00:00+00:00</published></entry>
+</feed>"""
+
+
+class ClientTests(unittest.TestCase):
+    def test_durations_and_feeds_parse(self):
+        self.assertEqual(yt_client.parse_duration("PT1H2M3S"), 3723)
+        self.assertEqual(yt_client.parse_duration("PT45S"), 45)
+        self.assertEqual(yt_client.parse_duration("P1DT1M"), 86460)
+        self.assertIsNone(yt_client.parse_duration(None))
+        entries = yt_client.channel_feed("UC1", fetch=lambda url: FEED_XML.format(a="v1", b="v2", c="UC1"))
+        self.assertEqual([e["video_id"] for e in entries], ["v1", "v2"])
+        self.assertEqual(entries[0]["published_at"], "2026-12-10T14:00:00+00:00")
+
+    def test_oauth_client_comes_from_env(self):
+        with patch.dict(os.environ, {"YOUTUBE_CLIENT_ID": "id.apps.googleusercontent.com",
+                                     "YOUTUBE_CLIENT_SECRET": "GOCSPX-x"}):
+            config = yt_client.client_config()
+            self.assertEqual(config["installed"]["client_id"], "id.apps.googleusercontent.com")
+            self.assertTrue(yt_client.has_client())
+        with patch.dict(os.environ, {"YOUTUBE_CLIENT_ID": "id", "YOUTUBE_CLIENT_SECRET": ""}):
+            self.assertIsNone(yt_client.client_config())
+
+    def test_pages_follow_the_next_token(self):
+        calls = []
+
+        def get(endpoint, params):
+            calls.append(params.get("pageToken"))
+            return {"items": [item(f"v{len(calls)}", "x")], **({"nextPageToken": "p2"} if len(calls) == 1 else {})}
+
+        pages = list(yt_client.liked_videos(5, get=get))
+        self.assertEqual(calls, [None, "p2"])
+        self.assertEqual(pages[1][0]["duration_s"], 1200)
+
+
+class YouTubeDb(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "y.db"
+        self.overrides = {}
+        for target, defaults in ((settings, "youtube"), (settings, "taste")):
+            base = dict(settings.YOUTUBE_DEFAULTS if defaults == "youtube" else settings.TASTE_DEFAULTS)
+            extra = {"min_likes": 3} if defaults == "youtube" else {"use_embeddings": False, "vision_model": ""}
+            patcher = patch.object(target, defaults, side_effect=lambda b=base, e=extra, d=defaults: {
+                **b, **e, **(self.overrides if d == "youtube" else {})})
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def world(self):
+        """You like options-trading videos; your subscriptions also upload cooking and gaming."""
+        liked = [item(f"like{i}", f"SPX options trading order flow lesson {i}", "Trader Joe", days=60 - i)
+                 for i in range(8)]
+        uploads = {
+            "c-Trader Joe": [item("t-new", "SPX options order flow today", "Trader Joe", days=1),
+                             item("t-short", "SPX options in 30 seconds", "Trader Joe", days=1, duration="PT30S")],
+            "c-Chef": [item(f"cook{i}", f"Easy pasta dinner recipe {i}", "Chef", days=5 + i) for i in range(10)]
+                      + [item("cook-new", "Pasta dinner recipe tonight", "Chef", days=1)],
+            "c-Macro": [item("macro-new", "Fed rate cut and the stock market outlook", "Macro Mike", days=2)],
+        }
+        by_id = {v["id"]: v for vids in uploads.values() for v in vids}
+
+        def get(endpoint, params):
+            if params.get("myRating") == "like":
+                return {"items": liked}
+            if endpoint == "subscriptions":
+                return {"items": [{"snippet": {"title": c, "resourceId": {"channelId": c}}} for c in uploads]}
+            return {"items": [by_id[v] for v in params["id"].split(",")]}
+
+        def feed(channel):
+            return [{"video_id": v["id"], "channel_id": channel, "title": v["snippet"]["title"],
+                     "published_at": v["snippet"]["publishedAt"]} for v in uploads[channel]]
+
+        def ask(_model, text):
+            return "pasta" not in text.lower()
+
+        return get, feed, ask
+
+
+class SyncAndModelTests(YouTubeDb):
+    def test_sync_stores_likes_uploads_and_markets_tags(self):
+        get, feed, ask = self.world()
+        result = yt_store.sync(self.path, get=get, feed=feed, ask=ask)
+        self.assertEqual((result["new_likes"], result["channels"], result["new_uploads"]), (8, 3, 14))
+        again = yt_store.sync(self.path, get=get, feed=feed, ask=ask)
+        self.assertEqual((again["new_likes"], again["new_uploads"]), (0, 0))
+        counts = yt_taste.counts(self.path)
+        self.assertEqual((counts["likes"], counts["uploads"], counts["markets"]), (8, 14, 3))
+        with closing(medallion.connect(self.path)) as db:
+            self.assertEqual(yt_store.last_sync(db)["status"], "ok")
+
+    def test_model_ranks_markets_uploads_and_learns_from_feedback(self):
+        get, feed, ask = self.world()
+        yt_store.sync(self.path, get=get, feed=feed, ask=ask)
+        metrics = yt_taste.train(self.path)
+        self.assertEqual(metrics["positives"], 8)
+        picks = yt_taste.suggestions(self.path)
+        # Pasta is not about markets; the 30-second clip is too short.
+        self.assertEqual([p["video_id"] for p in picks], ["t-new", "macro-new"])
+        self.assertTrue(picks[0]["score"] > picks[1]["score"])
+        self.overrides = {"markets_only": False}
+        self.assertIn("cook-new", [p["video_id"] for p in yt_taste.suggestions(self.path)])
+        yt_taste.mark(self.path, "macro-new", "dismiss")
+        self.assertTrue(yt_taste.needs_training(self.path))
+        self.overrides = {}
+        self.assertEqual([p["video_id"] for p in yt_taste.suggestions(self.path)], ["t-new"])
+
+    def test_training_needs_enough_likes(self):
+        self.overrides = {"min_likes": 50}
+        get, feed, ask = self.world()
+        yt_store.sync(self.path, get=get, feed=feed, ask=ask)
+        with self.assertRaisesRegex(ValueError, "only 8 liked videos"):
+            yt_taste.train(self.path)
+
+    def test_pipeline_step_skips_until_signed_in_then_respects_the_interval(self):
+        with patch.object(yt_client, "signed_in", return_value=False):
+            with self.assertRaisesRegex(auto_pipeline.Skipped, "not signed in"):
+                auto_pipeline.run_youtube(self.path)
+        get, feed, ask = self.world()
+        with patch.object(yt_client, "signed_in", return_value=True):
+            detail = auto_pipeline.run_youtube(
+                self.path, sync=lambda p: yt_store.sync(p, get=get, feed=feed, ask=ask))
+            self.assertTrue(detail.startswith("8 new likes, 14 new uploads, model retrained on 8 liked videos"), detail)
+            with self.assertRaisesRegex(auto_pipeline.Skipped, "synced under"):
+                auto_pipeline.run_youtube(self.path)
+
+
+class PageTests(YouTubeDb):
+    def test_page_shows_setup_then_suggestions(self):
+        secret = Path(self.tmp.name) / "secret.json"
+        token = Path(self.tmp.name) / "token.json"
+        self.overrides = {"client_secret_file": str(secret), "token_file": str(token)}
+        page = str(ROOT / "trade_ideas" / "pages" / "combined" / "youtube_page.py")
+        with patch.dict(os.environ, {"DB_PATH": str(self.path), "YOUTUBE_CLIENT_ID": "", "YOUTUBE_CLIENT_SECRET": ""}):
+            at = AppTest.from_file(page, default_timeout=30).run(timeout=30)
+            self.assertEqual(len(at.exception), 0, at.exception)
+            self.assertTrue(any("One-time setup" in m.value for m in at.markdown))
+            secret.write_text("{}", encoding="utf-8")
+            at = AppTest.from_file(page, default_timeout=30).run(timeout=30)
+            self.assertEqual(at.button(key="yt_sign_in").label, "Sign in with Google")
+            token.write_text("{}", encoding="utf-8")
+            get, feed, ask = self.world()
+            yt_store.sync(self.path, get=get, feed=feed, ask=ask)
+            yt_taste.train(self.path)
+            at = AppTest.from_file(page, default_timeout=30).run(timeout=30)
+            self.assertEqual(len(at.exception), 0, at.exception)
+            self.assertTrue(any("SPX options order flow today" in m.value for m in at.markdown))
+            at.button(key="yt_no_0").click().run(timeout=30)
+            self.assertFalse(any("SPX options order flow today" in m.value for m in at.markdown))
+
+
+if __name__ == "__main__":
+    unittest.main()

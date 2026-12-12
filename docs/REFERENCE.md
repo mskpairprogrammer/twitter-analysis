@@ -434,12 +434,22 @@ Every chat on **Combined ideas** is saved in the database (`chat_conversations`,
   - Negatives are the newest unliked feed posts (`bronze_tweets`, `st_messages`), up to `max_negatives`, split by how many likes each source has. Posts marked 👎 count 3×.
   - Only sources you have likes on are used. Otherwise the model would learn "X vs Stocktwits" instead of your taste, and posts from a source with no likes aren't scored.
 - **Features**: words and word pairs, `$tickers`, the author, sentiment and post shape, hashed into 131k slots. Stocktwits HTML entities are unescaped first. A cached text embedding from Ollama's `embed_model` (default `nomic-embed-text`) is added (table `taste_embeddings`). The pipeline downloads the model when it's missing (`auto_pull_embed_model`); without Ollama it trains on words alone. On the author's data, embeddings raised holdout AUC from 0.73 to 0.76 and the top-10 hit rate from 6/10 to 7/10.
+- **Images**: a post's pictures are read too (`trade_ideas/taste/images.py`). The X scraper and likes collector store each post's photo links and alt text (table `post_images`); Stocktwits uses `st_messages.image_url`. The pipeline has a local Ollama vision model (`vision_model`, default `qwen2.5vl:3b`, about 3 GB, `ollama pull qwen2.5vl:3b`) describe new images, at most `max_images_per_run` per run with liked posts first. Each image is described once and cached in `image_captions`, and an image that fails isn't retried. The description and alt text are added to the post's text for word features and the embedding, plus a `shape:image` feature. To stop the model learning "has a picture, so liked", X image text only counts for posts made on or after the scraper's first captured image: older X feed posts were stored without their images. `use_images = false` turns this off.
 - **Model**: class-balanced, L2 logistic regression, written in numpy. The page shows its scores on a time holdout, where the newest `holdout_fraction` of each class is never trained on:
   - top-10 hit rate vs the base rate (lift);
   - AUC, overall and per source.
 
   The saved model (`taste_models`) is then retrained on everything.
 - **Suggestions**: posts from the last `lookback_days` that you haven't liked or dismissed, at most 2 per author first. Each comes with the features that pushed it up and the most similar post you liked.
+
+### YouTube for you (`trade_ideas/youtube/`)
+
+**Combined › YouTube for you** ranks new uploads from your YouTube subscriptions by what you like on YouTube. It's read-only: the only Google permission asked for is `youtube.readonly`.
+
+- **Setup, once**: create a Google Cloud project, enable *YouTube Data API v3*, add yourself as a test user on the OAuth consent screen, create an OAuth client of type *Desktop app* and save its JSON as `youtube_client_secret.json`. Then click **Sign in with Google** on the page. The token is kept in `youtube_token.json`. Both files are git-ignored.
+- **Sync** (`yt_store.py`, page button or the pipeline's `youtube` step every `sync_interval_minutes`): your liked videos (`videos?myRating=like`, newest first, stopping at a page with nothing new unless you backfill), your subscriptions, each subscribed channel's public RSS feed for new uploads (no quota), then full details for the new uploads (duration, tags; 50 per quota unit). A typical sync uses a handful of the free 10,000 daily units.
+- **Markets tag**: the local Ollama model tags each new upload as about trading, investing, markets or the economy, or not (table `yt_markets`, `classify_per_run` per sync). With `markets_only` only tagged videos are suggested. All likes still teach the model.
+- **Model** (`yt_taste.py`): the For you model's code reused on the title, tags, start of the description, channel and duration, plus the cached `nomic-embed-text` embedding. Positives: your liked videos and 👍 Good pick. Negatives: subscription uploads at least 3 days old you didn't like, with 👎 Not for me counting 3x. It's checked on the newest 25% first, and the page shows that top-10 lift. Suggestions skip live streams, anything shorter than `min_duration_seconds` (Shorts) and more than two videos from one channel at a time.
 
 ### For you and the Gemini ranking (`trade_ideas/taste/taste_edge.py`)
 
