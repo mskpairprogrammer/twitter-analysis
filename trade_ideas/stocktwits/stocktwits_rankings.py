@@ -103,10 +103,40 @@ def _quote(value: str | None, body: str, *, needs_number: bool = False, used: se
     return value
 
 
+# A direction word with another person as its subject ("you are indeed short", "you long this?",
+# "your puts") describes their position, not the author's. A generic "you" ("you have to lean
+# bullish") does not count: only linking words may sit between the person and the direction, and
+# a bare "you" needs one, since "you buy here" / "u sell it there" is the author's own advice.
+_LINK = r"(?:are|r|re|is|were|was|still|indeed|already|also|really|so|all|being|getting|going|went|got|stay|staying)"
+_OTHER_PERSON = re.compile(
+    r"\b(?:(?:he|she|they)(?:\W+" + _LINK + r")*|(?:you|u)(?:\W+" + _LINK + r")+"
+    r"|you're|youre|they're|he's|she's|your|ur|his|their)\W*$",
+    re.I,
+)
+
+
+def _sentence_before(body: str, start: int) -> str:
+    """Text from the start of the sentence that holds position `start`, up to it."""
+    cut = max(body.rfind(mark, 0, start) for mark in (".", "!", "?", "\n"))
+    return body[cut + 1:start]
+
+
+def _own_direction(direction: str, body: str) -> bool:
+    """True when some occurrence of the quote's direction word is not about another person."""
+    word = _DIRECTION.search(direction)
+    if word is None:
+        return False
+    pattern = re.compile(r"\b" + re.escape(word.group(0)), re.I)  # "call" also finds "calls"
+    return any(
+        not _OTHER_PERSON.search(_sentence_before(body, found.start()))
+        for found in pattern.finditer(body)
+    )
+
+
 def review_quotes(quotes: ReviewQuotes, body: str) -> Review:
     ticker = _quote(quotes.ticker_quote, body)
     direction = _quote(quotes.direction_quote, body)
-    if direction and not _DIRECTION.search(direction):
+    if direction and not _own_direction(direction, body):
         direction = None
     used: set[str] = set()
     entry = _quote(quotes.entry_quote, body, used=used)

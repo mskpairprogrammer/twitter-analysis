@@ -125,6 +125,20 @@ hype_window_days = 3            # mention burst window for the coordinated-hype 
 hype_new_author_days = 14       # an author first seen this recently counts as "new"
 hype_min_authors = 3
 
+# Market regime: the index trend and volatility on the day before each call. Calls are tagged
+# "with" / "against" the market and by volatility, and Signal lab tests whether that predicts returns;
+# evidence only uses it once it holds up on newer calls. Ideas against the trend get an
+# "against market" flag (shown, not hidden).
+[regime]
+index = "SPY"                   # trend is read from this symbol's daily closes
+volatility = "VIX"              # volatility level from this symbol (Yahoo ^VIX)
+trend_ma = 50                   # up: close above this moving average and the slope MA rising
+slope_ma = 20                   # moving average whose direction decides up / down
+slope_days = 5                  # the slope MA is compared with its value this many sessions earlier
+vix_calm = 15.0                 # VIX below this = calm
+vix_stressed = 25.0             # VIX above this = stressed
+hard_filter = false             # true: alerts also skip ideas flagged "against market"
+
 # Gemini chats on Combined ideas are saved and readable at Combined > Chat history.
 [chat]
 retention_days = 30             # delete a saved chat this many days after its last message

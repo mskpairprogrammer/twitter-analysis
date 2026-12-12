@@ -256,6 +256,7 @@ flowchart LR
 | **Detail is only a bar** | A post must give an entry, stop, target or thesis to count. More detail doesn't rank it higher |
 | **Evidence** | The author's average past return vs SPY. Few calls are pulled toward the average, and one huge move is capped |
 | **Safety flags** | Penny stock, thin volume, earnings within 14 days, the move already happened, possible hype. Flagged ideas sink and never alert |
+| **Market regime** | SPY trend (above/below its 50-day average, 20-day average rising/falling) and VIX level (calm/normal/stressed) from the last close. A long in a down trend, or a short in an up trend, is flagged *Against market*. It only sinks and blocks alerts with `[regime] hard_filter = true`. Signal lab tests whether going with the trend actually helped |
 | **Variety** | At most 2 ideas per author |
 | **Honest scoring** | Entry at the first 5-minute bar after the post, slippage both ways, returns vs SPY |
 
@@ -281,6 +282,7 @@ The sidebar has the section switcher and **one date panel**, shared by every pag
 | | Signal lab | Which signals predict returns, checked on newer data |
 | | Confluence | Tickers where several people agree or disagree |
 | | Journal | Paper trades, exposure, decisions in hindsight |
+| | Trade journal | Your real stock and option trades with order-flow context (support, CVD, book), screenshots, results and setup labels; exports a CSV for training a pattern model |
 | | Track record | Do the top-ranked ideas beat a random idea? |
 
 ---
@@ -289,7 +291,7 @@ The sidebar has the section switcher and **one date panel**, shared by every pag
 
 | Where | What |
 |---|---|
-| `config.toml` (in git, no secrets) | Every default, by section: `[llm]` · `[scraper]` · `[stocktwits]` · `[pipeline]` · `[market]` · `[edge]` · `[safety]` · `[risk]` · `[alerts]` · `[chat]` · `[taste]` (For you) |
+| `config.toml` (in git, no secrets) | Every default, by section: `[llm]` · `[scraper]` · `[stocktwits]` · `[pipeline]` · `[market]` · `[edge]` · `[safety]` · `[regime]` · `[risk]` · `[alerts]` · `[chat]` · `[taste]` (For you) |
 | `.env` (never committed) | `GEMINI_API_KEY`, optional `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`, `ADMIN_PASSWORD`, alert channels (`SMTP_*`, `ALERT_EMAIL_TO`, `ALERT_NTFY_TOPIC`) |
 
 `python -m trade_ideas.core.settings` prints the active settings. `config.toml` is read when the app

@@ -27,6 +27,7 @@ import pandas as pd
 
 from trade_ideas.edge import edge_store
 from trade_ideas.core import medallion
+from trade_ideas.edge import regime
 from trade_ideas.core import settings
 from trade_ideas.edge import setups
 from trade_ideas.stocktwits import stocktwits_store
@@ -446,6 +447,8 @@ FEATURES = {
     "rr_bucket": "Reward:risk of stated plan",
     "confluence": "Other authors agreeing (prior 3 days)",
     "velocity": "Mention velocity",
+    "with_market": "Call vs market trend",
+    "vol_regime": "Market volatility",
 }
 
 
@@ -462,13 +465,20 @@ def _bucket_rr(rr: float | None) -> str:
     return "<1" if rr < 1 else "1-1.5" if rr < 1.5 else "1.5-2" if rr < 2 else "2-3" if rr < 3 else "3+"
 
 
-def add_features(calls: pd.DataFrame, universe: pd.DataFrame, scores: pd.DataFrame) -> pd.DataFrame:
-    """Tag each call with signals known at call time: detail score, plan, R:R, confluence, velocity."""
+def add_features(
+    calls: pd.DataFrame, universe: pd.DataFrame, scores: pd.DataFrame, regimes: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Tag each call with signals known at call time: detail score, plan, R:R, confluence, velocity,
+    and the market regime from the close before the call (`regimes` from `regime.table`)."""
     out = calls.copy()
     if out.empty:
         for column in FEATURES:
             out[column] = None
         return out
+    if regimes is not None and not regimes.empty:
+        out["with_market"], out["vol_regime"] = regime.tag(regimes, out["call_date"], out["direction"])
+    else:
+        out["with_market"], out["vol_regime"] = "unknown", "unknown"
     spike = float(settings.edge()["velocity_spike"])
     score_map = {(r.source, r.message_id): r for r in scores.itertuples(index=False)} if not scores.empty else {}
     detail, plan, rr_bucket = [], [], []

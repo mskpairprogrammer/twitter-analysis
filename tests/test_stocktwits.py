@@ -870,6 +870,35 @@ class RankingTests(unittest.TestCase):
         quotes.direction_quote = "to the moon"
         self.assertIsNone(stocktwits_rankings.review_quotes(quotes, body).direction)
 
+    def test_direction_about_someone_else_is_not_the_authors(self):
+        body = (
+            "@Trading105 NVDA is not a scam.\n\nPuts will be down at open from yesterday close. "
+            "Sounds like you are indeed short.\n\nIm sizing a 1.2m position of shares."
+        )
+        quotes = stocktwits_rankings.ReviewQuotes(
+            ticker_quote="NVDA", direction_quote="short", entry_quote="yesterday close",
+            target_quote=None, stop_quote=None, thesis_quote=None,
+        )
+        review = stocktwits_rankings.review_quotes(quotes, body)
+        self.assertIsNone(review.direction)
+        self.assertEqual(review.score, 30)
+        own = stocktwits_rankings._own_direction
+        for direction, text in [
+            ("long", "Sven are you still long here?"),
+            ("puts", "Your puts are toast"),
+            ("short", "Burry says he was shorting $CRWD"),
+            ("long", "$CAVA bounced along the trendline"),  # "long" inside "along"
+        ]:
+            self.assertFalse(own(direction, text), text)
+        for direction, text in [
+            ("short", "I am short NVDA here"),
+            ("call", "QQQ looks good for calls"),
+            ("buy", "Data says you buy the dip here"),  # the author's advice
+            ("bullish", "Think you have to lean bullish into January"),
+            ("short", "You are short? I am short too"),  # one occurrence is the author's
+        ]:
+            self.assertTrue(own(direction, text), text)
+
     def test_trivial_whole_post_and_repeated_quotes_do_not_earn_points(self):
         body = "Maybe AAPL goes up someday, who knows. Buyers shortly."
         gamed = stocktwits_rankings.ReviewQuotes(

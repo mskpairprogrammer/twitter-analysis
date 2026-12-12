@@ -1,8 +1,12 @@
-"""Safety flags for trade ideas: penny stocks, thin volume, upcoming earnings, stale setups, hype bursts.
+"""Safety flags for trade ideas: penny stocks, thin volume, upcoming earnings, stale setups, hype bursts,
+and calls against the market trend.
 
 Flags are warnings, not verdicts. Ranking pushes flagged ideas down, alerts skip them, and the pages
 show them, but nothing is hidden silently. A ticker with no cached prices gets no liquidity flag
 (unknown is not the same as illiquid).
+
+"Against market" (a long while the index is in a down trend, or a short in an up trend) is always
+shown, but only counts as serious (kept out of alerts, ranked lower) when `[regime] hard_filter` is on.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import pandas as pd
 
 from trade_ideas.core import earnings
 from trade_ideas.edge import edge_store
+from trade_ideas.edge import regime
 from trade_ideas.core import market_data
 from trade_ideas.core import medallion
 from trade_ideas.edge import scorecard
@@ -32,6 +37,15 @@ MEGA_LIQUID = 1_000_000_000
 # Below this a burst of calls looks like a pump even when the authors aren't new.
 SMALL_LIQUID = 50_000_000
 SERIOUS = ("Penny stock", "Thinly traded", "Earnings", "Stale", "Possible hype")
+AGAINST = "Against market"
+
+
+def market_flag(direction: Any, state: regime.Regime) -> str | None:
+    """'Against market (...)' when the idea's direction fights the index trend, else None."""
+    side = setups.parse_side(direction)
+    if side is None or regime.alignment(state.trend, 1 if side == "long" else -1) != "against":
+        return None
+    return f"{AGAINST} ({side} in a {settings.regime()['index']} {state.trend} trend)"
 
 
 def liquidity_flags(liq: dict[str, Any], cfg: dict[str, Any] | None = None) -> list[str]:
@@ -115,6 +129,7 @@ def flag_frame(
     bars: pd.DataFrame | None = None,
     quotes: dict[str, dict[str, Any]] | None = None,
     hype: dict[str, Burst] | None = None,
+    market: regime.Regime | None = None,
 ) -> pd.DataFrame:
     """Add ``symbol``, ``safety_flags`` (text) and ``flag_count`` (serious flags) to an ideas frame.
 
@@ -137,6 +152,12 @@ def flag_frame(
             hype = hype_tickers(path, today, cfg)
         except Exception:  # noqa: BLE001 - a flag must never break a page
             hype = {}
+    if market is None:
+        try:
+            market = regime.current(path, today.isoformat())
+        except Exception:  # noqa: BLE001
+            market = regime.Regime()
+    serious = SERIOUS + ((AGAINST,) if settings.regime()["hard_filter"] else ())
     texts, counts = [], []
     for position, symbol in enumerate(symbols):
         flags: list[str] = []
@@ -155,8 +176,12 @@ def flag_frame(
                 state = setups.evaluate(row.get("direction"), row.get("entry"), row.get("target"), row.get("stop"), price).state
                 if state in STALE_STATES:
                     flags.append(f"Stale: {STALE_STATES[state]}")
+        if "direction" in out.columns:
+            text = market_flag(out.iloc[position].get("direction"), market)
+            if text:
+                flags.append(text)
         texts.append("; ".join(flags))
-        counts.append(sum(1 for f in flags if f.startswith(SERIOUS)))
+        counts.append(sum(1 for f in flags if f.startswith(serious)))
     out["symbol"] = symbols
     out["safety_flags"] = texts
     out["flag_count"] = counts
