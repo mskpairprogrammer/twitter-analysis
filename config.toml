@@ -162,6 +162,7 @@ holdout_fraction = 0.25         # newest share of posts kept back to measure the
 min_likes = 20                  # likes needed before training
 lookback_days = 1               # suggest from feed posts this recent (For you page default)
 top_n = 30
+per_author = 6                  # most For you picks from one author (the rest fill in only if the list is short)
 agree_threshold = 0.8           # taste at or above this: the ⭐🎯 badge (with a top-10 rank) and "you'd like these"
 tie_tier_pct = 0.5              # once taste is proven: ideas whose evidence is within the same 0.5% tier are ordered by taste
 edge_min_calls = 30             # priced calls needed before taste can be proven to make money

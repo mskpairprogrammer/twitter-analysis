@@ -443,7 +443,7 @@ Every chat on **Combined ideas** is saved in the database (`chat_conversations`,
   - AUC, overall and per source.
 
   The saved model (`taste_models`) is then retrained on everything.
-- **Suggestions**: posts from the last `lookback_days` that you haven't liked or dismissed, at most 2 per author first. Each comes with the features that pushed it up and the most similar post you liked.
+- **Suggestions**: posts from the last `lookback_days` that you haven't liked or dismissed, at most `per_author` (6) per author first. Each comes with the features that pushed it up and the most similar post you liked.
 - **Good picks / Hidden tabs**: `taste.marked(path, "liked")` lists the newest `liked_posts` (origin `collected` from X / Stocktwits, or `marked` by 👍); `taste.marked(path, "dismiss")` lists `taste_feedback` dismissals, with text from `bronze_tweets` / `st_messages`. `taste.unmark` deletes the dismissal or the `marked` like; collected likes stay until you unlike the post at its source.
 
 ### YouTube for you (`trade_ideas/youtube/`)

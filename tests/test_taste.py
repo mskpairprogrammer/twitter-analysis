@@ -185,6 +185,7 @@ class TrainingTests(TempDb):
         self.add_st(3003, "chartguy", "$AAA weekly chart again", 0.3, symbols=["AAA"])
         self.add_st(3004, "chartguy", "$AAA chart breakout, third one", 0.2, symbols=["AAA"])
         self.add_x("x2", "someone", "$AAA weekly chart breakout", 0.1)
+        self.overrides = {"per_author": 2}
         picks = taste.suggestions(self.path, days=1, now=NOW)
         self.assertEqual({p["source"] for p in picks}, {"stocktwits"})  # no X likes yet: X isn't scored
         self.assertEqual(picks[0]["author"], "chartguy")
