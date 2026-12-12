@@ -7,7 +7,7 @@ or changes anything. 👍 / 👎 here only teach this model.
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import streamlit as st
@@ -115,11 +115,31 @@ def connection_section(path: Path) -> bool:
     return True
 
 
+RECENT_SYNC_MINUTES = 3
+
+
+def _recently_synced(path: Path) -> bool:
+    """A sync finished moments ago: Streamlit queues repeated clicks, and they shouldn't each sync again."""
+    with closing(medallion.connect(path)) as db:
+        last = yt_store.last_sync(db)
+    if not last or last["status"] != "ok":
+        return False
+    age = datetime.now(timezone.utc) - datetime.fromisoformat(last["at"])
+    return age < timedelta(minutes=RECENT_SYNC_MINUTES)
+
+
 def _sync(path: Path, *, full: bool) -> None:
+    if not full and _recently_synced(path):
+        st.info(f"Synced less than {RECENT_SYNC_MINUTES} minutes ago, so this click was skipped.")
+        return
     lines: list[str] = []
     with st.status("Syncing YouTube...", expanded=True) as box:
         try:
             result = yt_store.sync(path, full=full, log=lambda m: (lines.append(m), box.write(m)))
+        except yt_store.SyncBusy as error:
+            box.update(label="Already syncing", state="complete")
+            st.info(str(error).capitalize() + ".")
+            return
         except yt_client.NotSignedIn as error:
             box.update(label="Sign in again", state="error")
             st.error(str(error))
@@ -165,6 +185,21 @@ def status_section(path: Path) -> dict | None:
     return metrics
 
 
+def marked_card(path: Path, item: dict, verdict: str) -> None:
+    with st.container(border=True):
+        pic, body = st.columns([1, 5])
+        if item.get("thumbnail"):
+            pic.image(item["thumbnail"], width="stretch")
+        body.markdown(f"**[{item['title']}]({item['url']})**")
+        body.caption(" · ".join(part for part in (
+            item["channel"], _duration(item.get("duration_s")), f"marked {_when(item.get('marked_at'))}") if part))
+        label = "Remove from good picks" if verdict == "liked" else "Undo: show it again"
+        if body.button(label, key=f"yt_undo_{verdict}_{item['video_id']}"):
+            yt_taste.unmark(path, item["video_id"])
+            _suggestions.clear()
+            st.rerun()
+
+
 def video_card(path: Path, item: dict, index: int) -> None:
     with st.container(border=True):
         pic, body = st.columns([1, 3])
@@ -173,7 +208,7 @@ def video_card(path: Path, item: dict, index: int) -> None:
         body.markdown(f"**[{item['title']}]({item['url']})**")
         body.caption(" · ".join(part for part in (
             item["channel"], _when(item.get("published_at")), _duration(item.get("duration_s")),
-            f"match {item['score']:.0%}") if part))
+            f"match {item['score']:.0%}", "⭐ favorite channel" if item.get("favorite") else "") if part))
         if item.get("reasons"):
             body.caption("Because: " + ", ".join(item["reasons"]))
         yes, no, _ = body.columns([1, 1, 2])
@@ -204,14 +239,29 @@ def main() -> None:
     if metrics.get("lift_at_10") is not None and metrics["lift_at_10"] < 1.5:
         st.warning("On held-back videos the model barely beats chance, so treat these picks as a weak hint.")
     cfg = settings.youtube()
-    left, right = st.columns([3, 1])
-    days = left.slider("Uploaded in the last (days)", 1, 30, int(cfg["lookback_days"]), key="yt_days")
-    top = right.number_input("Show", 5, 100, int(cfg["top_n"]), step=5, key="yt_top")
-    picks = _suggestions(str(path), int(days), int(top), _version(path))
-    if not picks:
-        st.info("No new uploads in that window that you haven't liked or dismissed.")
-    for index, item in enumerate(picks):
-        video_card(path, item, index)
+    good, hidden = yt_taste.marked(path, "liked"), yt_taste.marked(path, "dismiss")
+    recommended, saved, dismissed = st.tabs(["Recommended", f"👍 Good picks ({len(good)})", f"👎 Hidden ({len(hidden)})"])
+    with recommended:
+        left, right = st.columns([3, 1])
+        days = left.slider("Uploaded in the last (days)", 1, 30, int(cfg["lookback_days"]), key="yt_days")
+        top = right.number_input("Show", 5, 100, int(cfg["top_n"]), step=5, key="yt_top")
+        picks = _suggestions(str(path), int(days), int(top), _version(path))
+        if not picks:
+            st.info("No new uploads in that window that you haven't liked or dismissed.")
+        for index, item in enumerate(picks):
+            video_card(path, item, index)
+    with saved:
+        st.caption("Videos you marked 👍 Good pick, newest first. They teach the model as likes.")
+        if not good:
+            st.info("Nothing here yet: 👍 a recommendation to keep it.")
+        for item in good:
+            marked_card(path, item, "liked")
+    with dismissed:
+        st.caption("Videos you marked 👎 Not for me. They teach the model 3x as dislikes; Undo shows one again.")
+        if not hidden:
+            st.info("Nothing hidden.")
+        for item in hidden:
+            marked_card(path, item, "dismiss")
 
 
 main()

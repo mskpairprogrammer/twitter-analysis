@@ -255,14 +255,29 @@ def video_details(ids: list[str], get: Callable[[str, dict[str, Any]], dict[str,
     return rows
 
 
-def channel_feed(channel: str, fetch: Callable[[str], str] | None = None) -> list[dict[str, Any]]:
-    """A channel's latest uploads (about 15) from its public RSS feed: no sign-in, no quota."""
-    if fetch is None:
-        def fetch(url: str) -> str:
-            response = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+_FEEDS = requests.Session()  # one kept-alive connection for hundreds of feeds, not a new handshake each
+_FEEDS.headers["User-Agent"] = "Mozilla/5.0"
+
+
+def _feed_text(url: str, *, tries: int = 3, pause: Callable[[float], None] | None = None) -> str:
+    """GET a feed, retrying dropped connections (antivirus or YouTube cutting rapid HTTPS requests)."""
+    import time
+
+    for attempt in range(tries):
+        try:
+            response = _FEEDS.get(url, timeout=20)
             response.raise_for_status()
             return response.text
-    root = ET.fromstring(fetch(FEED.format(channel=channel)))
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt == tries - 1:
+                raise
+            (pause or time.sleep)(2.0 * (attempt + 1))
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def channel_feed(channel: str, fetch: Callable[[str], str] | None = None) -> list[dict[str, Any]]:
+    """A channel's latest uploads (about 15) from its public RSS feed: no sign-in, no quota."""
+    root = ET.fromstring((fetch or _feed_text)(FEED.format(channel=channel)))
     out = []
     for entry in root.findall("a:entry", _ATOM):
         video = entry.findtext("yt:videoId", namespaces=_ATOM)

@@ -444,15 +444,21 @@ Every chat on **Combined ideas** is saved in the database (`chat_conversations`,
 
   The saved model (`taste_models`) is then retrained on everything.
 - **Suggestions**: posts from the last `lookback_days` that you haven't liked or dismissed, at most 2 per author first. Each comes with the features that pushed it up and the most similar post you liked.
+- **Good picks / Hidden tabs**: `taste.marked(path, "liked")` lists the newest `liked_posts` (origin `collected` from X / Stocktwits, or `marked` by 👍); `taste.marked(path, "dismiss")` lists `taste_feedback` dismissals, with text from `bronze_tweets` / `st_messages`. `taste.unmark` deletes the dismissal or the `marked` like; collected likes stay until you unlike the post at its source.
 
 ### YouTube for you (`trade_ideas/youtube/`)
 
 **Combined › YouTube for you** ranks new uploads from your YouTube subscriptions by what you like on YouTube. It's read-only: the only Google permission asked for is `youtube.readonly`.
 
-- **Setup, once**: create a Google Cloud project, enable *YouTube Data API v3*, add yourself as a test user on the OAuth consent screen, create an OAuth client of type *Desktop app* and save its JSON as `youtube_client_secret.json`. Then click **Sign in with Google** on the page. The token is kept in `youtube_token.json`. Both files are git-ignored.
+- **Setup, once**: create a Google Cloud project, enable *YouTube Data API v3*, add yourself as a test user on the OAuth consent screen and create an OAuth client of type *Desktop app*. Put its id and secret in `.env` as `YOUTUBE_CLIENT_ID` / `YOUTUBE_CLIENT_SECRET` (more clients: `_2`, `_3`…; `youtube_client_secret.json` still works). Click **Sign in with Google** on the page, and **Add another account** for each further account. One token per account is kept in `youtube_tokens/` (git-ignored); signing the same account in twice is refused.
+- **Accounts**: likes (`yt_likes`) and subscriptions (`yt_channels`) are stored per account and pooled. One account whose sign-in lapsed doesn't stop the others syncing.
+- **Lock**: `yt_store.sync` takes an OS lock (`<db>.youtube-sync.lock`), so the page, the pipeline and the CLI never sync at once (`SyncBusy`). The page also skips a click within `RECENT_SYNC_MINUTES` (3) of a finished sync. Dropped RSS connections are retried 3 times and summarized in one line.
 - **Sync** (`yt_store.py`, page button or the pipeline's `youtube` step every `sync_interval_minutes`): your liked videos (`videos?myRating=like`, newest first, stopping at a page with nothing new unless you backfill), your subscriptions, each subscribed channel's public RSS feed for new uploads (no quota), then full details for the new uploads (duration, tags; 50 per quota unit). A typical sync uses a handful of the free 10,000 daily units.
 - **Markets tag**: the local Ollama model tags each new upload as about trading, investing, markets or the economy, or not (table `yt_markets`, `classify_per_run` per sync). With `markets_only` only tagged videos are suggested. All likes still teach the model.
-- **Model** (`yt_taste.py`): the For you model's code reused on the title, tags, start of the description, channel and duration, plus the cached `nomic-embed-text` embedding. Positives: your liked videos and 👍 Good pick. Negatives: subscription uploads at least 3 days old you didn't like, with 👎 Not for me counting 3x. It's checked on the newest 25% first, and the page shows that top-10 lift. Suggestions skip live streams, anything shorter than `min_duration_seconds` (Shorts) and more than two videos from one channel at a time.
+- **Model** (`yt_taste.py`): the For you model's code reused on the title, tags, start of the description, channel and duration, plus the cached `nomic-embed-text` embedding. Positives: your liked videos and 👍 Good pick. Negatives: subscription uploads at least 3 days old you didn't like, with 👎 Not for me counting 3x. It's checked on the newest 25% first, and the page shows that top-10 lift. Suggestions skip live streams, anything shorter than `min_duration_seconds` (Shorts) and more than `per_channel` (3) videos from one channel, and show `top_n` (50).
+- **Favorite channels** (`favorite_channels`, names or channel ids, case and surrounding spaces ignored): their recent uploads skip the markets filter and are pinned first, best match first, marked ⭐ on the page.
+- **Markets prompt** counts financial and mundane astrology and cycle forecasts as markets.
+- **Tabs**: **👍 Good picks** (`yt_taste.marked(path, "liked")`, with Remove) and **👎 Hidden** (`"dismiss"`, with Undo); `yt_taste.unmark` deletes the verdict.
 
 ### For you and the Gemini ranking (`trade_ideas/taste/taste_edge.py`)
 

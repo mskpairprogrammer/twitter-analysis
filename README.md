@@ -152,6 +152,10 @@ flowchart LR
   - **Hide tickers**: never suggest posts that mention these, e.g. a stock you don't trade. Saved, so
     they stay hidden. Hiding doesn't teach the model anything; use 👎 for that.
   - Filters are applied before the list is cut to **Show N**, so you still get N posts.
+- **Nothing you judged is lost.** A post you like (here with 👍, or on X or Stocktwits) or dismiss (👎)
+  leaves **Recommended**. Find it again on the other tabs:
+  - **👍 Good picks**: your newest likes, with where you liked each one. A 👍 made here can be removed.
+  - **👎 Hidden**: everything you dismissed, with **Undo: show it again**.
 - **Fair between X and Stocktwits.** Training gives both sources the same like rate, but you like
   fewer of your Stocktwits feed's posts. After each training run, scores are adjusted by how often
   you actually liked each source's feed posts over the last 60 days, so a Stocktwits post isn't
@@ -162,6 +166,20 @@ flowchart LR
 - **Keeps itself current.** The pipeline collects new likes every 6 hours and retrains when they
   change. It also downloads `nomic-embed-text` if it's missing.
 - **Stays on your PC.** Nothing about your likes or the model leaves it.
+
+### 📺 YouTube for you
+
+The same idea for YouTube: new uploads from the channels you subscribe to, ranked by the videos you've liked.
+
+- **Several Google accounts.** Sign in with each account that has trading likes. Their likes and
+  subscriptions are pooled into one model. OAuth clients come from `YOUTUBE_CLIENT_ID` /
+  `YOUTUBE_CLIENT_SECRET` in `.env` (`_2`, `_3`… for more). Access is read-only.
+- **Favorite channels** (`[youtube] favorite_channels`, names or channel ids). Their uploads always come
+  first, marked ⭐, even ones the markets-only filter would skip, such as financial astrology.
+- **Variety.** At most `per_channel` (3) videos from any other one channel. The page shows `top_n` (50) videos.
+- **Tabs.** **Recommended**, **👍 Good picks** and **👎 Hidden** (with Undo), as on For you.
+- **One sync at a time.** Repeated **Sync now** clicks, the pipeline and the command line share a lock,
+  and a click within 3 minutes of a finished sync is skipped.
 
 ### For you next to the Gemini ranking
 

@@ -128,8 +128,15 @@ def actions(path: Path, metrics: dict | None) -> None:
         st.info(note)
     if metrics:
         model = f"words + {metrics['embed_model']} embeddings" if metrics.get("embed_model") else "words, authors and tickers"
+        if metrics.get("uses_extras"):
+            model += " + images, quotes and link previews"
         st.caption(f"Model trained {_when(metrics.get('trained_at'))} on {metrics['positives']} likes and "
                    f"{metrics['negatives']} feed posts you didn't like · features: {model}")
+        waiting = metrics.get("extras_waiting") or {}
+        if any(waiting.values()):
+            st.caption(f"Images, quotes and link previews join once they're ready for every post, so liked posts "
+                       f"don't get them first: {waiting.get('images', 0)} images to describe, "
+                       f"{waiting.get('x_posts', 0)} older X posts to fill in.")
     embed_section(path, metrics)
 
 
@@ -189,6 +196,25 @@ def suggestion_card(path: Path, item: dict, index: int) -> None:
             st.rerun()
         if no.button("👎 Not for me", key=f"taste_no_{index}", help="Hide it and learn from it (counts 3x)."):
             taste.mark(path, item, "dismiss")
+            _suggestions.clear()
+            st.rerun()
+
+
+def marked_card(path: Path, item: dict) -> None:
+    with st.container(border=True):
+        who = f"@{item['author']}" if item["source"] == "x" else item["author"]
+        how = {"collected": f"liked on {SOURCE_NAMES[item['source']]}", "marked": "👍 here",
+               "dismiss": "👎 here"}.get(item["origin"], item["origin"])
+        st.markdown(f"**{who}** · {SOURCE_NAMES[item['source']]} · {_when(item['posted_at'])} · {how}")
+        st.markdown(_plain(item["text"]))
+        link, undo, _ = st.columns([1.2, 1.6, 3])
+        if item["url"]:
+            link.link_button("Open ↗", item["url"])
+        if item["origin"] == "collected":
+            undo.caption(f"Unlike it on {SOURCE_NAMES[item['source']]} to change this.")
+        elif undo.button("Remove from good picks" if item["origin"] == "marked" else "Undo: show it again",
+                         key=f"taste_undo_{item['origin']}_{item['source']}_{item['post_id']}"):
+            taste.unmark(path, item["source"], item["post_id"])
             _suggestions.clear()
             st.rerun()
 
@@ -287,11 +313,27 @@ def main() -> None:
     )
     only = tuple(sorted({t.strip().lstrip("$").upper() for t in only if t.strip()}))
     picks = _suggestions(str(path), source, int(days), int(top), only, version)
-    if not picks:
-        st.info("No new feed posts in that window that you haven't liked or dismissed"
-                + (f" mentioning {', '.join(only)}." if only else ", outside your hidden tickers."))
-    for index, item in enumerate(picks):
-        suggestion_card(path, item, index)
+    good, dismissed = taste.marked(path, "liked"), taste.marked(path, "dismiss")
+    recommended, saved, hidden_tab = st.tabs(["Recommended", "👍 Good picks", f"👎 Hidden ({len(dismissed)})"])
+    with recommended:
+        if not picks:
+            st.info("No new feed posts in that window that you haven't liked or dismissed"
+                    + (f" mentioning {', '.join(only)}." if only else ", outside your hidden tickers."))
+        for index, item in enumerate(picks):
+            suggestion_card(path, item, index)
+    with saved:
+        st.caption(f"Your {len(good)} newest likes: posts you 👍 here and likes collected from X and Stocktwits. "
+                   "A 👍 here can be removed; a like on X or Stocktwits changes only there.")
+        if not good:
+            st.info("No likes yet.")
+        for item in good:
+            marked_card(path, item)
+    with hidden_tab:
+        st.caption("Posts you marked 👎 Not for me. They teach the model 3x as dislikes; Undo shows one again.")
+        if not dismissed:
+            st.info("Nothing hidden.")
+        for item in dismissed:
+            marked_card(path, item)
     learned_section(path)
     st.divider()
     money_section(path)
