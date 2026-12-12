@@ -12,6 +12,7 @@ import numpy as np
 
 from trade_ideas.combined import auto_pipeline
 from trade_ideas.taste import images
+from trade_ideas.taste import x_backfill
 from trade_ideas.taste import likes
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
@@ -425,6 +426,38 @@ class ImageTests(TempDb):
         self.assertIn("shape:image", words)
         self.assertNotEqual(post.embed_key, post.key)
 
+    def test_a_looping_model_is_reloaded_before_giving_up(self):
+        import io
+        import urllib.error
+
+        calls = []
+
+        class Reply:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self):
+                return json.dumps(self.payload).encode()
+
+        def opener(request, timeout):
+            path = request.full_url.rsplit("/", 1)[-1]
+            calls.append(path)
+            if path == "generate":
+                return Reply({})
+            if calls.count("chat") == 1:
+                raise urllib.error.HTTPError(request.full_url, 500, "err", None,
+                                             io.BytesIO(b'{"error":"token repeat limit reached"}'))
+            return Reply({"message": {"content": "A  chart\nof SPX"}})
+
+        self.assertEqual(images.ask("vision", b"png", opener=opener), "A chart of SPX")
+        self.assertEqual(calls, ["chat", "generate", "chat"])
+
     def test_temporary_model_errors_are_retried_and_stop_the_run(self):
         import urllib.error
 
@@ -484,6 +517,50 @@ class ImageTests(TempDb):
                        ((datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat(timespec="seconds"),))
             db.commit()
         self.assertTrue(taste.needs_training(self.path))
+
+    def test_quotes_and_link_previews_join_the_text(self):
+        self.add_x("q1", "a", "This 👇", days_ago=1)
+        with self.db() as db:
+            images.save_context(db, "x", "q1", [("quote", "SPX 2026 vs 2018 analog"), ("card", "")], now=stamp(2))
+            post = taste._feed_posts(db, sources=("x",))[0]
+            taste.attach_images(db, [post])
+        self.assertEqual(post.image_text, "Quoting: SPX 2026 vs 2018 analog")
+        self.assertIn("w:analog", taste.tokens(post))
+
+    def test_backfill_fills_old_x_posts_and_makes_them_count(self):
+        self.taste_world()
+        for i in range(3):
+            self.like("x", f"9{i}", "macro", f"old liked post {i}", days_ago=30 + i)
+            self.add_x(f"8{i}", "noise", f"old feed post {i}", days_ago=20 + i)
+        with self.db() as db:
+            images.save_context(db, "x", "x1", [("quote", "new capture")], now=stamp(1.5))  # scraper began
+            todo = x_backfill.targets(db)
+        self.assertEqual(todo[:3], ["90", "91", "92"])  # liked posts first
+        self.assertEqual(set(todo[3:]), {"80", "81", "82"})
+        payloads = {
+            "90": {"id_str": "90", "mediaDetails": [{"type": "photo", "media_url_https": "https://pbs.twimg.com/media/AB.jpg",
+                                                     "ext_alt_text": "NDX analog"}],
+                   "quoted_tweet": {"text": "2018 rhymes"}},
+            "91": None,
+            "80": {"id_str": "80", "card": {"binding_values": {"title": {"string_value": "Fed holds"},
+                                                               "vanity_url": {"string_value": "reuters.com"}}}},
+        }
+
+        def fetcher(post_id):
+            if post_id == "92":
+                raise x_backfill.requests.ConnectionError("reset")
+            return payloads.get(post_id, {"id_str": post_id})
+
+        counts = x_backfill.run(self.path, fetcher=fetcher, pause=lambda _s: None)
+        self.assertEqual({k: counts[k] for k in ("ok", "gone", "error", "images", "quotes", "cards")},
+                         {"ok": 4, "gone": 1, "error": 1, "images": 1, "quotes": 1, "cards": 1})
+        with self.db() as db:
+            posts = {p.post_id: p for p in taste._feed_posts(db, sources=("x",)) + taste.liked(db) if p.source == "x"}
+            taste.attach_images(db, list(posts.values()))
+            self.assertEqual(x_backfill.targets(db), ["92"])  # errors are tried again
+        self.assertEqual(posts["90"].image_text, "Quoting: 2018 rhymes NDX analog")
+        self.assertEqual(posts["80"].image_text, "Link: reuters.com Fed holds")
+        self.assertEqual(x_backfill.token("2131511829834748109"), "56cb3y74evw4")
 
     def test_stocktwits_likes_keep_their_chart(self):
         self.assertEqual(likes.stocktwits_image({"entities": {"chart": {"large": "https://c/l.png"}}}), "https://c/l.png")

@@ -41,6 +41,20 @@ CREATE TABLE IF NOT EXISTS post_images (
     captured_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (source, post_id, image_url)
 );
+CREATE TABLE IF NOT EXISTS post_context (
+    source      TEXT NOT NULL,
+    post_id     TEXT NOT NULL,
+    kind        TEXT NOT NULL,                  -- quote (the post it quotes) or card (link preview)
+    text        TEXT NOT NULL,
+    origin      TEXT NOT NULL DEFAULT 'feed',   -- feed, likes or backfill
+    captured_at TEXT NOT NULL,
+    PRIMARY KEY (source, post_id, kind)
+);
+CREATE TABLE IF NOT EXISTS x_backfill (
+    post_id    TEXT PRIMARY KEY,               -- X posts whose details came from the public embed service
+    status     TEXT NOT NULL,                  -- ok, gone or error
+    fetched_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS image_captions (
     image_url    TEXT PRIMARY KEY,
     model        TEXT NOT NULL,
@@ -139,27 +153,72 @@ def captions(db, urls: Iterable[str]) -> dict[str, str]:
     return out
 
 
-def x_since(db) -> str | None:
-    """When the X scraper captured its first image: X posts from before then have no image links."""
+def save_context(db, source: str, post_id: str, items: Iterable[tuple[str, str | None]], *,
+                 origin: str = "feed", now: str | None = None) -> None:
+    """Remember what a post quotes and its link preview: [("quote", text), ("card", text)]."""
     ensure_schema(db)
-    return db.execute("SELECT MIN(captured_at) FROM post_images WHERE source = 'x' AND origin = 'feed'").fetchone()[0]
+    stamp = now or medallion.utc_now()
+    db.executemany(
+        "INSERT OR IGNORE INTO post_context(source, post_id, kind, text, origin, captured_at) VALUES (?, ?, ?, ?, ?, ?)",
+        [(source, str(post_id), kind, " ".join(text.split())[:1500], origin, stamp)
+         for kind, text in items if text and text.strip()],
+    )
+    db.commit()
+
+
+def x_since(db) -> str | None:
+    """When the X scraper began keeping images, quotes and link previews: older X posts lack them."""
+    ensure_schema(db)
+    return db.execute(
+        "SELECT MIN(at) FROM (SELECT MIN(captured_at) AS at FROM post_images WHERE source = 'x' AND origin = 'feed' "
+        "UNION ALL SELECT MIN(captured_at) FROM post_context WHERE source = 'x' AND origin = 'feed')").fetchone()[0]
 
 
 def eligible(db, posts: Sequence[Any]) -> list[Any]:
-    """Posts whose images were captured the same way whether you liked them or not (see the module doc)."""
+    """Posts whose extras were captured the same way whether you liked them or not (see the module doc).
+
+    X: posted after the scraper began keeping them, or filled in from the embed service (x_backfill)."""
     since = x_since(db)
-    return [p for p in posts if p.source != "x" or (since is not None and (p.posted_at or "") >= since)]
+    x_ids = [p.post_id for p in posts if p.source == "x"]
+    filled: set[str] = set()
+    for start in range(0, len(x_ids), 500):
+        chunk = x_ids[start:start + 500]
+        filled.update(i for (i,) in db.execute(
+            f"SELECT post_id FROM x_backfill WHERE status IN ('ok', 'gone') "
+            f"AND post_id IN ({','.join('?' * len(chunk))})", chunk))
+    return [p for p in posts if p.source != "x" or p.post_id in filled
+            or (since is not None and (p.posted_at or "") >= since)]
+
+
+def context_for(db, keys: Sequence[tuple[str, str]]) -> dict[tuple[str, str], list[tuple[str, str]]]:
+    ensure_schema(db)
+    out: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    by_source: dict[str, list[str]] = {}
+    for source, post_id in {(s, str(p)) for s, p in keys}:
+        by_source.setdefault(source, []).append(post_id)
+    for source, ids in by_source.items():
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            for post_id, kind, text in db.execute(
+                    f"SELECT post_id, kind, text FROM post_context WHERE source = ? "
+                    f"AND post_id IN ({','.join('?' * len(chunk))}) ORDER BY kind DESC", (source, *chunk)):
+                out.setdefault((source, post_id), []).append((kind, text))
+    return out
 
 
 def attach(db, posts: Sequence[_HasImageText]) -> None:
-    """Set each eligible post's `image_text` from its images' alt text and stored descriptions."""
+    """Set each eligible post's `image_text`: the post it quotes, its link preview, and its images'
+    alt text and stored descriptions (everything the post shows beyond its own words)."""
     for post in posts:
         post.image_text = ""
     posts = eligible(db, posts)
-    images = for_posts(db, [(p.source, p.post_id) for p in posts])
+    keys = [(p.source, p.post_id) for p in posts]
+    images = for_posts(db, keys)
+    context = context_for(db, keys)
     described = captions(db, [url for found in images.values() for url, _ in found])
     for post in posts:
-        parts = []
+        parts = [("Quoting: " if kind == "quote" else "Link: ") + text
+                 for kind, text in context.get((post.source, post.post_id), [])]
         for url, alt in images.get((post.source, post.post_id), []):
             if alt and alt.strip().lower() not in _EMPTY_ALT:
                 parts.append(alt.strip())
@@ -206,21 +265,51 @@ def fetch(url: str, *, opener: Callable[..., Any] = urllib.request.urlopen) -> b
     return out.getvalue()
 
 
+# If the model loops ("token repeat limit reached"), Ollama 0.40 has often left the loaded model in a
+# bad state after a long run, and every image then loops: unload it and try again fresh, then once
+# more with some randomness. Looping after that means this image can't be described.
+_TRIES = ({"temperature": 0, "repeat_penalty": 1.15}, {"temperature": 0, "repeat_penalty": 1.15},
+          {"temperature": 0.6, "repeat_penalty": 1.35})
+
+
+def unload(model: str, *, opener: Callable[..., Any] = urllib.request.urlopen) -> None:
+    """Drop the model from Ollama's memory; the next request loads it fresh."""
+    body = json.dumps({"model": model, "keep_alive": 0}).encode("utf-8")
+    request = urllib.request.Request(f"{_ollama_root()}/api/generate", data=body,
+                                     headers={"Content-Type": "application/json"})
+    with opener(request, timeout=60) as response:
+        response.read()
+
+
 def ask(model: str, png: bytes, *, opener: Callable[..., Any] = urllib.request.urlopen) -> str:
     """One description from the local Ollama vision model."""
-    body = json.dumps({
-        "model": model, "stream": False,
-        "messages": [{"role": "user", "content": PROMPT, "images": [base64.b64encode(png).decode("ascii")]}],
-        "options": {"temperature": 0, "num_predict": 220},
-    }).encode("utf-8")
-    request = urllib.request.Request(f"{_ollama_root()}/api/chat", data=body,
-                                     headers={"Content-Type": "application/json"})
-    with opener(request, timeout=300) as response:
-        text = (json.loads(response.read()).get("message") or {}).get("content") or ""
-    text = " ".join(text.split())
-    if not text:
-        raise ValueError("the vision model returned no text")
-    return text[:1200]
+    import urllib.error
+
+    for attempt, options in enumerate(_TRIES):
+        body = json.dumps({
+            "model": model, "stream": False,
+            "messages": [{"role": "user", "content": PROMPT, "images": [base64.b64encode(png).decode("ascii")]}],
+            "options": {**options, "num_predict": 220},
+        }).encode("utf-8")
+        request = urllib.request.Request(f"{_ollama_root()}/api/chat", data=body,
+                                         headers={"Content-Type": "application/json"})
+        try:
+            with opener(request, timeout=300) as response:
+                text = (json.loads(response.read()).get("message") or {}).get("content") or ""
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", "replace") if error.fp else ""
+            if "repeat limit" not in detail:
+                raise
+            if attempt == len(_TRIES) - 1:
+                raise ValueError("the vision model kept repeating itself on this image") from error
+            if attempt == 0:
+                unload(model, opener=opener)
+            continue
+        text = " ".join(text.split())
+        if not text:
+            raise ValueError("the vision model returned no text")
+        return text[:1200]
+    raise ValueError("no answer from the vision model")  # pragma: no cover - the loop always returns or raises
 
 
 def _permanent(error: Exception) -> bool:

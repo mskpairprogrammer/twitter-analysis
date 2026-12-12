@@ -47,6 +47,8 @@ class Tweet:
     text: str
     posted_at: str | None = None
     images: tuple[tuple[str, str], ...] = ()  # (photo link, alt text) of the post's own photos
+    quoted: str = ""  # text of the post it quotes
+    card: str = ""    # link preview (title, site)
 
 
 @contextmanager
@@ -159,8 +161,14 @@ def read_tweets(
                 .filter(node => !node.closest('div[role="link"]'))  // a quoted post's photos sit in a div link; our own in an <a>
                 .map(node => ({src: node.getAttribute('src') || '', alt: node.getAttribute('alt') || ''}))
                 .filter(photo => photo.src.startsWith('https://pbs.twimg.com/media/'));
+            const quoteBox = Array.from(article.querySelectorAll('div[role="link"]'))
+                .find(node => node.querySelector('div[data-testid="tweetText"]'));
+            const quoteText = quoteBox && quoteBox.querySelector('div[data-testid="tweetText"]');
+            const card = article.querySelector('[data-testid="card.wrapper"]');
             return {
                 photos,
+                quoted: quoteText ? quoteText.innerText : '',
+                card: card ? card.innerText : '',
                 name: name ? name.innerText : '',
                 href: link ? link.getAttribute('href') : '',
                 posted_at: time ? (time.getAttribute('datetime') || '') : '',
@@ -208,6 +216,8 @@ def read_tweets(
                 (x_image_url(photo["src"]), photo.get("alt") or "")
                 for photo in row.get("photos") or []
             ),
+            " ".join((row.get("quoted") or "").split()),
+            " ".join((row.get("card") or "").split()),
         )
         parsed.append((tweet, handle.lower(), replying_to, bool(row["repost"])))
 
@@ -295,6 +305,7 @@ class FeedProcessor:
             )
             if tweet.images:
                 images.save(self.database, "x", tweet.id, tweet.images)
+            images.save_context(self.database, "x", tweet.id, [("quote", tweet.quoted), ("card", tweet.card)])
             if tweet.text:
                 try:
                     tip = self._extract_with_retries(tweet)

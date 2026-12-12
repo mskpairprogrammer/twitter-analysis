@@ -1,3 +1,4 @@
+from dataclasses import replace
 import contextlib
 import io
 import sqlite3
@@ -75,8 +76,8 @@ class ScraperTests(unittest.TestCase):
                 """)
                 posts = read_tweets(page)
                 self.assertEqual(posts, [
-                    tweet("1", "Buy $ABC at 10", "2026-11-27T15:00:00.000Z"),
-                    tweet("3", ""),
+                    replace(tweet("1", "Buy $ABC at 10", "2026-11-27T15:00:00.000Z"), quoted="quoted text"),
+                    replace(tweet("3", ""), quoted="quoted only"),
                 ])
             finally:
                 browser.close()
@@ -317,15 +318,20 @@ class ScraperTests(unittest.TestCase):
                       <a href="/DrStoxx/status/7/photo/1" role="link"><div data-testid="tweetPhoto">
                         <img src="https://pbs.twimg.com/media/AAA?format=jpg&amp;name=small" alt="NDX 2026 vs 2018">
                       </div></a>
-                      <div role="link"><div data-testid="tweetPhoto">
+                      <div role="link" tabindex="0"><div data-testid="tweetText">SPX 2018 path vs now</div>
+                        <div data-testid="tweetPhoto">
                         <img src="https://pbs.twimg.com/media/QQQ?format=jpg&amp;name=small" alt="quoted">
                       </div></div>
+                      <div data-testid="card.wrapper"><span>bloomberg.com</span> <span>Fed holds rates</span></div>
                       <div data-testid="tweetPhoto"><img src="https://abs.twimg.com/emoji.svg" alt=""></div>
                     </article>
                 """)
                 posts = read_tweets(page)
                 self.assertEqual(posts[0].images,
                                  (("https://pbs.twimg.com/media/AAA?format=jpg&name=medium", "NDX 2026 vs 2018"),))
+                self.assertEqual(posts[0].text, "If 2026 is 2018 2.0")
+                self.assertEqual(posts[0].quoted, "SPX 2018 path vs now")
+                self.assertEqual(posts[0].card, "bloomberg.com Fed holds rates")
             finally:
                 browser.close()
 

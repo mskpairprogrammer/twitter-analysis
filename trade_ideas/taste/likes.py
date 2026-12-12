@@ -293,6 +293,8 @@ def collect_x(db, *, full: bool = False, max_scrolls: int | None = None, headles
                 for tweet in fresh_on_page:  # also for likes stored before images were kept
                     if tweet.images:
                         images.save(db, "x", tweet.id, tweet.images, origin="likes")
+                    images.save_context(db, "x", tweet.id, [("quote", tweet.quoted), ("card", tweet.card)],
+                                        origin="likes")
                 seen_ids.update(t.id for t in batch)
                 fresh = [t for t in fresh_on_page if t.id not in known]
                 if fresh:

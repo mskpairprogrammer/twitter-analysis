@@ -6,8 +6,9 @@ One-time setup (only you can do this; it is free):
   3. Credentials > Create credentials > OAuth client ID > Desktop app. Put its ID and secret in
      ``.env`` as ``YOUTUBE_CLIENT_ID`` and ``YOUTUBE_CLIENT_SECRET`` (or save the downloaded JSON as
      ``youtube_client_secret.json``, ``[youtube] client_secret_file``).
-  4. YouTube for you > Sign in with Google (a browser window opens once). The token is kept in
-     ``youtube_token.json``; it, ``.env`` and the JSON file are git-ignored.
+  4. YouTube for you > Sign in with Google (a browser window opens once per account; sign in again to
+     add another account). Tokens are kept in ``youtube_tokens/``; it, ``.env`` and the JSON file are
+     git-ignored.
 
 The only scope asked for is ``youtube.readonly``: nothing is ever liked, posted or changed.
 API quota: each page of 50 likes, subscriptions or video details costs 1 unit of the free 10,000 a
@@ -34,6 +35,10 @@ _ATOM = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/s
          "media": "http://search.yahoo.com/mrss/"}
 
 
+class AlreadySignedIn(ValueError):
+    """The account picked in the Google window is one that is already signed in."""
+
+
 class NotSignedIn(RuntimeError):
     """No usable YouTube sign-in: the setup steps in this module's docstring are needed."""
 
@@ -42,14 +47,24 @@ def client_secret_file() -> Path:
     return settings.resolve_path(settings.youtube()["client_secret_file"])
 
 
-def token_file() -> Path:
-    return settings.resolve_path(settings.youtube()["token_file"])
+def token_dir() -> Path:
+    """One sign-in token per YouTube account, named after the account's channel."""
+    return settings.resolve_path(settings.youtube()["token_dir"])
 
 
-def client_config() -> dict[str, Any] | None:
-    """The OAuth client from .env (YOUTUBE_CLIENT_ID / YOUTUBE_CLIENT_SECRET), if both are set."""
-    client_id = os.getenv("YOUTUBE_CLIENT_ID", "").strip()
-    secret = os.getenv("YOUTUBE_CLIENT_SECRET", "").strip()
+def clients() -> list[int]:
+    """Numbers of the OAuth clients in .env: 1 is YOUTUBE_CLIENT_ID / _SECRET, 2 is YOUTUBE_CLIENT_ID_2 / _SECRET_2, ..."""
+    return [n for n in range(1, 10) if client_config(n) is not None]
+
+
+def client_config(number: int = 1) -> dict[str, Any] | None:
+    """OAuth client `number` from .env, if both its ID and secret are set.
+
+    Several clients (e.g. one Google Cloud project per Google account) are allowed; each sign-in
+    token remembers its own client, so refreshing needs nothing from here."""
+    suffix = "" if number == 1 else f"_{number}"
+    client_id = os.getenv(f"YOUTUBE_CLIENT_ID{suffix}", "").strip()
+    secret = os.getenv(f"YOUTUBE_CLIENT_SECRET{suffix}", "").strip()
     if not (client_id and secret):
         return None
     return {"installed": {
@@ -61,18 +76,51 @@ def client_config() -> dict[str, Any] | None:
 
 def has_client() -> bool:
     """An OAuth client is configured: in .env or as the JSON file."""
-    return client_config() is not None or client_secret_file().exists()
+    return bool(clients()) or client_secret_file().exists()
+
+
+def accounts() -> list[str]:
+    """Names of the signed-in YouTube accounts."""
+    folder = token_dir()
+    return sorted(p.stem for p in folder.glob("*.json")) if folder.is_dir() else []
 
 
 def signed_in() -> bool:
-    return token_file().exists()
+    return bool(accounts())
 
 
-def sign_in() -> None:
-    """Run Google's sign-in in your browser once and keep the token (refreshes itself after that)."""
+def _token_path(account: str) -> Path:
+    return token_dir() / f"{account}.json"
+
+
+def _my_channel(token: str) -> tuple[str, str]:
+    """(channel id, title) of the signed-in account, or ("", "") if it has no channel."""
+    try:
+        response = requests.get(f"{API}/channels", params={"mine": "true", "part": "snippet"}, timeout=30,
+                                headers={"Authorization": f"Bearer {token}"})
+        items = response.json().get("items") or [] if response.ok else []
+    except (requests.RequestException, ValueError):
+        items = []
+    return (items[0].get("id", ""), (items[0].get("snippet") or {}).get("title", "")) if items else ("", "")
+
+
+def _account_name(title: str, taken: list[str]) -> str:
+    """The account's channel name, made safe as a file name and unique among the signed-in accounts."""
+    name = re.sub(r"[^A-Za-z0-9_-]+", "_", title).strip("_")[:40] or "account"
+    base, number = name, 2
+    while name in taken:
+        name, number = f"{base}_{number}", number + 1
+    return name
+
+
+def sign_in(client: int = 1) -> str:
+    """Sign in to one YouTube account in your browser (you pick which) with OAuth client `client`.
+
+    Each account gets its own token, which refreshes itself; sign in again to add another account.
+    Returns the account's name."""
     from google_auth_oauthlib.flow import InstalledAppFlow
 
-    config = client_config()
+    config = client_config(client)
     secret = client_secret_file()
     if config is not None:
         flow = InstalledAppFlow.from_client_config(config, SCOPES)
@@ -80,40 +128,52 @@ def sign_in() -> None:
         flow = InstalledAppFlow.from_client_secrets_file(str(secret), SCOPES)
     else:
         raise NotSignedIn("no OAuth client: set YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET in .env (see setup steps).")
-    credentials = flow.run_local_server(port=0, open_browser=True, prompt="consent")
-    token_file().write_text(credentials.to_json(), encoding="utf-8")
+    credentials = flow.run_local_server(port=0, open_browser=True, prompt="select_account consent")
+    channel, title = _my_channel(credentials.token)
+    for existing in accounts():
+        try:
+            same = channel and _my_channel(_credentials(existing).token)[0] == channel
+        except NotSignedIn:
+            same = False
+        if same:
+            raise AlreadySignedIn(f"that is the account already added as {existing}: in the Google window, "
+                                  "choose (or add) the other account")
+    name = _account_name(title, accounts())
+    token_dir().mkdir(parents=True, exist_ok=True)
+    _token_path(name).write_text(credentials.to_json(), encoding="utf-8")
+    return name
 
 
-def sign_out() -> None:
-    token_file().unlink(missing_ok=True)
+def sign_out(account: str) -> None:
+    _token_path(account).unlink(missing_ok=True)
 
 
-def _credentials():
+def _credentials(account: str):
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
 
-    path = token_file()
+    path = _token_path(account)
     if not path.exists():
-        raise NotSignedIn("not signed in to YouTube")
+        raise NotSignedIn(f"not signed in to YouTube account {account}")
     credentials = Credentials.from_authorized_user_info(json.loads(path.read_text(encoding="utf-8")), SCOPES)
     if not credentials.valid:
         if not credentials.refresh_token:
-            raise NotSignedIn("YouTube sign-in expired; sign in again")
+            raise NotSignedIn(f"YouTube sign-in for {account} expired; sign in again")
         try:
             credentials.refresh(Request())
         except Exception as error:  # noqa: BLE001 - revoked or expired refresh token
-            raise NotSignedIn(f"YouTube sign-in no longer works ({error}); sign in again") from error
+            raise NotSignedIn(f"YouTube sign-in for {account} no longer works ({error}); sign in again") from error
         path.write_text(credentials.to_json(), encoding="utf-8")
     return credentials
 
 
-def api_get(endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
-    """One authorized GET to the YouTube Data API."""
-    credentials = _credentials()
+def api_get(endpoint: str, params: dict[str, Any], *, account: str) -> dict[str, Any]:
+    """One authorized GET to the YouTube Data API as one of your accounts."""
+    credentials = _credentials(account)
     response = requests.get(f"{API}/{endpoint}", params=params, timeout=30,
                             headers={"Authorization": f"Bearer {credentials.token}"})
     if response.status_code == 401:
-        raise NotSignedIn("YouTube rejected the sign-in; sign in again")
+        raise NotSignedIn(f"YouTube rejected the sign-in for {account}; sign in again")
     if response.status_code >= 400:
         try:
             reason = response.json()["error"]["message"]
@@ -121,6 +181,11 @@ def api_get(endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
             reason = response.text[:200]
         raise RuntimeError(f"YouTube API {endpoint}: {response.status_code} {reason}")
     return response.json()
+
+
+def getter(account: str) -> Callable[[str, dict[str, Any]], dict[str, Any]]:
+    """api_get bound to one account."""
+    return lambda endpoint, params: api_get(endpoint, params, account=account)
 
 
 def _pages(endpoint: str, params: dict[str, Any], max_pages: int,
@@ -158,7 +223,7 @@ def video_row(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def liked_videos(max_pages: int, get: Callable[[str, dict[str, Any]], dict[str, Any]] = api_get
+def liked_videos(max_pages: int, get: Callable[[str, dict[str, Any]], dict[str, Any]]
                  ) -> Iterator[list[dict[str, Any]]]:
     """Pages of your liked videos, newest like first."""
     for items in _pages("videos", {"myRating": "like", "part": "snippet,contentDetails", "maxResults": 50},
@@ -166,7 +231,7 @@ def liked_videos(max_pages: int, get: Callable[[str, dict[str, Any]], dict[str, 
         yield [video_row(item) for item in items if item.get("id")]
 
 
-def subscriptions(max_pages: int = 40, get: Callable[[str, dict[str, Any]], dict[str, Any]] = api_get
+def subscriptions(get: Callable[[str, dict[str, Any]], dict[str, Any]], max_pages: int = 40
                   ) -> list[tuple[str, str]]:
     """(channel id, title) of every channel you subscribe to."""
     out = []
@@ -179,7 +244,7 @@ def subscriptions(max_pages: int = 40, get: Callable[[str, dict[str, Any]], dict
     return out
 
 
-def video_details(ids: list[str], get: Callable[[str, dict[str, Any]], dict[str, Any]] = api_get
+def video_details(ids: list[str], get: Callable[[str, dict[str, Any]], dict[str, Any]]
                   ) -> list[dict[str, Any]]:
     """Full rows (duration, tags, category) for videos, 50 per quota unit."""
     rows = []

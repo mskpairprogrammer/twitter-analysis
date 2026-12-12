@@ -71,23 +71,48 @@ def _suggestions(db_path: str, days: int, top: int, version: tuple) -> list[dict
     return yt_taste.suggestions(Path(db_path), days=days, top=top)
 
 
+def _sign_in_button(label: str, key: str, primary: bool) -> None:
+    numbers = yt_client.clients() or [1]
+    client = numbers[0]
+    if len(numbers) > 1:
+        client = st.selectbox("OAuth client", numbers, key=f"{key}_client",
+                              format_func=lambda n: "YOUTUBE_CLIENT_ID" if n == 1 else f"YOUTUBE_CLIENT_ID_{n}",
+                              help="The .env client this account signs in with (each Google Cloud project's "
+                                   "test users can use only its own client).")
+    if st.button(label, type="primary" if primary else "secondary", key=key,
+                 help="A Google window opens in your browser: pick the account to add."):
+        try:
+            with st.spinner("Waiting for you to finish signing in in the browser..."):
+                name = yt_client.sign_in(client)
+        except Exception as error:  # noqa: BLE001 - show any sign-in problem on the page
+            st.error(f"Sign-in didn't finish: {error}")
+            return
+        st.toast(f"Added {name}. Click Sync now to read its likes.")
+        st.rerun()
+
+
 def connection_section(path: Path) -> bool:
-    """Setup help or sign-in; True once signed in."""
-    if yt_client.signed_in():
-        return True
+    """Setup help, sign-in and the list of accounts; True once at least one account is signed in."""
     if not yt_client.has_client():
         st.markdown(SETUP.format(secret=yt_client.client_secret_file().name))
         return False
-    st.success("Found your OAuth client. Sign in once; a Google window opens in your browser.")
-    if st.button("Sign in with Google", type="primary", key="yt_sign_in"):
-        try:
-            with st.spinner("Waiting for you to finish signing in in the browser..."):
-                yt_client.sign_in()
-        except Exception as error:  # noqa: BLE001 - show any sign-in problem on the page
-            st.error(f"Sign-in didn't finish: {error}")
-            return False
-        st.rerun()
-    return False
+    names = yt_client.accounts()
+    if not names:
+        st.success("Found your OAuth client. Sign in with each YouTube account whose likes should count.")
+        _sign_in_button("Sign in with Google", "yt_sign_in", primary=True)
+        return False
+    likes = yt_taste.likes_by_account(path)
+    with st.expander(f"YouTube accounts: {len(names)}", expanded=False):
+        st.caption("Likes and subscriptions from every account are pooled into one model and one list. "
+                   "Another Google account must also be a test user on the OAuth consent screen.")
+        for name in names:
+            left, right = st.columns([4, 1])
+            left.write(f"**{name}**: {likes.get(name, 0)} liked videos")
+            if right.button("Sign out", key=f"yt_out_{name}"):
+                yt_client.sign_out(name)
+                st.rerun()
+        _sign_in_button("Add another account", "yt_add", primary=False)
+    return True
 
 
 def _sync(path: Path, *, full: bool) -> None:
@@ -130,15 +155,12 @@ def status_section(path: Path) -> dict | None:
     if last:
         st.caption(f"Last sync {_when(last['at'])}: {last['status']}"
                    + (f" ({last['detail']})" if last.get("detail") else ""))
-    a, b, c = st.columns([1, 1, 3])
+    a, b, _ = st.columns([1, 1, 3])
     if a.button("Sync now", type="primary", key="yt_sync"):
         _sync(path, full=False)
         st.rerun()
     if b.button("Backfill likes", key="yt_full", help="Page through all your older likes (once is enough)."):
         _sync(path, full=True)
-        st.rerun()
-    if c.button("Sign out", key="yt_sign_out"):
-        yt_client.sign_out()
         st.rerun()
     return metrics
 

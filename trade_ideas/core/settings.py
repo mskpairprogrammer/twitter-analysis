@@ -294,7 +294,7 @@ def alerts() -> dict[str, Any]:
 YOUTUBE_DEFAULTS: dict[str, Any] = {
     "enabled": True,
     "client_secret_file": "youtube_client_secret.json",
-    "token_file": "youtube_token.json",
+    "token_dir": "youtube_tokens",
     "sync_interval_minutes": 360,
     "liked_max_pages": 20,
     "min_duration_seconds": 180,

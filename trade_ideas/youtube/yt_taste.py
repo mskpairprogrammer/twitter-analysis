@@ -224,12 +224,18 @@ def mark(path: Path, video_id: str, verdict: str) -> None:
         db.commit()
 
 
+def likes_by_account(path: Path) -> dict[str, int]:
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        return dict(db.execute("SELECT account, COUNT(*) FROM yt_likes GROUP BY account").fetchall())
+
+
 def counts(path: Path) -> dict[str, int]:
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         one = lambda sql: db.execute(sql).fetchone()[0]  # noqa: E731
-        return {"likes": one("SELECT COUNT(*) FROM yt_likes"),
-                "channels": one("SELECT COUNT(*) FROM yt_channels WHERE subscribed = 1"),
+        return {"likes": one("SELECT COUNT(DISTINCT video_id) FROM yt_likes"),
+                "channels": one("SELECT COUNT(DISTINCT channel_id) FROM yt_channels WHERE subscribed = 1"),
                 "uploads": one("SELECT COUNT(*) FROM yt_feed"),
                 "markets": one("SELECT COUNT(*) FROM yt_markets WHERE is_markets = 1"),
                 "feedback": one("SELECT COUNT(*) FROM yt_feedback")}

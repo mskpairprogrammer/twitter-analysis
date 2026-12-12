@@ -2,6 +2,7 @@
 stocktwits_oauth.json
 youtube_client_secret.json
 youtube_token.json
+youtube_tokens/
 stocktwits_browser_profile/
 .venv/
 __pycache__/
