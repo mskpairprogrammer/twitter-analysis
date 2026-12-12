@@ -106,7 +106,7 @@ class YouTubeDb(unittest.TestCase):
         self.overrides = {}
         for target, defaults in ((settings, "youtube"), (settings, "taste")):
             base = dict(settings.YOUTUBE_DEFAULTS if defaults == "youtube" else settings.TASTE_DEFAULTS)
-            extra = {"min_likes": 3} if defaults == "youtube" else {"use_embeddings": False, "vision_model": ""}
+            extra = {"min_likes": 3, "lookback_days": 7} if defaults == "youtube" else {"use_embeddings": False, "vision_model": ""}
             patcher = patch.object(target, defaults, side_effect=lambda b=base, e=extra, d=defaults: {
                 **b, **e, **(self.overrides if d == "youtube" else {})})
             patcher.start()
@@ -239,6 +239,34 @@ class SyncAndModelTests(YouTubeDb):
             self.assertTrue(detail.startswith("8 new likes, 14 new uploads, model retrained on 8 liked videos"), detail)
             with self.assertRaisesRegex(auto_pipeline.Skipped, "synced under"):
                 auto_pipeline.run_youtube(self.path)
+
+    def test_pipeline_step_waits_for_the_night_window(self):
+        self.overrides = {"sync_window": ["01:00", "06:00"]}
+        noon = datetime(2026, 12, 12, 18, 0, tzinfo=timezone.utc)  # 12:00 Chicago
+        night = datetime(2026, 12, 12, 8, 30, tzinfo=timezone.utc)  # 02:30 Chicago
+        calls = []
+
+        def sync(p):
+            calls.append(p)
+            return {"new_likes": 0, "new_uploads": 3, "problems": []}
+
+        with patch.object(yt_client, "signed_in", return_value=True), \
+                patch.object(settings, "display_timezone", return_value="America/Chicago"), \
+                patch.object(yt_taste, "needs_training", return_value=False):
+            with self.assertRaisesRegex(auto_pipeline.Skipped, "only between 01:00 and 06:00"):
+                auto_pipeline.run_youtube(self.path, now=lambda: noon, sync=sync)
+            self.assertEqual(calls, [])
+            self.assertEqual(auto_pipeline.run_youtube(self.path, now=lambda: night, sync=sync),
+                             "0 new likes, 3 new uploads")
+            self.assertEqual(calls, [self.path])
+
+    def test_window_can_cross_midnight(self):
+        def at(hour):
+            return datetime(2026, 12, 12, hour, 0, tzinfo=timezone.utc)
+        self.assertTrue(auto_pipeline.in_window(at(23), ["22:00", "05:00"], "UTC"))
+        self.assertTrue(auto_pipeline.in_window(at(4), ["22:00", "05:00"], "UTC"))
+        self.assertFalse(auto_pipeline.in_window(at(12), ["22:00", "05:00"], "UTC"))
+        self.assertTrue(auto_pipeline.in_window(at(12), [], "UTC"))
 
 
 class PageTests(YouTubeDb):
