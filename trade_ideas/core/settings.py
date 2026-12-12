@@ -299,7 +299,7 @@ YOUTUBE_DEFAULTS: dict[str, Any] = {
     "liked_max_pages": 20,
     "min_duration_seconds": 180,
     "markets_only": True,
-    "lookback_days": 7,
+    "lookback_days": 2,
     "top_n": 30,
     "per_channel": 3,
     "favorite_channels": [],
