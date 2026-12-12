@@ -300,6 +300,45 @@ class TrainingTests(TempDb):
             self.assertNotIn("\\$MU weekly chart breakout", shown(reopened))
             self.assertIn("\\$AAA weekly chart breakout", shown(reopened))
 
+    def test_for_you_good_picks_and_hidden_tabs_can_undo(self):
+        import os
+        from streamlit.testing.v1 import AppTest
+
+        self.taste_world()
+        taste.train(self.path)
+        an_hour_ago = (NOW - datetime.now(timezone.utc)).total_seconds() / 86400 + 1 / 24
+        self.add_st(3001, "chartguy", "$AAA weekly chart breakout", an_hour_ago, symbols=["AAA"])
+        self.add_st(3002, "chartguy", "$MU weekly chart breakout", an_hour_ago, symbols=["MU"])
+        root = Path(__file__).resolve().parents[1]
+
+        def texts(tab):
+            return {m.value for m in tab.markdown}
+
+        def cards(tab):  # each suggestion card shows its score as a "### 88%" heading
+            return sum(m.value.startswith("### ") for m in tab.markdown)
+
+        with patch.dict(os.environ, {"DB_PATH": str(self.path)}):
+            app = AppTest.from_file(str(root / "app.py"), default_timeout=60).run()
+            app.switch_page("trade_ideas/pages/combined/taste_page.py").run()
+            self.assertFalse(app.exception, app.exception)
+            first = next(m.value for m in app.tabs[0].markdown if "weekly chart breakout" in m.value)
+            shown = cards(app.tabs[0])
+            app.button(key="taste_yes_0").click().run()
+            self.assertFalse(app.exception, app.exception)
+            self.assertEqual(cards(app.tabs[0]), shown - 1)  # (it may still appear as a "because you liked")
+            self.assertIn(first, texts(app.tabs[1]))  # the 👍 sits in Good picks
+            liked_id = "3001" if "AAA" in first else "3002"
+            app.button(key=f"taste_undo_marked_stocktwits_{liked_id}").click().run()
+            self.assertEqual(cards(app.tabs[0]), shown)
+            self.assertNotIn(first, texts(app.tabs[1]))
+
+            app.button(key="taste_no_0").click().run()
+            self.assertIn("Hidden (1)", app.tabs[2].label)
+            hidden = taste.marked(self.path, "dismiss")[0]
+            self.assertIn("weekly chart breakout", hidden["text"])
+            app.button(key=f"taste_undo_dismiss_stocktwits_{hidden['post_id']}").click().run()
+            self.assertIn("Hidden (0)", app.tabs[2].label)
+
     def test_embeddings_are_cached_and_used(self):
         self.taste_world()
         self.overrides = {"use_embeddings": True}
@@ -561,6 +600,25 @@ class ImageTests(TempDb):
         self.assertEqual(posts["90"].image_text, "Quoting: 2018 rhymes NDX analog")
         self.assertEqual(posts["80"].image_text, "Link: reuters.com Fed holds")
         self.assertEqual(x_backfill.token("2131511829834748109"), "56cb3y74evw4")
+
+    def test_image_text_waits_until_likes_and_the_rest_are_equally_processed(self):
+        self.taste_world()
+        with self.db() as db:
+            db.execute("UPDATE st_messages SET image_url = 'https://st/' || message_id WHERE message_id < 2005")
+            db.commit()
+            images.save(db, "stocktwits", "1000", [("https://st/liked", None)], origin="likes")
+            images.describe(db, ["https://st/liked"], "vision", fetcher=lambda _u: b"png",
+                            asker=lambda _m, _p: "weekly chart breakout")  # only the liked image so far
+        metrics = taste.train(self.path)
+        self.assertFalse(metrics["uses_extras"])
+        self.assertEqual(metrics["extras_waiting"]["images"], 5)
+        with self.db() as db:
+            images.describe(db, [f"https://st/{n}" for n in range(2000, 2005)], "vision",
+                            fetcher=lambda _u: b"png", asker=lambda _m, _p: "a meme")
+        metrics = taste.train(self.path)
+        self.assertTrue(metrics["uses_extras"])
+        with self.db() as db:
+            self.assertTrue(taste.load(db)[1]["uses_extras"])
 
     def test_stocktwits_likes_keep_their_chart(self):
         self.assertEqual(likes.stocktwits_image({"entities": {"chart": {"large": "https://c/l.png"}}}), "https://c/l.png")

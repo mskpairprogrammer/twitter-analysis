@@ -301,6 +301,8 @@ YOUTUBE_DEFAULTS: dict[str, Any] = {
     "markets_only": True,
     "lookback_days": 7,
     "top_n": 30,
+    "per_channel": 3,
+    "favorite_channels": [],
     "max_negatives": 3000,
     "min_likes": 20,
     "holdout_fraction": 0.25,

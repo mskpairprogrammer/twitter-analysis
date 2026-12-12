@@ -404,7 +404,10 @@ def run_youtube(
     if last and last["status"] == "ok" and moment - datetime.fromisoformat(last["at"]) < timedelta(
             minutes=int(cfg["sync_interval_minutes"])):
         raise Skipped(f"synced under {cfg['sync_interval_minutes']} min ago")
-    result = sync(path)
+    try:
+        result = sync(path)
+    except yt_store.SyncBusy as busy:
+        raise Skipped(str(busy)) from busy
     notes = [f"{result['new_likes']} new likes, {result['new_uploads']} new uploads"]
     if yt_taste.needs_training(path, now=moment):
         try:
@@ -412,7 +415,7 @@ def run_youtube(
             notes.append(f"model retrained on {metrics['positives']} liked videos")
         except ValueError as reason:
             notes.append(f"not trained: {reason}")
-    return ", ".join(notes + result["problems"][:2])
+    return ", ".join(notes + ([yt_store.summarize(result["problems"])] if result["problems"] else []))
 
 
 def run_alerts(path: Path) -> str:

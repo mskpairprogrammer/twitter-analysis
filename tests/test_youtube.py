@@ -64,6 +64,28 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(yt_client.clients(), [1, 2])
             self.assertEqual(yt_client.client_config(2)["installed"]["client_id"], "b")
 
+    def test_dropped_feeds_are_retried_and_summarized(self):
+        calls = []
+
+        class Flaky:
+            text = "<feed/>"
+
+            def raise_for_status(self):
+                pass
+
+        def get(url, timeout):
+            calls.append(url)
+            if len(calls) < 3:
+                raise yt_client.requests.ConnectionError("EOF occurred in violation of protocol")
+            return Flaky()
+
+        with patch.object(yt_client._FEEDS, "get", side_effect=get):
+            self.assertEqual(yt_client._feed_text("https://f", pause=lambda _s: None), "<feed/>")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(yt_store.summarize(["feed a: SSLError", "feed b: SSLError", "markets tags waiting"]),
+                         "markets tags waiting; 2 channel feeds couldn't be read (connection dropped); "
+                         "they're tried again next sync")
+
     def test_pages_follow_the_next_token(self):
         calls = []
 
@@ -161,6 +183,16 @@ class SyncAndModelTests(YouTubeDb):
         with self.assertRaises(yt_client.NotSignedIn):
             yt_store.sync(self.path, getters={"old": lapsed}, feed=feed, ask=ask)
 
+    def test_only_one_sync_runs_at_a_time(self):
+        get, feed, ask = self.world()
+        with yt_store.sync_lock(self.path):
+            with self.assertRaises(yt_store.SyncBusy):
+                yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
+            with patch.object(yt_client, "signed_in", return_value=True), \
+                    self.assertRaisesRegex(auto_pipeline.Skipped, "already running"):
+                auto_pipeline.run_youtube(self.path, sync=lambda p: yt_store.sync(p, getters={"main": get}))
+        self.assertEqual(yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)["new_likes"], 8)
+
     def test_model_ranks_markets_uploads_and_learns_from_feedback(self):
         get, feed, ask = self.world()
         yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
@@ -176,6 +208,18 @@ class SyncAndModelTests(YouTubeDb):
         self.assertTrue(yt_taste.needs_training(self.path))
         self.overrides = {}
         self.assertEqual([p["video_id"] for p in yt_taste.suggestions(self.path)], ["t-new"])
+
+    def test_favorite_channels_skip_the_topic_filter_and_come_first(self):
+        get, feed, ask = self.world()
+        yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
+        yt_taste.train(self.path)
+        self.overrides = {"favorite_channels": ["chef"]}
+        picks = yt_taste.suggestions(self.path)
+        # Every recent Chef upload is pinned first (pasta isn't markets, but favorites skip that filter).
+        self.assertEqual(sorted(p["video_id"] for p in picks[:3]), ["cook-new", "cook0", "cook1"])
+        self.assertTrue(all(p["favorite"] for p in picks[:3]))
+        self.assertEqual([p["video_id"] for p in picks[3:]], ["t-new", "macro-new"])
+        self.assertFalse(picks[3]["favorite"])
 
     def test_training_needs_enough_likes(self):
         self.overrides = {"min_likes": 50}
@@ -220,8 +264,14 @@ class PageTests(YouTubeDb):
             self.assertEqual(len(at.exception), 0, at.exception)
             self.assertTrue(any("SPX options order flow today" in m.value for m in at.markdown))
             self.assertEqual(at.button(key="yt_add").label, "Add another account")
-            at.button(key="yt_no_0").click().run(timeout=30)
-            self.assertFalse(any("SPX options order flow today" in m.value for m in at.markdown))
+            at.button(key="yt_yes_0").click().run(timeout=30)
+            # A good pick leaves the recommendations but stays under 👍 Good picks, where it can be removed.
+            self.assertIn("Good picks (1)", at.tabs[1].label)
+            self.assertTrue(any("SPX options order flow today" in m.value for m in at.tabs[1].markdown))
+            self.assertFalse(any("SPX options order flow today" in m.value for m in at.tabs[0].markdown))
+            at.button(key="yt_undo_liked_t-new").click().run(timeout=30)
+            self.assertIn("Good picks (0)", at.tabs[1].label)
+            self.assertTrue(any("SPX options order flow today" in m.value for m in at.tabs[0].markdown))
 
 
 if __name__ == "__main__":

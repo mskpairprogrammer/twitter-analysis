@@ -56,7 +56,7 @@ def _length(seconds: int | None) -> str:
 
 
 def _post(row: Sequence[Any]) -> taste.Post:
-    video_id, channel, title, description, tags, published, duration, _thumb = row
+    video_id, channel, title, description, tags, published, duration, _thumb = row[:8]
     tag_list = json.loads(tags or "[]")
     text = f"{title}\n{' '.join(tag_list[:15])}\n{(description or '')[:600]}"
     post = taste.Post(SOURCE, video_id, channel or "", text, f"https://www.youtube.com/watch?v={video_id}",
@@ -194,24 +194,34 @@ def suggestions(path: Path, *, days: int | None = None, top: int | None = None,
         if loaded is None:
             return []
         _metrics, params = loaded
-        markets = "AND m.is_markets = 1 " if cfg["markets_only"] else ""
+        favorites = sorted({str(name).strip().lower() for name in cfg.get("favorite_channels") or [] if str(name).strip()})
+        marks = ", ".join("?" * len(favorites)) or "NULL"
+        is_favorite = f"(lower(trim(v.channel_title)) IN ({marks}) OR lower(v.channel_id) IN ({marks}))"
+        markets = f"AND (m.is_markets = 1 OR {is_favorite}) " if cfg["markets_only"] else ""
         rows = db.execute(
-            _SELECT + "JOIN yt_feed f USING (video_id) LEFT JOIN yt_markets m USING (video_id) "
+            _SELECT.replace(" FROM", f", {is_favorite} FROM") + "JOIN yt_feed f USING (video_id) "
+            "LEFT JOIN yt_markets m USING (video_id) "
             "WHERE v.published_at >= ? AND COALESCE(v.duration_s, 0) >= ? AND v.live = 'none' "
             "AND v.video_id NOT IN (SELECT video_id FROM yt_likes) "
             f"AND v.video_id NOT IN (SELECT video_id FROM yt_feedback) {markets}",
-            (since[:19], int(cfg["min_duration_seconds"]))).fetchall()
+            (*favorites, *favorites, since[:19], int(cfg["min_duration_seconds"]),
+             *((*favorites, *favorites) if markets else ()))).fetchall()
         if not rows:
             return []
         posts = [_post(row) for row in rows]
         scores = _score(db, params, posts)
-    order = taste._diverse(posts, np.argsort(-scores, kind="mergesort"), int(top or cfg["top_n"]))
+    ranked = np.argsort(-scores, kind="mergesort")
+    pinned = [int(i) for i in ranked if rows[int(i)][8]]  # favorite channels first, best match first
+    rest = taste._diverse(posts, np.array([int(i) for i in ranked if not rows[int(i)][8]], dtype=int),
+                          max(int(top or cfg["top_n"]) - len(pinned), 0), per_author=int(cfg["per_channel"]))
+    order = pinned[: int(top or cfg["top_n"])] + rest
     out = []
     for i in order:
         row, post = rows[int(i)], posts[int(i)]
         out.append({"video_id": post.post_id, "title": row[2], "channel": row[1], "url": post.url,
                     "published_at": row[5], "duration_s": row[6], "thumbnail": row[7],
-                    "score": float(scores[int(i)]), "reasons": taste._reasons(post, params)})
+                    "score": float(scores[int(i)]), "reasons": taste._reasons(post, params),
+                    "favorite": bool(row[8])})
     return out
 
 
@@ -221,6 +231,27 @@ def mark(path: Path, video_id: str, verdict: str) -> None:
         ensure_schema(db)
         db.execute("INSERT OR REPLACE INTO yt_feedback(video_id, verdict, at) VALUES (?, ?, ?)",
                    (video_id, verdict, medallion.utc_now()))
+        db.commit()
+
+
+def marked(path: Path, verdict: str) -> list[dict[str, Any]]:
+    """Videos you marked here ('liked' = 👍 Good pick, 'dismiss' = 👎 Not for me), newest mark first."""
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        rows = db.execute(
+            "SELECT v.video_id, v.title, v.channel_title, v.published_at, v.duration_s, v.thumbnail, f.at "
+            "FROM yt_feedback f JOIN yt_videos v USING (video_id) WHERE f.verdict = ? ORDER BY f.at DESC",
+            (verdict,)).fetchall()
+    return [{"video_id": vid, "title": title, "channel": channel, "published_at": published, "duration_s": duration,
+             "thumbnail": thumb, "marked_at": at, "url": f"https://www.youtube.com/watch?v={vid}"}
+            for vid, title, channel, published, duration, thumb, at in rows]
+
+
+def unmark(path: Path, video_id: str) -> None:
+    """Forget a 👍 / 👎: the video can be suggested again and stops teaching the model."""
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        db.execute("DELETE FROM yt_feedback WHERE video_id = ?", (video_id,))
         db.commit()
 
 

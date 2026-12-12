@@ -405,13 +405,27 @@ def describe_images(
     return f"described {done} images" + (f", {failed} failed" if failed else "") + (f", {left} left" if left else "")
 
 
-def attach_images(db, posts: Sequence[Post]) -> None:
-    """Give posts their image descriptions when `[taste] use_images` is on."""
-    if settings.taste().get("use_images", True):
+def attach_images(db, posts: Sequence[Post], *, use: bool | None = None) -> None:
+    """Give posts their image, quote and link text when `[taste] use_images` is on (and `use` allows)."""
+    if (use is None or use) and settings.taste().get("use_images", True):
         images.attach(db, posts)
     else:
         for post in posts:
             post.image_text = ""
+
+
+def extras_waiting(db, posts: Sequence[Post]) -> dict[str, int]:
+    """Work left before image/quote text is fair to train on: images not yet described and old X posts
+    not yet filled in, among these posts. Both jobs do liked posts first, so while either is unfinished
+    liked posts have extra text far more often than the rest, and the model would learn that instead of
+    your taste."""
+    eligible = images.eligible(db, posts)
+    waiting = {"images": len(images.pending(db, [(p.source, p.post_id) for p in eligible]))}
+    since = images.x_since(db) or "9999"
+    done = {i for (i,) in db.execute("SELECT post_id FROM x_backfill WHERE status IN ('ok', 'gone')")}
+    waiting["x_posts"] = sum(1 for p in posts if p.source == "x" and (p.posted_at or "") < since
+                             and p.post_id.isdigit() and p.post_id not in done)
+    return waiting
 
 
 def feedback(db) -> dict[str, str]:
@@ -568,6 +582,12 @@ def train(
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         posts, y, weights = training_set(db, int(cfg["max_negatives"]))
+        waiting = extras_waiting(db, posts) if cfg.get("use_images", True) else {}
+        uses_extras = bool(cfg.get("use_images", True)) and not any(waiting.values())
+        if not uses_extras:  # train on plain text until image and quote text is complete for every post
+            for post in posts:
+                post.image_text = ""
+                post.tokens = tokens(post)
         n_pos = int(y.sum())
         if n_pos < int(cfg["min_likes"]):
             raise ValueError(f"only {n_pos} liked posts stored; collect at least {cfg['min_likes']} first")
@@ -587,6 +607,7 @@ def train(
 
         train_idx, test_idx = time_split(posts, y, float(cfg["holdout_fraction"]))
         metrics: dict[str, Any] = {"positives": n_pos, "negatives": int(len(y) - n_pos),
+                                   "uses_extras": uses_extras, "extras_waiting": waiting,
                                    "embed_model": model if use_dense else None,
                                    "by_source": {s: int(sum(1 for p, l in zip(posts, y) if l and p.source == s))
                                                  for s in likes.SOURCES}}
@@ -650,6 +671,7 @@ def load(db) -> tuple[dict[str, Any], dict[str, Any]] | None:
     params["embed_model"] = row[2]
     metrics = json.loads(row[0])
     params["source_offset"] = metrics.get("source_offset") or {}  # older models: no shift
+    params["uses_extras"] = bool(metrics.get("uses_extras"))  # score the way the model was trained
     return metrics, params
 
 
@@ -711,7 +733,7 @@ def _label(token: str) -> str:
     kind, _, rest = token.partition(":")
     if kind == "a":
         source, _, author = rest.partition(":")
-        return f"@{author}" if source == "x" else f"{author} (Stocktwits)"
+        return {"x": f"@{author}", "stocktwits": f"{author} (Stocktwits)"}.get(source, author)
     return {
         "$": f"${rest}", "w": f"“{rest}”", "b": f"“{rest.replace('_', ' ')}”", "sent": f"{rest} posts",
         "shape": {"levels": "price levels", "percent": "percent moves", "link": "links",
@@ -738,7 +760,7 @@ def _diverse(posts: Sequence[Post], ranked: np.ndarray, top: int, per_author: in
 def _score(db, params: dict[str, Any], posts: Sequence[Post],
            embed: Callable[[str, list[str]], list[list[float]]] | None = None) -> tuple[np.ndarray, dict[str, Any]]:
     """Would-like probabilities for posts; without the embedding model (Ollama down) words alone count."""
-    attach_images(db, posts)
+    attach_images(db, posts, use=params.get("uses_extras", False))
     for post in posts:
         post.tokens = tokens(post)
     dense = None
@@ -904,6 +926,46 @@ def profile(path: Path, limit: int = 12) -> dict[str, list[tuple[str, float]]]:
         group = {"a": "authors", "$": "tickers", "w": "words", "b": "words"}.get(kind, "style")
         groups[group].append((_label(token), weight))
     return {name: sorted(items, key=lambda item: -item[1])[:limit] for name, items in groups.items()}
+
+
+def _feed_post(db, source: str, post_id: str) -> tuple | None:
+    """(author, text, url, posted_at) of a feed post, from the X or Stocktwits feed tables."""
+    table = "bronze_tweets" if source == "x" else "st_messages"
+    if not db.execute("SELECT name FROM sqlite_master WHERE name = ?", (table,)).fetchone():
+        return None
+    if source == "x":
+        return db.execute("SELECT author, text, url, posted_at FROM bronze_tweets WHERE tweet_id = ?",
+                          (post_id,)).fetchone()
+    return db.execute("SELECT username, body, url, created_at FROM st_messages WHERE CAST(message_id AS TEXT) = ?",
+                      (post_id,)).fetchone()
+
+
+def marked(path: Path, verdict: str, *, limit: int = 50) -> list[dict[str, Any]]:
+    """Your likes ('liked', newest first: collected from X / Stocktwits or 👍 here) or the posts you 👎 ('dismiss')."""
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        if verdict == "liked":
+            rows = db.execute("SELECT source, post_id, author, text, url, posted_at, origin, collected_at "
+                              "FROM liked_posts ORDER BY collected_at DESC, posted_at DESC LIMIT ?", (limit,)).fetchall()
+            return [{"source": s, "post_id": p, "author": a, "text": t, "url": u, "posted_at": when,
+                     "origin": o, "marked_at": at} for s, p, a, t, u, when, o, at in rows]
+        out = []
+        for source, post_id, at in db.execute("SELECT source, post_id, at FROM taste_feedback WHERE verdict = ? "
+                                              "ORDER BY at DESC LIMIT ?", (verdict, limit)).fetchall():
+            author, text, url, when = _feed_post(db, source, post_id) or ("", "(post no longer stored)", "", None)
+            out.append({"source": source, "post_id": post_id, "author": author, "text": text, "url": url,
+                        "posted_at": when, "origin": verdict, "marked_at": at})
+        return out
+
+
+def unmark(path: Path, source: str, post_id: str) -> None:
+    """Undo a 👍 or 👎 made here: the post can be suggested again. Likes collected from X / Stocktwits stay."""
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        db.execute("DELETE FROM taste_feedback WHERE source = ? AND post_id = ?", (source, str(post_id)))
+        db.execute("DELETE FROM liked_posts WHERE source = ? AND post_id = ? AND origin = 'marked'",
+                   (source, str(post_id)))
+        db.commit()
 
 
 def mark(path: Path, post: dict[str, Any], verdict: str) -> None:

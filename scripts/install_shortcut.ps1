@@ -60,6 +60,8 @@ foreach ($chrome in @(
 )) {
     if ($chrome -and (Test-Path $chrome)) { $icon = "$chrome,0"; break }
 }
+$appIcon = Join-Path $project 'assets\app.ico'  # drawn by scripts/make_icon.py
+if (Test-Path $appIcon) { $icon = "$appIcon,0" }
 
 if ($DryRun) {
     foreach ($lnk in $targets) {
