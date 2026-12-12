@@ -21,6 +21,8 @@ from playwright.sync_api import sync_playwright
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
 from trade_ideas.x import x_login
+from trade_ideas.taste import images
+from trade_ideas.taste.images import x_image_url
 from trade_ideas.core.extractors import ExtractionError, TipExtractor, TradeTip, build_extractor, missing_key, resolve_settings
 
 
@@ -44,6 +46,7 @@ class Tweet:
     url: str
     text: str
     posted_at: str | None = None
+    images: tuple[tuple[str, str], ...] = ()  # (photo link, alt text) of the post's own photos
 
 
 @contextmanager
@@ -152,7 +155,12 @@ def read_tweets(
                     !node.closest('div[data-testid="User-Name"]') &&
                     !node.closest('div[data-testid="tweetText"]') &&
                     !node.closest('[role="link"]'));
+            const photos = Array.from(article.querySelectorAll('div[data-testid="tweetPhoto"] img'))
+                .filter(node => !node.closest('div[role="link"]'))  // a quoted post's photos sit in a div link; our own in an <a>
+                .map(node => ({src: node.getAttribute('src') || '', alt: node.getAttribute('alt') || ''}))
+                .filter(photo => photo.src.startsWith('https://pbs.twimg.com/media/'));
             return {
+                photos,
                 name: name ? name.innerText : '',
                 href: link ? link.getAttribute('href') : '',
                 posted_at: time ? (time.getAttribute('datetime') || '') : '',
@@ -196,6 +204,10 @@ def read_tweets(
             f"https://x.com/{handle}/status/{tweet_id}",
             row["text"].strip(),
             row["posted_at"] or None,
+            tuple(
+                (x_image_url(photo["src"]), photo.get("alt") or "")
+                for photo in row.get("photos") or []
+            ),
         )
         parsed.append((tweet, handle.lower(), replying_to, bool(row["repost"])))
 
@@ -281,6 +293,8 @@ class FeedProcessor:
                 feed_url=self.feed_url,
                 posted_at=tweet.posted_at,
             )
+            if tweet.images:
+                images.save(self.database, "x", tweet.id, tweet.images)
             if tweet.text:
                 try:
                     tip = self._extract_with_retries(tweet)

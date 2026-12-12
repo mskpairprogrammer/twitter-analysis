@@ -11,6 +11,7 @@ from unittest.mock import patch
 import numpy as np
 
 from trade_ideas.combined import auto_pipeline
+from trade_ideas.taste import images
 from trade_ideas.taste import likes
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
@@ -25,7 +26,8 @@ def stamp(days_ago: float) -> str:
 
 
 def cfg(**overrides):
-    return {**settings.TASTE_DEFAULTS, "min_likes": 3, "use_embeddings": False, "max_negatives": 200, **overrides}
+    return {**settings.TASTE_DEFAULTS, "min_likes": 3, "use_embeddings": False, "max_negatives": 200,
+            "vision_model": "", **overrides}
 
 
 class TempDb(unittest.TestCase):
@@ -391,6 +393,101 @@ class PipelineStepTests(TempDb):
                 taste, "needs_training", return_value=False):
             with self.assertRaisesRegex(RuntimeError, "X likes: no session; Stocktwits \\+1"):
                 auto_pipeline.run_likes(self.path, settings.pipeline(), runner=self.runner(code=1))
+
+
+class ImageTests(TempDb):
+    def test_x_photo_links_are_asked_at_medium_size(self):
+        self.assertEqual(images.x_image_url("https://pbs.twimg.com/media/AbC?format=jpg&name=small"),
+                         "https://pbs.twimg.com/media/AbC?format=jpg&name=medium")
+        self.assertEqual(images.x_image_url("https://example.com/a.png"), "https://example.com/a.png")
+
+    def test_descriptions_and_alt_text_reach_the_post_text(self):
+        self.add_st(5, "chartguy", "Look at this", days_ago=1)
+        with self.db() as db:
+            db.execute("UPDATE st_messages SET image_url = 'https://st/5.webp' WHERE message_id = 5")
+            db.commit()
+            images.save(db, "stocktwits", "5", [("https://st/5b.png", "Image"), ("https://st/5c.png", "SPX vs 2018")])
+            done, failed = images.describe(
+                db, images.pending(db, [("stocktwits", "5")]), "vision",
+                fetcher=lambda url: b"png" if "5c" not in url else (_ for _ in ()).throw(
+                    __import__("urllib.error").error.HTTPError(url, 404, "Not Found", None, None)),
+                asker=lambda _m, _png: "Line chart: Nasdaq 100 2026 vs 2018 historical analog.")
+            self.assertEqual((done, failed), (2, 1))
+            self.assertEqual(images.pending(db, [("stocktwits", "5")]), [])  # failures are not retried
+            post = taste._feed_posts(db, sources=("stocktwits",))[0]
+            taste.attach_images(db, [post])
+        # "Image" is X's filler alt text; the failed image still gives its alt text.
+        self.assertEqual(post.image_text.count("historical analog"), 2)
+        self.assertIn("SPX vs 2018", post.image_text)
+        self.assertNotIn("Image ", post.image_text)
+        words = taste.tokens(post)
+        self.assertIn("w:analog", words)
+        self.assertIn("shape:image", words)
+        self.assertNotEqual(post.embed_key, post.key)
+
+    def test_temporary_model_errors_are_retried_and_stop_the_run(self):
+        import urllib.error
+
+        with self.db() as db:
+            def busy(_m, _p):
+                raise urllib.error.HTTPError("http://ollama", 500, "Internal Server Error", None, None)
+
+            with self.assertRaisesRegex(RuntimeError, "temporary errors in a row"):
+                images.describe(db, [f"https://i/{n}" for n in range(9)], "vision",
+                                fetcher=lambda _u: b"png", asker=busy, max_hiccups=3)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM image_captions").fetchone()[0], 0)
+            gone = urllib.error.HTTPError("https://i/x", 404, "Not Found", None, None)
+            done, failed = images.describe(db, ["https://i/x"], "vision",
+                                           fetcher=lambda _u: (_ for _ in ()).throw(gone), asker=busy)
+            self.assertEqual((done, failed), (0, 1))
+            self.assertEqual(images.pending(db, []), [])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM image_captions WHERE error LIKE 'download%'").fetchone()[0], 1)
+
+    def test_old_x_posts_get_no_image_text_so_likes_and_feed_match(self):
+        self.add_x("old", "a", "old post", days_ago=10)
+        self.add_x("new", "a", "new post", days_ago=1)
+        with self.db() as db:
+            images.save(db, "x", "old", [("https://pbs/old", "old chart")], origin="likes")
+            posts = {p.post_id: p for p in taste._feed_posts(db, sources=("x",))}
+            taste.attach_images(db, list(posts.values()))
+            self.assertEqual(posts["old"].image_text, "")  # no scraper capture yet: X images don't count
+            images.save(db, "x", "new", [("https://pbs/new", "new chart")], now=stamp(2))
+            taste.attach_images(db, list(posts.values()))
+        self.assertEqual(posts["old"].image_text, "")  # posted before the scraper kept images
+        self.assertEqual(posts["new"].image_text, "new chart")
+
+    def test_describe_images_covers_likes_and_feed_and_respects_the_cap(self):
+        self.overrides = {"vision_model": "vision", "max_images_per_run": 2}
+        self.taste_world()
+        with self.db() as db:
+            db.execute("UPDATE st_messages SET image_url = 'https://st/' || message_id WHERE message_id < 2003")
+            db.commit()
+            images.save(db, "stocktwits", "1000", [("https://st/liked", None)], origin="likes")
+        asked = []
+        summary = taste.describe_images(self.path, available=lambda _m: True, fetcher=lambda _u: b"png",
+                                        asker=lambda _m, _p: asked.append(1) or "a chart")
+        self.assertEqual(summary, "described 2 images, 2 left")
+        with self.db() as db:
+            first = db.execute("SELECT image_url FROM image_captions ORDER BY rowid LIMIT 1").fetchone()[0]
+        self.assertEqual(first, "https://st/liked")  # liked posts first
+        self.overrides = {"vision_model": "vision"}
+        self.assertIn("not installed", taste.describe_images(self.path, available=lambda _m: False))
+        self.overrides = {"vision_model": ""}
+        self.assertEqual(taste.describe_images(self.path), "image descriptions are off")
+
+    def test_new_descriptions_trigger_a_retrain(self):
+        self.taste_world()
+        taste.train(self.path)
+        self.assertFalse(taste.needs_training(self.path))
+        with self.db() as db:
+            db.execute("INSERT INTO image_captions VALUES ('u', 'vision', 'a chart', NULL, ?)",
+                       ((datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat(timespec="seconds"),))
+            db.commit()
+        self.assertTrue(taste.needs_training(self.path))
+
+    def test_stocktwits_likes_keep_their_chart(self):
+        self.assertEqual(likes.stocktwits_image({"entities": {"chart": {"large": "https://c/l.png"}}}), "https://c/l.png")
+        self.assertIsNone(likes.stocktwits_image({"entities": {}}))
 
 
 if __name__ == "__main__":

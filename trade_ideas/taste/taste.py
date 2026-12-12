@@ -37,6 +37,7 @@ from typing import Any, Callable, Iterable, Sequence
 
 import numpy as np
 
+from trade_ideas.taste import images
 from trade_ideas.taste import likes
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
@@ -84,10 +85,23 @@ class Post:
     symbols: tuple[str, ...] = ()
     sentiment: str | None = None
     tokens: list[str] = field(default_factory=list)
+    image_text: str = ""  # alt text and vision-model descriptions of the post's images (images.py)
 
     @property
     def key(self) -> str:
         return f"{self.source}:{self.post_id}"
+
+    @property
+    def full_text(self) -> str:
+        """The post's text plus what its images show: what the model reads."""
+        return f"{self.text}\n[image] {self.image_text}" if self.image_text else self.text
+
+    @property
+    def embed_key(self) -> str:
+        """Embedding cache key: a new image description means a new embedding."""
+        if not self.image_text:
+            return self.key
+        return f"{self.key}#img{zlib.crc32(self.image_text.encode('utf-8')):08x}"
 
 
 def ensure_schema(db) -> None:
@@ -107,7 +121,7 @@ def post_tickers(post: Post) -> set[str]:
 
 def tokens(post: Post) -> list[str]:
     """Readable feature names for one post (hashed into the model; kept for explanations)."""
-    text = html.unescape(post.text or "")
+    text = html.unescape(post.full_text or "")
     lowered = text.lower()
     words = [w for w in _WORD.findall(lowered) if w not in _STOP and not w.startswith("$")]
     out = [f"w:{w}" for w in dict.fromkeys(words)]
@@ -128,6 +142,8 @@ def tokens(post: Post) -> list[str]:
         out.append("shape:link")
     if len(tickers) > 3:
         out.append("shape:many_tickers")
+    if post.image_text:
+        out.append("shape:image")
     return out
 
 
@@ -295,23 +311,23 @@ def embeddings(
 ) -> np.ndarray:
     """Unit-length text embeddings, cached in the database so each post is embedded once."""
     cached: dict[str, np.ndarray] = {}
-    keys = [p.key for p in posts]
+    keys = [p.embed_key for p in posts]
     for start in range(0, len(keys), 500):
         chunk = keys[start:start + 500]
         marks = ",".join("?" * len(chunk))
         for key, blob in db.execute(f"SELECT key, vector FROM taste_embeddings WHERE model = ? AND key IN ({marks})",
                                     (model, *chunk)):
             cached[key] = np.frombuffer(blob, dtype=np.float32)
-    missing = [p for p in posts if p.key not in cached]
+    missing = list({p.embed_key: p for p in posts if p.embed_key not in cached}.values())
     for start in range(0, len(missing), batch):
         group = missing[start:start + batch]
-        vectors = embed(model, [f"search_document: {p.text[:2000]}" for p in group])
+        vectors = embed(model, [f"search_document: {p.full_text[:2000]}" for p in group])
         for post, vector in zip(group, vectors):
             array = np.asarray(vector, dtype=np.float32)
             array /= np.linalg.norm(array) or 1.0
-            cached[post.key] = array
+            cached[post.embed_key] = array
             db.execute("INSERT OR REPLACE INTO taste_embeddings(key, model, vector) VALUES (?, ?, ?)",
-                       (post.key, model, array.tobytes()))
+                       (post.embed_key, model, array.tobytes()))
         db.commit()
     return np.vstack([cached[k] for k in keys]).astype(np.float64) if keys else np.zeros((0, 0))
 
@@ -351,6 +367,51 @@ def liked(db) -> list[Post]:
         for source, pid, author, text, url, posted, symbols, sentiment in db.execute(
             "SELECT source, post_id, author, text, url, posted_at, symbols, sentiment FROM liked_posts")
     ]
+
+
+def describe_images(
+    path: Path, *, limit: int | None = None, log: Callable[[str], None] = lambda _m: None,
+    available: Callable[[str], bool] | None = None,
+    fetcher: Callable[[str], bytes] | None = None, asker: Callable[[str, bytes], str] | None = None,
+) -> str:
+    """Describe new images of the posts the model learns from and suggests (liked posts first).
+
+    Covers your likes, the feed posts sampled for training and the posts For you can suggest, so
+    liked and unliked posts get descriptions alike. Returns a one-line summary."""
+    cfg = settings.taste()
+    model = str(cfg.get("vision_model") or "")
+    if not (cfg.get("use_images", True) and model):
+        return "image descriptions are off"
+    if not (available or embed_model_available)(model):
+        return f"vision model {model} not installed (ollama pull {model})"
+    cap = int(limit if limit is not None else cfg["max_images_per_run"])
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        images.ensure_schema(db)
+        posts, y, _ = training_set(db, int(cfg["max_negatives"]))
+        since = (datetime.now(timezone.utc) - timedelta(days=max(int(cfg["lookback_days"]), 1))).isoformat(
+            timespec="seconds")
+        recent = _feed_posts(db, since=since[:19])
+        liked_first = [p for p, label in zip(posts, y) if label] + sorted(
+            [p for p, label in zip(posts, y) if not label] + recent, key=lambda p: p.posted_at or "", reverse=True)
+        keys = [(p.source, p.post_id) for p in images.eligible(db, liked_first)]
+        todo = images.pending(db, list(dict.fromkeys(keys)))
+        if not todo:
+            return "no new images to describe"
+        log(f"Describing {min(cap, len(todo))} of {len(todo)} new images with {model}...")
+        extra = {k: v for k, v in (("fetcher", fetcher), ("asker", asker)) if v is not None}
+        done, failed = images.describe(db, todo[:cap], model, log=log, **extra)
+    left = max(len(todo) - cap, 0)
+    return f"described {done} images" + (f", {failed} failed" if failed else "") + (f", {left} left" if left else "")
+
+
+def attach_images(db, posts: Sequence[Post]) -> None:
+    """Give posts their image descriptions when `[taste] use_images` is on."""
+    if settings.taste().get("use_images", True):
+        images.attach(db, posts)
+    else:
+        for post in posts:
+            post.image_text = ""
 
 
 def feedback(db) -> dict[str, str]:
@@ -405,6 +466,7 @@ def training_set(db, max_negatives: int) -> tuple[list[Post], np.ndarray, np.nda
     posts = positives + negatives
     y = np.array([1] * len(positives) + [0] * len(negatives))
     weights = np.array([1.0] * len(positives) + [3.0] * len(disliked) + [1.0] * len(others))
+    attach_images(db, posts)
     for post in posts:
         post.tokens = tokens(post)
     return posts, y, weights
@@ -618,9 +680,13 @@ def needs_training(path: Path, *, max_age_hours: float = 24, now: datetime | Non
             return True
         newest = db.execute("SELECT MAX(at) FROM taste_feedback").fetchone()[0] or ""
         newest_like = db.execute("SELECT MAX(collected_at) FROM liked_posts").fetchone()[0] or ""
+        images.ensure_schema(db)
+        newest_image = db.execute(
+            "SELECT MAX(described_at) FROM image_captions WHERE caption IS NOT NULL").fetchone()[0] or ""
     trained = datetime.fromisoformat(row[0])
     moment = now or datetime.now(timezone.utc)
-    return max(newest, newest_like) >= row[0] or moment - trained > timedelta(hours=max_age_hours)
+    newest_change = max(newest, newest_like, newest_image if settings.taste().get("use_images", True) else "")
+    return newest_change >= row[0] or moment - trained > timedelta(hours=max_age_hours)
 
 
 # ------------------------------------------------------------------ suggestions
@@ -672,6 +738,7 @@ def _diverse(posts: Sequence[Post], ranked: np.ndarray, top: int, per_author: in
 def _score(db, params: dict[str, Any], posts: Sequence[Post],
            embed: Callable[[str, list[str]], list[list[float]]] | None = None) -> tuple[np.ndarray, dict[str, Any]]:
     """Would-like probabilities for posts; without the embedding model (Ollama down) words alone count."""
+    attach_images(db, posts)
     for post in posts:
         post.tokens = tokens(post)
     dense = None

@@ -1,0 +1,195 @@
+"""Combined > YouTube for you: new uploads from your subscriptions, ranked by what you like on YouTube.
+
+Read-only: it reads your liked videos and subscriptions with the YouTube Data API and never likes
+or changes anything. 👍 / 👎 here only teach this model.
+"""
+
+from __future__ import annotations
+
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+
+import streamlit as st
+
+from trade_ideas.core import analytics
+from trade_ideas.core import medallion
+from trade_ideas.core import settings
+from trade_ideas.youtube import yt_client
+from trade_ideas.youtube import yt_store
+from trade_ideas.youtube import yt_taste
+
+SETUP = """
+**One-time setup** (free, about 5 minutes; only you can do it, because it is your Google account):
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/), create a project and enable **YouTube Data API v3**.
+2. **APIs & Services › OAuth consent screen**: choose *External*, fill in the app name, and add your
+   Google address under **Test users**.
+3. **Credentials › Create credentials › OAuth client ID › Desktop app**, then **Download JSON**.
+4. Add its ID and secret to the `.env` file in the project folder, then restart the app:
+
+   ```
+   YOUTUBE_CLIENT_ID=1234-abc.apps.googleusercontent.com
+   YOUTUBE_CLIENT_SECRET=GOCSPX-...
+   ```
+
+   (Saving the downloaded JSON as `{secret}` works too.)
+
+The app asks only for read-only access (`youtube.readonly`). `.env` and the sign-in token stay on
+this PC and are git-ignored.
+"""
+
+
+def _when(stamp: str | None) -> str:
+    if not stamp:
+        return ""
+    zone = analytics._zone(settings.display_timezone())
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(zone).strftime("%b %d %I:%M %p")
+
+
+def _duration(seconds: int | None) -> str:
+    if not seconds:
+        return ""
+    hours, rest = divmod(int(seconds), 3600)
+    return f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if hours else f"{rest // 60}:{rest % 60:02d}"
+
+
+def _version(path: Path) -> tuple:
+    with closing(medallion.connect(path)) as db:
+        yt_taste.ensure_schema(db)
+        return tuple(db.execute(sql).fetchone()[0] for sql in (
+            "SELECT COALESCE(MAX(trained_at), '') FROM yt_models",
+            "SELECT COUNT(*) FROM yt_feedback",
+            "SELECT COUNT(*) FROM yt_feed",
+            "SELECT COUNT(*) FROM yt_markets",
+        ))
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _suggestions(db_path: str, days: int, top: int, version: tuple) -> list[dict]:
+    del version  # cache key only: a new model, sync or verdict refreshes the list
+    return yt_taste.suggestions(Path(db_path), days=days, top=top)
+
+
+def connection_section(path: Path) -> bool:
+    """Setup help or sign-in; True once signed in."""
+    if yt_client.signed_in():
+        return True
+    if not yt_client.has_client():
+        st.markdown(SETUP.format(secret=yt_client.client_secret_file().name))
+        return False
+    st.success("Found your OAuth client. Sign in once; a Google window opens in your browser.")
+    if st.button("Sign in with Google", type="primary", key="yt_sign_in"):
+        try:
+            with st.spinner("Waiting for you to finish signing in in the browser..."):
+                yt_client.sign_in()
+        except Exception as error:  # noqa: BLE001 - show any sign-in problem on the page
+            st.error(f"Sign-in didn't finish: {error}")
+            return False
+        st.rerun()
+    return False
+
+
+def _sync(path: Path, *, full: bool) -> None:
+    lines: list[str] = []
+    with st.status("Syncing YouTube...", expanded=True) as box:
+        try:
+            result = yt_store.sync(path, full=full, log=lambda m: (lines.append(m), box.write(m)))
+        except yt_client.NotSignedIn as error:
+            box.update(label="Sign in again", state="error")
+            st.error(str(error))
+            return
+        except Exception as error:  # noqa: BLE001
+            box.update(label="Sync failed", state="error")
+            st.error(f"{type(error).__name__}: {error}")
+            return
+        try:
+            metrics = yt_taste.train(path, log=box.write)
+            box.write(f"Model trained on {metrics['positives']} liked videos.")
+        except ValueError as reason:
+            box.write(f"Not trained yet: {reason}")
+        box.update(label=f"Synced: {result['new_likes']} new likes, {result['new_uploads']} new uploads",
+                   state="complete")
+    _suggestions.clear()
+
+
+def status_section(path: Path) -> dict | None:
+    counts = yt_taste.counts(path)
+    metrics = yt_taste.load_metrics(path)
+    cols = st.columns(5)
+    cols[0].metric("Liked videos", counts["likes"])
+    cols[1].metric("Subscriptions", counts["channels"])
+    cols[2].metric("Uploads seen", counts["uploads"])
+    cols[3].metric("About markets", counts["markets"])
+    lift = (metrics or {}).get("lift_at_10")
+    cols[4].metric("Top-10 vs chance", f"{lift:.1f}x" if lift else "—",
+                   help="On the newest liked videos it never saw, how much more often its top 10 were likes "
+                        "than a random pick. Near 1x: it hasn't learned your taste yet.")
+    with closing(medallion.connect(path)) as db:
+        last = yt_store.last_sync(db)
+    if last:
+        st.caption(f"Last sync {_when(last['at'])}: {last['status']}"
+                   + (f" ({last['detail']})" if last.get("detail") else ""))
+    a, b, c = st.columns([1, 1, 3])
+    if a.button("Sync now", type="primary", key="yt_sync"):
+        _sync(path, full=False)
+        st.rerun()
+    if b.button("Backfill likes", key="yt_full", help="Page through all your older likes (once is enough)."):
+        _sync(path, full=True)
+        st.rerun()
+    if c.button("Sign out", key="yt_sign_out"):
+        yt_client.sign_out()
+        st.rerun()
+    return metrics
+
+
+def video_card(path: Path, item: dict, index: int) -> None:
+    with st.container(border=True):
+        pic, body = st.columns([1, 3])
+        if item.get("thumbnail"):
+            pic.image(item["thumbnail"], width="stretch")
+        body.markdown(f"**[{item['title']}]({item['url']})**")
+        body.caption(" · ".join(part for part in (
+            item["channel"], _when(item.get("published_at")), _duration(item.get("duration_s")),
+            f"match {item['score']:.0%}") if part))
+        if item.get("reasons"):
+            body.caption("Because: " + ", ".join(item["reasons"]))
+        yes, no, _ = body.columns([1, 1, 2])
+        if yes.button("👍 Good pick", key=f"yt_yes_{index}", help="Learn from it as a like."):
+            yt_taste.mark(path, item["video_id"], "liked")
+            _suggestions.clear()
+            st.rerun()
+        if no.button("👎 Not for me", key=f"yt_no_{index}", help="Hide it and learn from it (counts 3x)."):
+            yt_taste.mark(path, item["video_id"], "dismiss")
+            _suggestions.clear()
+            st.rerun()
+
+
+def main() -> None:
+    st.title("📺 YouTube for you")
+    st.caption("New uploads from your subscriptions, ranked by the videos you like. "
+               + ("Only videos about trading, investing, markets or the economy are suggested. "
+                  if settings.youtube()["markets_only"] else "")
+               + "Read-only: nothing is liked or changed on YouTube.")
+    path = settings.database_path()
+    if not connection_section(path):
+        return
+    metrics = status_section(path)
+    if metrics is None:
+        st.info(f"No model yet. Click **Sync now**: it needs at least {settings.youtube()['min_likes']} liked "
+                "videos and some subscription uploads you haven't liked to compare them with.")
+        return
+    if metrics.get("lift_at_10") is not None and metrics["lift_at_10"] < 1.5:
+        st.warning("On held-back videos the model barely beats chance, so treat these picks as a weak hint.")
+    cfg = settings.youtube()
+    left, right = st.columns([3, 1])
+    days = left.slider("Uploaded in the last (days)", 1, 30, int(cfg["lookback_days"]), key="yt_days")
+    top = right.number_input("Show", 5, 100, int(cfg["top_n"]), step=5, key="yt_top")
+    picks = _suggestions(str(path), int(days), int(top), _version(path))
+    if not picks:
+        st.info("No new uploads in that window that you haven't liked or dismissed.")
+    for index, item in enumerate(picks):
+        video_card(path, item, index)
+
+
+main()

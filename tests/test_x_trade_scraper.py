@@ -304,6 +304,31 @@ class ScraperTests(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_read_tweets_keeps_own_photos_with_alt_text_but_not_quoted_ones(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page()
+                page.set_content("""
+                    <article data-testid="tweet">
+                      <div data-testid="User-Name"><span>@DrStoxx</span></div>
+                      <a href="/DrStoxx/status/7"><time datetime="2026-12-11T22:09:56.000Z">now</time></a>
+                      <div data-testid="tweetText">If 2026 is 2018 2.0</div>
+                      <a href="/DrStoxx/status/7/photo/1" role="link"><div data-testid="tweetPhoto">
+                        <img src="https://pbs.twimg.com/media/AAA?format=jpg&amp;name=small" alt="NDX 2026 vs 2018">
+                      </div></a>
+                      <div role="link"><div data-testid="tweetPhoto">
+                        <img src="https://pbs.twimg.com/media/QQQ?format=jpg&amp;name=small" alt="quoted">
+                      </div></div>
+                      <div data-testid="tweetPhoto"><img src="https://abs.twimg.com/emoji.svg" alt=""></div>
+                    </article>
+                """)
+                posts = read_tweets(page)
+                self.assertEqual(posts[0].images,
+                                 (("https://pbs.twimg.com/media/AAA?format=jpg&name=medium", "NDX 2026 vs 2018"),))
+            finally:
+                browser.close()
+
     def test_read_tweets_skips_reposts_follow_buttons_and_reply_parents_but_keeps_pinned_and_self_threads(self):
         html = """
             <article data-testid="tweet">

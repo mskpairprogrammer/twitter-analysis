@@ -154,6 +154,9 @@ collect_interval_minutes = 360  # the pipeline collects likes at most this often
 embed_model = "nomic-embed-text"  # Ollama embedding model: matches posts by meaning, not just words
 use_embeddings = true
 auto_pull_embed_model = true     # the pipeline downloads embed_model (~270 MB) if it is missing
+vision_model = "qwen2.5vl:3b"   # Ollama vision model that describes post images (charts) in words; "" = off
+use_images = true               # read image descriptions and alt text alongside a post's text
+max_images_per_run = 150        # new images described per pipeline run (liked posts first)
 max_negatives = 6000            # unliked feed posts sampled for training
 holdout_fraction = 0.25         # newest share of posts kept back to measure the model honestly
 min_likes = 20                  # likes needed before training
@@ -163,6 +166,23 @@ agree_threshold = 0.8           # taste at or above this: the ⭐🎯 badge (wit
 tie_tier_pct = 0.5              # once taste is proven: ideas whose evidence is within the same 0.5% tier are ordered by taste
 edge_min_calls = 30             # priced calls needed before taste can be proven to make money
 missed_scan = 600               # "you'd like these": newest posts per source scanned for each ranking
+
+# YouTube for you: your liked videos teach a model that ranks new uploads from your subscriptions.
+# Setup: Combined > YouTube for you (a free Google Cloud OAuth client, read-only access).
+[youtube]
+enabled = true                  # the pipeline syncs and retrains once you've signed in
+client_secret_file = "youtube_client_secret.json"   # OAuth "Desktop app" client from Google Cloud (git-ignored)
+token_file = "youtube_token.json"                   # your sign-in, refreshed automatically (git-ignored)
+sync_interval_minutes = 360     # the pipeline syncs at most this often
+liked_max_pages = 20            # 50 likes per page (1 API quota unit each)
+min_duration_seconds = 180      # skip Shorts and clips shorter than this
+markets_only = true             # suggest only videos about trading, investing, markets or the economy
+lookback_days = 7               # suggest uploads this recent (page default)
+top_n = 30
+max_negatives = 3000            # unliked subscription uploads sampled for training
+min_likes = 20                  # liked videos needed before training
+holdout_fraction = 0.25         # newest share kept back to measure the model honestly
+classify_per_run = 400          # uploads tagged markets / not by the local model per sync
 
 # Position sizing and exposure (Setups and Journal pages).
 [risk]
