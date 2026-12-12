@@ -42,14 +42,18 @@ CREATE TABLE IF NOT EXISTS yt_videos (
     fetched_at    TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS yt_likes (
-    video_id     TEXT PRIMARY KEY,
-    collected_at TEXT NOT NULL
+    video_id     TEXT NOT NULL,
+    account      TEXT NOT NULL,
+    collected_at TEXT NOT NULL,
+    PRIMARY KEY (video_id, account)
 );
 CREATE TABLE IF NOT EXISTS yt_channels (
-    channel_id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
+    account    TEXT NOT NULL,
     title      TEXT NOT NULL DEFAULT '',
     subscribed INTEGER NOT NULL DEFAULT 1,
-    checked_at TEXT
+    checked_at TEXT,
+    PRIMARY KEY (channel_id, account)
 );
 CREATE TABLE IF NOT EXISTS yt_feed (
     video_id   TEXT PRIMARY KEY,
@@ -89,6 +93,10 @@ CLASSIFY_PROMPT = (
 
 
 def ensure_schema(db) -> None:
+    for table in ("yt_likes", "yt_channels"):  # first version had one account and no account column
+        columns = [r[1] for r in db.execute(f"PRAGMA table_info({table})")]
+        if columns and "account" not in columns:
+            db.execute(f"DROP TABLE {table}")  # rebuilt from YouTube on the next sync
     db.executescript(_SCHEMA)
 
 
@@ -103,18 +111,18 @@ def save_videos(db, rows: list[dict[str, Any]], *, now: str | None = None) -> No
     db.commit()
 
 
-def sync_likes(db, *, full: bool = False, get: Callable[..., dict[str, Any]] = yt_client.api_get) -> tuple[int, int]:
-    """Store liked videos, newest first, until a page holds no new ones (unless `full`); (new, seen)."""
+def sync_likes(db, account: str, get: Callable[..., dict[str, Any]], *, full: bool = False) -> tuple[int, int]:
+    """Store one account's liked videos, newest first, until a page holds no new ones (unless `full`)."""
     cfg = settings.youtube()
-    known = {v for (v,) in db.execute("SELECT video_id FROM yt_likes")}
+    known = {v for (v,) in db.execute("SELECT video_id FROM yt_likes WHERE account = ?", (account,))}
     new = seen = 0
     for rows in yt_client.liked_videos(int(cfg["liked_max_pages"]), get=get):
         seen += len(rows)
         save_videos(db, rows)
         fresh = [row["video_id"] for row in rows if row["video_id"] not in known]
         stamp = medallion.utc_now()
-        db.executemany("INSERT OR IGNORE INTO yt_likes(video_id, collected_at) VALUES (?, ?)",
-                       [(v, stamp) for v in fresh])
+        db.executemany("INSERT OR IGNORE INTO yt_likes(video_id, account, collected_at) VALUES (?, ?, ?)",
+                       [(v, account, stamp) for v in fresh])
         db.commit()
         known.update(fresh)
         new += len(fresh)
@@ -123,23 +131,24 @@ def sync_likes(db, *, full: bool = False, get: Callable[..., dict[str, Any]] = y
     return new, seen
 
 
-def sync_subscriptions(db, *, get: Callable[..., dict[str, Any]] = yt_client.api_get) -> int:
-    """Refresh the subscribed channels; channels you left stay stored but stop being checked."""
+def sync_subscriptions(db, account: str, get: Callable[..., dict[str, Any]]) -> int:
+    """Refresh one account's subscriptions; channels you left stay stored but stop being checked."""
     channels = yt_client.subscriptions(get=get)
-    db.execute("UPDATE yt_channels SET subscribed = 0")
+    db.execute("UPDATE yt_channels SET subscribed = 0 WHERE account = ?", (account,))
     db.executemany(
-        "INSERT INTO yt_channels(channel_id, title, subscribed) VALUES (?, ?, 1) "
-        "ON CONFLICT(channel_id) DO UPDATE SET title = excluded.title, subscribed = 1", channels)
+        "INSERT INTO yt_channels(channel_id, account, title, subscribed) VALUES (?, ?, ?, 1) "
+        "ON CONFLICT(channel_id, account) DO UPDATE SET title = excluded.title, subscribed = 1",
+        [(channel, account, title) for channel, title in channels])
     db.commit()
     return len(channels)
 
 
 def sync_uploads(
-    db, *, feed: Callable[[str], list[dict[str, Any]]] = yt_client.channel_feed,
-    get: Callable[..., dict[str, Any]] = yt_client.api_get, pause: Callable[[float], None] = time.sleep,
+    db, get: Callable[..., dict[str, Any]], *, feed: Callable[[str], list[dict[str, Any]]] = yt_client.channel_feed,
+    pause: Callable[[float], None] = time.sleep,
 ) -> tuple[int, list[str]]:
-    """New uploads from every subscribed channel's RSS feed, with full details; (new, problems)."""
-    channels = [c for (c,) in db.execute("SELECT channel_id FROM yt_channels WHERE subscribed = 1")]
+    """New uploads from every channel any account subscribes to (RSS), with full details; (new, problems)."""
+    channels = [c for (c,) in db.execute("SELECT DISTINCT channel_id FROM yt_channels WHERE subscribed = 1")]
     known = {v for (v,) in db.execute("SELECT video_id FROM yt_feed")}
     stamp = medallion.utc_now()
     fresh: list[tuple[str, str]] = []
@@ -230,25 +239,41 @@ def last_sync(db) -> dict[str, Any] | None:
 
 
 def sync(path: Path, *, full: bool = False, log: Callable[[str], None] = lambda _m: None,
-         get: Callable[..., dict[str, Any]] = yt_client.api_get,
+         getters: dict[str, Callable[..., dict[str, Any]]] | None = None,
          feed: Callable[[str], list[dict[str, Any]]] = yt_client.channel_feed,
          ask: Callable[[str, str], bool] = ask_markets) -> dict[str, Any]:
-    """Likes, subscriptions, new uploads and their markets tags. Raises NotSignedIn before any work."""
+    """Every signed-in account's likes and subscriptions, then new uploads and their markets tags.
+
+    `getters` maps account name to its API call (default: every signed-in account)."""
+    if getters is None:
+        getters = {name: yt_client.getter(name) for name in yt_client.accounts()}
+    if not getters:
+        raise yt_client.NotSignedIn("not signed in to any YouTube account")
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
+        new_likes = channels = 0
+        problems: list[str] = []
         try:
-            new_likes, seen = sync_likes(db, full=full, get=get)
-            log(f"Likes: {new_likes} new ({seen} looked at)")
-            channels = sync_subscriptions(db, get=get)
-            new_uploads, problems = sync_uploads(db, feed=feed, get=get)
-            log(f"Subscriptions: {channels} channels, {new_uploads} new uploads")
+            for account, get in getters.items():
+                try:
+                    added, seen = sync_likes(db, account, get, full=full)
+                    subscribed = sync_subscriptions(db, account, get)
+                except yt_client.NotSignedIn as error:  # one lapsed account must not stop the others
+                    problems.append(str(error))
+                    continue
+                new_likes += added
+                channels += subscribed
+                log(f"{account}: {added} new likes ({seen} looked at), {subscribed} subscriptions")
+            if len(problems) == len(getters):
+                raise yt_client.NotSignedIn("; ".join(problems))
+            new_uploads, feed_problems = sync_uploads(db, next(iter(getters.values())), feed=feed)
+            problems += feed_problems
+            log(f"{new_uploads} new uploads")
             try:
                 tagged, failed = classify(db, ask=ask)
                 log(f"Markets tags: {tagged} videos" + (f", {failed} failed" if failed else ""))
             except OSError as error:  # Ollama down: tag on the next sync
                 problems.append(f"markets tags waiting for Ollama ({error})")
-            detail = "; ".join(problems[:5])
-            status = "ok"
         except yt_client.NotSignedIn:
             raise
         except Exception as error:  # noqa: BLE001 - recorded, then re-raised for the caller
@@ -256,8 +281,8 @@ def sync(path: Path, *, full: bool = False, log: Callable[[str], None] = lambda 
                        (medallion.utc_now(), f"{type(error).__name__}: {error}"[:500]))
             db.commit()
             raise
-        db.execute("INSERT INTO yt_syncs(at, status, new_likes, new_uploads, detail) VALUES (?, ?, ?, ?, ?)",
-                   (medallion.utc_now(), status, new_likes, new_uploads, detail))
+        db.execute("INSERT INTO yt_syncs(at, status, new_likes, new_uploads, detail) VALUES (?, 'ok', ?, ?, ?)",
+                   (medallion.utc_now(), new_likes, new_uploads, "; ".join(problems[:5])))
         db.commit()
     return {"new_likes": new_likes, "channels": channels, "new_uploads": new_uploads, "problems": problems}
 
@@ -268,8 +293,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sign-in", action="store_true", help="sign in with Google (opens a browser)")
     args = parser.parse_args(argv)
     if args.sign_in:
-        yt_client.sign_in()
-        print("Signed in.")
+        print(f"Signed in as {yt_client.sign_in()}.")
     try:
         result = sync(settings.database_path(), full=args.full, log=print)
     except yt_client.NotSignedIn as error:

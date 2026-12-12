@@ -59,6 +59,10 @@ class ClientTests(unittest.TestCase):
             self.assertTrue(yt_client.has_client())
         with patch.dict(os.environ, {"YOUTUBE_CLIENT_ID": "id", "YOUTUBE_CLIENT_SECRET": ""}):
             self.assertIsNone(yt_client.client_config())
+        with patch.dict(os.environ, {"YOUTUBE_CLIENT_ID": "a", "YOUTUBE_CLIENT_SECRET": "x",
+                                     "YOUTUBE_CLIENT_ID_2": "b", "YOUTUBE_CLIENT_SECRET_2": "y"}):
+            self.assertEqual(yt_client.clients(), [1, 2])
+            self.assertEqual(yt_client.client_config(2)["installed"]["client_id"], "b")
 
     def test_pages_follow_the_next_token(self):
         calls = []
@@ -119,18 +123,47 @@ class YouTubeDb(unittest.TestCase):
 class SyncAndModelTests(YouTubeDb):
     def test_sync_stores_likes_uploads_and_markets_tags(self):
         get, feed, ask = self.world()
-        result = yt_store.sync(self.path, get=get, feed=feed, ask=ask)
+        result = yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
         self.assertEqual((result["new_likes"], result["channels"], result["new_uploads"]), (8, 3, 14))
-        again = yt_store.sync(self.path, get=get, feed=feed, ask=ask)
+        again = yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
         self.assertEqual((again["new_likes"], again["new_uploads"]), (0, 0))
         counts = yt_taste.counts(self.path)
         self.assertEqual((counts["likes"], counts["uploads"], counts["markets"]), (8, 14, 3))
         with closing(medallion.connect(self.path)) as db:
             self.assertEqual(yt_store.last_sync(db)["status"], "ok")
 
+    def test_likes_and_subscriptions_from_several_accounts_are_pooled(self):
+        get, feed, ask = self.world()
+
+        def trading(endpoint, params):
+            if params.get("myRating") == "like":
+                return {"items": [item("like0", "SPX options trading order flow lesson 0"),
+                                  item("tlike", "Reading the tape on NVDA", "Tape Reader", days=20)]}
+            if endpoint == "subscriptions":
+                return {"items": [{"snippet": {"title": "c-Macro", "resourceId": {"channelId": "c-Macro"}}}]}
+            return get(endpoint, params)
+
+        result = yt_store.sync(self.path, getters={"main": get, "trading": trading}, feed=feed, ask=ask)
+        self.assertEqual((result["new_likes"], result["new_uploads"]), (10, 14))
+        counts = yt_taste.counts(self.path)
+        self.assertEqual((counts["likes"], counts["channels"]), (9, 3))  # like0 and c-Macro are shared
+        self.assertEqual(yt_taste.likes_by_account(self.path), {"main": 8, "trading": 2})
+
+    def test_one_lapsed_account_does_not_stop_the_others(self):
+        get, feed, ask = self.world()
+
+        def lapsed(_endpoint, _params):
+            raise yt_client.NotSignedIn("YouTube sign-in for old expired; sign in again")
+
+        result = yt_store.sync(self.path, getters={"main": get, "old": lapsed}, feed=feed, ask=ask)
+        self.assertEqual(result["new_likes"], 8)
+        self.assertIn("old expired", result["problems"][0])
+        with self.assertRaises(yt_client.NotSignedIn):
+            yt_store.sync(self.path, getters={"old": lapsed}, feed=feed, ask=ask)
+
     def test_model_ranks_markets_uploads_and_learns_from_feedback(self):
         get, feed, ask = self.world()
-        yt_store.sync(self.path, get=get, feed=feed, ask=ask)
+        yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
         metrics = yt_taste.train(self.path)
         self.assertEqual(metrics["positives"], 8)
         picks = yt_taste.suggestions(self.path)
@@ -147,7 +180,7 @@ class SyncAndModelTests(YouTubeDb):
     def test_training_needs_enough_likes(self):
         self.overrides = {"min_likes": 50}
         get, feed, ask = self.world()
-        yt_store.sync(self.path, get=get, feed=feed, ask=ask)
+        yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
         with self.assertRaisesRegex(ValueError, "only 8 liked videos"):
             yt_taste.train(self.path)
 
@@ -158,7 +191,7 @@ class SyncAndModelTests(YouTubeDb):
         get, feed, ask = self.world()
         with patch.object(yt_client, "signed_in", return_value=True):
             detail = auto_pipeline.run_youtube(
-                self.path, sync=lambda p: yt_store.sync(p, get=get, feed=feed, ask=ask))
+                self.path, sync=lambda p: yt_store.sync(p, getters={"main": get}, feed=feed, ask=ask))
             self.assertTrue(detail.startswith("8 new likes, 14 new uploads, model retrained on 8 liked videos"), detail)
             with self.assertRaisesRegex(auto_pipeline.Skipped, "synced under"):
                 auto_pipeline.run_youtube(self.path)
@@ -167,23 +200,26 @@ class SyncAndModelTests(YouTubeDb):
 class PageTests(YouTubeDb):
     def test_page_shows_setup_then_suggestions(self):
         secret = Path(self.tmp.name) / "secret.json"
-        token = Path(self.tmp.name) / "token.json"
-        self.overrides = {"client_secret_file": str(secret), "token_file": str(token)}
+        tokens = Path(self.tmp.name) / "tokens"
+        self.overrides = {"client_secret_file": str(secret), "token_dir": str(tokens)}
         page = str(ROOT / "trade_ideas" / "pages" / "combined" / "youtube_page.py")
-        with patch.dict(os.environ, {"DB_PATH": str(self.path), "YOUTUBE_CLIENT_ID": "", "YOUTUBE_CLIENT_SECRET": ""}):
+        with patch.dict(os.environ, {"DB_PATH": str(self.path), "YOUTUBE_CLIENT_ID": "", "YOUTUBE_CLIENT_SECRET": "",
+                                     "YOUTUBE_CLIENT_ID_2": "", "YOUTUBE_CLIENT_SECRET_2": ""}):
             at = AppTest.from_file(page, default_timeout=30).run(timeout=30)
             self.assertEqual(len(at.exception), 0, at.exception)
             self.assertTrue(any("One-time setup" in m.value for m in at.markdown))
             secret.write_text("{}", encoding="utf-8")
             at = AppTest.from_file(page, default_timeout=30).run(timeout=30)
             self.assertEqual(at.button(key="yt_sign_in").label, "Sign in with Google")
-            token.write_text("{}", encoding="utf-8")
+            tokens.mkdir()
+            (tokens / "Trading_Channel.json").write_text("{}", encoding="utf-8")
             get, feed, ask = self.world()
-            yt_store.sync(self.path, get=get, feed=feed, ask=ask)
+            yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
             yt_taste.train(self.path)
             at = AppTest.from_file(page, default_timeout=30).run(timeout=30)
             self.assertEqual(len(at.exception), 0, at.exception)
             self.assertTrue(any("SPX options order flow today" in m.value for m in at.markdown))
+            self.assertEqual(at.button(key="yt_add").label, "Add another account")
             at.button(key="yt_no_0").click().run(timeout=30)
             self.assertFalse(any("SPX options order flow today" in m.value for m in at.markdown))
 

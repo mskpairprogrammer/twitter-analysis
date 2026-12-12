@@ -172,7 +172,7 @@ missed_scan = 600               # "you'd like these": newest posts per source sc
 [youtube]
 enabled = true                  # the pipeline syncs and retrains once you've signed in
 client_secret_file = "youtube_client_secret.json"   # OAuth "Desktop app" client from Google Cloud (git-ignored)
-token_file = "youtube_token.json"                   # your sign-in, refreshed automatically (git-ignored)
+token_dir = "youtube_tokens"                       # one sign-in per YouTube account, refreshed automatically (git-ignored)
 sync_interval_minutes = 360     # the pipeline syncs at most this often
 liked_max_pages = 20            # 50 likes per page (1 API quota unit each)
 min_duration_seconds = 180      # skip Shorts and clips shorter than this
