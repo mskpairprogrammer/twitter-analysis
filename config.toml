@@ -175,8 +175,8 @@ missed_scan = 600               # "you'd like these": newest posts per source sc
 enabled = true                  # the pipeline syncs and retrains once you've signed in
 client_secret_file = "youtube_client_secret.json"   # OAuth "Desktop app" client from Google Cloud (git-ignored)
 token_dir = "youtube_tokens"                       # one sign-in per YouTube account, refreshed automatically (git-ignored)
-sync_interval_minutes = 360     # the pipeline syncs at most this often
-sync_window = ["01:00", "06:00"]  # ... and only in these local hours (display_timezone); [] = any time. Sync now works any time
+sync_interval_minutes = 240     # the pipeline syncs at most this often (every 4 hours)
+sync_window = []                # ... only in these local hours, e.g. ["01:00", "06:00"]; [] = any time. Sync now works any time
 liked_max_pages = 20            # 50 likes per page (1 API quota unit each)
 min_duration_seconds = 180      # skip Shorts and clips shorter than this
 markets_only = true             # suggest only videos about trading, investing, markets or the economy
@@ -200,6 +200,8 @@ favorite_channels = [
     "UCSdmV9HW3ou301MBTSGxbjg",     # Elliott Wave Options
     "UCjqe6xtZYTfvA4pHs0HgJsQ",     # Adam Taggart | Thoughtful Money
     "UCXVMMgEidXlrTM1coedg70A",     # The Real Investment Show
+    "UC0ANch27dQxC2JKkUx_Aewg",     # Nathe - The Third Wish
+    "UCMgOSW62URSxzPCcNXyohLw",     # TraderLion
 ]
 max_negatives = 3000            # unliked subscription uploads sampled for training
 min_likes = 20                  # liked videos needed before training

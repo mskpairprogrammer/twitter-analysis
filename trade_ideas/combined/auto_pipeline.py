@@ -169,6 +169,7 @@ def ensure_ollama(
 
 
 X_INTERVAL_SLACK = timedelta(minutes=5)
+YOUTUBE_INTERVAL_SLACK = timedelta(minutes=30)
 
 
 def _last_x_run(path: Path) -> dict[str, Any] | None:
@@ -423,8 +424,10 @@ def run_youtube(
         raise Skipped(f"syncs only between {window[0]} and {window[1]} (Sync now works any time)")
     with closing(medallion.connect(path)) as db:
         last = yt_store.last_sync(db)
+    # The sync is stamped when it finishes and the pipeline runs on the hour, so allow some slack: without it
+    # a 4-hour interval would come round only every 5 hours.
     if last and last["status"] == "ok" and moment - datetime.fromisoformat(last["at"]) < timedelta(
-            minutes=int(cfg["sync_interval_minutes"])):
+            minutes=int(cfg["sync_interval_minutes"])) - YOUTUBE_INTERVAL_SLACK:
         raise Skipped(f"synced under {cfg['sync_interval_minutes']} min ago")
     try:
         result = sync(path)

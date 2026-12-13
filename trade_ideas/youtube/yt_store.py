@@ -228,11 +228,13 @@ def classify(db, *, limit: int | None = None, ask: Callable[[str, str], bool] = 
     # Only uploads recent enough to be suggested: older ones are never shown, so tagging them is wasted time.
     days = max(int(cfg["classify_days"]), int(cfg["lookback_days"]))
     since = ((now or datetime.now(timezone.utc)) - timedelta(days=days)).isoformat(timespec="seconds")
+    # Shorts and live or upcoming streams are never suggested either (the same filter as yt_taste.suggestions).
     rows = db.execute(
         "SELECT v.video_id, v.title, v.channel_title, v.description, v.tags FROM yt_feed f "
         "JOIN yt_videos v USING (video_id) LEFT JOIN yt_markets m USING (video_id) "
-        "WHERE m.video_id IS NULL AND v.published_at >= ? ORDER BY v.published_at DESC LIMIT ?",
-        (since, cap)).fetchall()
+        "WHERE m.video_id IS NULL AND v.published_at >= ? AND COALESCE(v.duration_s, 0) >= ? AND v.live = 'none' "
+        "ORDER BY v.published_at DESC LIMIT ?",
+        (since, int(cfg["min_duration_seconds"]), cap)).fetchall()
     done = failed = 0
     for video_id, title, channel, description, tags in rows:
         try:
