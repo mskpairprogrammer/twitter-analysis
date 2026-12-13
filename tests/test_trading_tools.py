@@ -319,6 +319,28 @@ class AlertTests(TempDb):
         self.assertEqual(second, [])
         self.assertEqual(alerts.recent(self.path)["channels"].tolist(), ["test"])
 
+    def test_confluence_alerts_once_per_direction_until_it_flips(self):
+        def dossier(direction):
+            def build(path, *, days, as_of):
+                return pd.DataFrame([
+                    {"ticker": "MU", "consensus": direction, "sources_agree": 3, "x_net": 4, "st_net": 2,
+                     "yt_net": 2, "authors": 8},
+                    {"ticker": "NVDA", "consensus": "Bullish", "sources_agree": 2, "x_net": 9, "st_net": 1,
+                     "yt_net": -3, "authors": 12},
+                ])
+            return build
+
+        sent = []
+        channels = {"test": lambda title, body: sent.append(title) or True}
+        now = datetime(2026, 12, 12, 15, tzinfo=timezone.utc)
+        first = alerts.send_confluence(self.path, channels=channels, now=now, dossier=dossier("Bullish"))
+        again = alerts.send_confluence(self.path, channels=channels, now=now, dossier=dossier("Bullish"))
+        flipped = alerts.send_confluence(self.path, channels=channels, now=now, dossier=dossier("Bearish"))
+        self.assertEqual(first, ["MU bullish: all 3 sources agree (X +4, Stocktwits +2, YouTube +2; 8 authors)"])
+        self.assertEqual(again, [])
+        self.assertEqual(len(flipped), 1)
+        self.assertEqual(sent, ["All 3 sources agree: MU bullish", "All 3 sources agree: MU bearish"])
+
 
 
 class PageTests(TempDb):

@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 
 from trade_ideas.edge import edge_store
+from trade_ideas.core import markets
 from trade_ideas.core import medallion
 from trade_ideas.edge import regime
 from trade_ideas.core import settings
@@ -79,9 +80,12 @@ def _cluster(frame: pd.DataFrame, days: int) -> pd.DataFrame:
 
 
 def collect_calls(
-    path: Path, since: str | None = None, until: str | None = None, cluster_days: int = 0
+    path: Path, since: str | None = None, until: str | None = None, cluster_days: int = 0, *, youtube: bool = False
 ) -> pd.DataFrame:
-    """Directional single-ticker calls from X tips and Stocktwits messages, de-duplicated per day."""
+    """Directional single-ticker calls from X tips and Stocktwits messages, de-duplicated per day.
+
+    With `youtube`, also each summarized video's bullish or bearish view per instrument (author = the
+    channel). `market` is the shared symbol for comparing sources (SPY, SPX and ES_F are all SPX)."""
     bounds, params = "", []
     if since:
         bounds += " AND market_date >= ?"
@@ -118,13 +122,36 @@ def collect_calls(
             if symbol:
                 rows.append(("stocktwits", username, symbol, 1 if sentiment.lower() == "bullish" else -1, day,
                              url, str(message_id), created_at))
+        if youtube:
+            rows += _youtube_calls(db, since, until)
     frame = pd.DataFrame(rows, columns=CALL_COLUMNS)
+    frame["market"] = frame["ticker"].map(markets.market_of)
     if frame.empty:
         return frame
     frame["author_key"] = frame["author"].map(edge_store.author_key)
     frame = frame[frame["author_key"] != ""]
     frame = frame.drop_duplicates(["source", "author_key", "ticker", "direction", "call_date"]).reset_index(drop=True)
     return _cluster(frame, cluster_days)
+
+
+def _youtube_calls(db, since: str | None, until: str | None) -> list[tuple]:
+    """YouTube views (from video summaries) as calls, dated by the video's publish day in market time."""
+    from trade_ideas.youtube import yt_summary  # optional source: only its tables are read
+
+    yt_summary.ensure_schema(db)
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='yt_videos'").fetchone():
+        return []
+    rows = []
+    for video_id, symbol, direction, channel, published_at in db.execute(
+        "SELECT w.video_id, w.symbol, w.direction, v.channel_title, v.published_at "
+        "FROM yt_views w JOIN yt_videos v USING (video_id) WHERE v.published_at IS NOT NULL"
+    ):
+        day = medallion.market_date(published_at, published_at)
+        if not channel or (since and day < since) or (until and day > until):
+            continue
+        rows.append(("youtube", channel, markets.priced_as(symbol), 1 if direction == "bullish" else -1, day,
+                     f"https://www.youtube.com/watch?v={video_id}", video_id, published_at))
+    return rows
 
 
 def backtest_calls(path: Path) -> pd.DataFrame:
@@ -446,6 +473,7 @@ FEATURES = {
     "plan": "Trade plan stated",
     "rr_bucket": "Reward:risk of stated plan",
     "confluence": "Other authors agreeing (prior 3 days)",
+    "sources": "Other sources agreeing (X, Stocktwits, YouTube; prior 3 days)",
     "velocity": "Mention velocity",
     "with_market": "Call vs market trend",
     "vol_regime": "Market volatility",
@@ -496,31 +524,45 @@ def add_features(
         rr_bucket.append(_bucket_rr(parsed.rr))
     out["detail_score"], out["plan"], out["rr_bucket"] = detail, plan, rr_bucket
 
-    groups: dict[tuple[str, int], tuple[np.ndarray, list[str]]] = {}
+    # Grouped by market, so a SPY call agrees with an S&P 500 view from YouTube.
+    groups: dict[tuple[str, int], tuple[np.ndarray, list[str], list[str]]] = {}
     base_groups: dict[str, np.ndarray] = {}
     if not universe.empty:
+        universe = universe.assign(market=_markets(universe))
         ordinals = universe["call_date"].map(lambda d: date.fromisoformat(str(d)).toordinal())
-        for (ticker, direction), idx in universe.groupby(["ticker", "direction"]).groups.items():
+        for (market, direction), idx in universe.groupby(["market", "direction"]).groups.items():
             order = np.argsort(ordinals.loc[idx].to_numpy())
-            groups[(ticker, int(direction))] = (
-                ordinals.loc[idx].to_numpy()[order], universe.loc[idx, "author_key"].to_numpy()[order].tolist()
+            groups[(market, int(direction))] = (
+                ordinals.loc[idx].to_numpy()[order], universe.loc[idx, "author_key"].to_numpy()[order].tolist(),
+                universe.loc[idx, "source"].to_numpy()[order].tolist(),
             )
-        for ticker, idx in universe.groupby("ticker").groups.items():
-            base_groups[ticker] = np.sort(ordinals.loc[idx].to_numpy())
-    confluence, velocity = [], []
-    for ticker, direction, day, key in zip(out["ticker"], out["direction"], out["call_date"], out["author_key"]):
+        for market, idx in universe.groupby("market").groups.items():
+            base_groups[market] = np.sort(ordinals.loc[idx].to_numpy())
+    confluence, sources, velocity = [], [], []
+    for market, direction, day, key, source in zip(_markets(out), out["direction"], out["call_date"],
+                                                   out["author_key"], out["source"]):
         ordinal = date.fromisoformat(str(day)).toordinal()
-        dates, authors = groups.get((ticker, int(direction)), (np.array([]), []))
+        dates, authors, origins = groups.get((market, int(direction)), (np.array([]), [], []))
         lo, hi = np.searchsorted(dates, ordinal - 3), np.searchsorted(dates, ordinal, side="right")
         others = {a for a in authors[lo:hi] if a != key}
         confluence.append("alone" if not others else "+1 author" if len(others) == 1 else "+2 or more")
-        all_dates = base_groups.get(ticker, np.array([]))
+        elsewhere = {o for o in origins[lo:hi] if o != source}
+        sources.append("this source only" if not elsewhere else f"+{len(elsewhere)} source"
+                       + ("s" if len(elsewhere) > 1 else ""))
+        all_dates = base_groups.get(market, np.array([]))
         recent = int(np.searchsorted(all_dates, ordinal, side="left") - np.searchsorted(all_dates, ordinal - 3))
         baseline = int(np.searchsorted(all_dates, ordinal - 3) - np.searchsorted(all_dates, ordinal - 17))
         expected = baseline / 14 * 3
         velocity.append("spike" if recent >= 3 and recent >= spike * max(expected, 0.5) else "normal")
-    out["confluence"], out["velocity"] = confluence, velocity
+    out["confluence"], out["sources"], out["velocity"] = confluence, sources, velocity
     return out
+
+
+def _markets(frame: pd.DataFrame) -> pd.Series:
+    """The `market` column, or one derived from `ticker` for frames built without it."""
+    if "market" in frame:
+        return frame["market"].fillna(frame["ticker"].map(markets.market_of))
+    return frame["ticker"].map(markets.market_of)
 
 
 def signal_table(outcomes: pd.DataFrame, horizon: int, basis: str = "excess") -> pd.DataFrame:
@@ -558,6 +600,9 @@ def signal_table(outcomes: pd.DataFrame, horizon: int, basis: str = "excess") ->
 # ------------------------------------------------------------------ confluence
 
 
+SOURCE_LABELS = ("X", "Stocktwits", "YouTube")  # in the order of the x_net, st_net, yt_net columns
+
+
 def ticker_dossier(
     window: pd.DataFrame,
     baseline: pd.DataFrame,
@@ -568,9 +613,12 @@ def ticker_dossier(
     muted: dict[str, set[str]] | None = None,
     spike: float | None = None,
 ) -> pd.DataFrame:
-    """Group recent calls by ticker: unique authors, agreement, velocity, smart-vs-crowd divergence."""
-    cols = ["ticker", "calls", "authors", "bull_authors", "bear_authors", "consensus", "x_net",
-            "st_net", "follow_net", "velocity", "flags"]
+    """Group recent calls by market: unique authors, agreement, velocity, smart-vs-crowd divergence.
+
+    SPY, SPX and ES_F calls and YouTube's S&P 500 views are one row ("S&P 500"); `sources_agree` counts
+    the sources (X, Stocktwits, YouTube) whose net vote is on the consensus side."""
+    cols = ["ticker", "calls", "authors", "bull_authors", "bear_authors", "consensus", "sources_agree", "x_net",
+            "st_net", "yt_net", "follow_net", "velocity", "flags"]
     if window.empty:
         return pd.DataFrame(columns=cols)
     spike = float(settings.edge()["velocity_spike"] if spike is None else spike)
@@ -584,15 +632,18 @@ def ticker_dossier(
         return frame[keep]
 
     window, baseline = clean(window), clean(baseline)
-    baseline_rate = baseline.groupby("ticker").size() / max(baseline_days, 1) if not baseline.empty else {}
+    window = window.assign(market=_markets(window))
+    baseline = baseline.assign(market=_markets(baseline)) if not baseline.empty else baseline
+    baseline_rate = baseline.groupby("market").size() / max(baseline_days, 1) if not baseline.empty else {}
     rows = []
-    for ticker, group in window.groupby("ticker"):
+    for market, group in window.groupby("market"):
         # One vote per author per ticker: their latest call in the window.
         votes = group.sort_values("call_date").drop_duplicates(["source", "author_key"], keep="last")
         bull = votes[votes["direction"] > 0]
         bear = votes[votes["direction"] < 0]
         x_net = int((votes[votes["source"] == "x"]["direction"]).sum())
         st_net = int((votes[votes["source"] == "stocktwits"]["direction"]).sum())
+        yt_net = int((votes[votes["source"] == "youtube"]["direction"]).sum())
         follow_net = sum(
             int(d) for s, k, d in zip(votes["source"], votes["author_key"], votes["direction"])
             if verdicts.get((s, k)) == "Follow"
@@ -601,7 +652,7 @@ def ticker_dossier(
             if verdicts.get((s, k)) == "Fade"
         )
         rate = len(group) / max(days, 1)
-        base = float(baseline_rate.get(ticker, 0.0)) if len(baseline_rate) else 0.0
+        base = float(baseline_rate.get(market, 0.0)) if len(baseline_rate) else 0.0
         velocity = rate / max(base, 1 / max(baseline_days, 1))
         flags = []
         if len(group) >= 3 and velocity >= spike:
@@ -613,15 +664,29 @@ def ticker_dossier(
         if len(bear) >= 2 and len(bull) == 0:
             flags.append("Unanimous bearish")
         consensus = "Bullish" if len(bull) > len(bear) else "Bearish" if len(bear) > len(bull) else "Mixed"
+        side = 1 if consensus == "Bullish" else -1 if consensus == "Bearish" else 0
+        nets = (x_net, st_net, yt_net)
+        sources_agree = sum(1 for net in nets if side and net * side > 0)
+        if sources_agree == 3:
+            flags.insert(0, "All 3 sources agree")
+        elif sources_agree == 2 and not any(net * side < 0 for net in nets):
+            flags.insert(0, "2 sources agree")
+        # A split: one source clearly bullish while another is clearly bearish (net votes of 2 or more each).
+        named = dict(zip(SOURCE_LABELS, nets))
+        ups = [name for name, net in named.items() if net >= 2]
+        downs = [name for name, net in named.items() if net <= -2]
+        if ups and downs:
+            flags.insert(0, f"Sources split: {' + '.join(ups)} up, {' + '.join(downs)} down")
         rows.append(
             {
-                "ticker": ticker, "calls": len(group), "authors": len(votes), "bull_authors": len(bull),
-                "bear_authors": len(bear), "consensus": consensus, "x_net": x_net, "st_net": st_net,
+                "ticker": markets.label(market), "calls": len(group), "authors": len(votes),
+                "bull_authors": len(bull), "bear_authors": len(bear), "consensus": consensus,
+                "sources_agree": sources_agree, "x_net": x_net, "st_net": st_net, "yt_net": yt_net,
                 "follow_net": follow_net, "velocity": round(velocity, 1), "flags": "; ".join(flags),
             }
         )
     frame = pd.DataFrame(rows, columns=cols)
-    return frame.sort_values(["authors", "calls"], ascending=False).reset_index(drop=True)
+    return frame.sort_values(["sources_agree", "authors", "calls"], ascending=False).reset_index(drop=True)
 
 
 def load_dossier(path: Path, *, days: int, as_of: date | None = None,
@@ -629,7 +694,8 @@ def load_dossier(path: Path, *, days: int, as_of: date | None = None,
     end = as_of or date.today()
     start = end - timedelta(days=days - 1)
     baseline_days = 14
-    calls = collect_calls(path, since=(start - timedelta(days=baseline_days)).isoformat(), until=end.isoformat())
+    calls = collect_calls(path, since=(start - timedelta(days=baseline_days)).isoformat(), until=end.isoformat(),
+                          youtube=True)
     if calls.empty:
         return ticker_dossier(calls, calls, days=days)
     in_window = calls["call_date"] >= start.isoformat()

@@ -1,4 +1,4 @@
-"""Confluence: group recent X + Stocktwits calls by ticker — who agrees, who's early, who's the crowd."""
+"""Confluence: group recent X, Stocktwits and YouTube calls by market — who agrees, who's early, who's the crowd."""
 
 from __future__ import annotations
 
@@ -37,7 +37,11 @@ def main() -> None:
         "**Spot tickers where multiple independent authors agree — or where proven winners disagree with the crowd:**\n"
         "- **unique authors**: each account gets 1 vote per ticker so spam can't fake consensus.\n"
         "- **Follow net**: net bullish minus bearish votes from **✅ Follow** authors on your Author Scorecard.\n"
-        "- **flags**: highlights **Smart vs crowd divergence**, **Unanimous** setups, and **Mention spikes**."
+        "- **sources agree**: how many of X, Stocktwits and YouTube lean the consensus way. YouTube votes are "
+        "each channel's view in its summarized videos; SPY, SPX, ES and the S&P 500 count as one market.\n"
+        "- **flags**: highlights **All 3 sources agree** (also sent as an alert), **Sources split** (one source "
+        "clearly up while another is clearly down), **Smart vs crowd divergence**, **Unanimous** setups, "
+        "and **Mention spikes**."
     )
     days = st.radio("Window", [1, 3, 7], index=1, horizontal=True, format_func=lambda d: f"Last {d} day{'s' if d > 1 else ''}",
                     key="confluence_days")
@@ -54,11 +58,15 @@ def main() -> None:
         hide_index=True,
         width="stretch",
         column_config={
+            "ticker": st.column_config.TextColumn("market"),
             "authors": st.column_config.NumberColumn("unique authors"),
+            "sources_agree": st.column_config.NumberColumn("sources agree", help="Of X, Stocktwits and YouTube, "
+                                                           "how many have a net vote on the consensus side."),
             "bull_authors": st.column_config.NumberColumn("bullish"),
             "bear_authors": st.column_config.NumberColumn("bearish"),
             "x_net": st.column_config.NumberColumn("X net"),
             "st_net": st.column_config.NumberColumn("Stocktwits net"),
+            "yt_net": st.column_config.NumberColumn("YouTube net"),
             "follow_net": st.column_config.NumberColumn("Follow net"),
             "velocity": st.column_config.NumberColumn("velocity ×", format="%.1f"),
         },

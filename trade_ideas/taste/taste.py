@@ -14,7 +14,7 @@ Features (all local; nothing leaves this PC)
 Model
     Logistic regression in numpy with balanced class weights and L2. It is checked honestly first:
     trained on the older 75% of likes and of feed posts, then scored on the newest 25% it never saw.
-    The page shows that holdout's precision@10 against the base rate; if the lift is near 1x the
+    The page shows that holdout's precision@`[taste] eval_top` (default 50) against the base rate; if the lift is near 1x the
     model hasn't learned your taste yet. The saved model is then retrained on everything.
 """
 
@@ -247,6 +247,23 @@ def auc(y: np.ndarray, scores: np.ndarray) -> float | None:
         sums = np.bincount(inverse, weights=ranks)
         ranks = (sums / tie_counts)[inverse]
     return float((ranks[: len(pos)].sum() - len(pos) * (len(pos) + 1) / 2) / (len(pos) * len(neg)))
+
+
+def top_hits(y: np.ndarray, scores: np.ndarray, k: int) -> dict[str, Any]:
+    """Hit rate of the top `k` held-back items (and the old top-10 one, for comparing with earlier models)."""
+    base = float(y.mean()) if len(y) else 0.0
+    k = max(min(int(k), len(y)), 1)
+    p_top, p10 = precision_at(y, scores, k), precision_at(y, scores, 10)
+    return {"top_k": k, "precision_at_top": p_top, "lift_at_top": (p_top / base) if base and p_top is not None else None,
+            "precision_at_10": p10, "lift_at_10": (p10 / base) if base and p10 is not None else None}
+
+
+def top_summary(metrics: dict[str, Any] | None) -> tuple[int, float | None, float | None]:
+    """(k, hit rate, lift) for display: the top-k figures, or top-10 for models saved before them."""
+    metrics = metrics or {}
+    if metrics.get("top_k"):
+        return int(metrics["top_k"]), metrics.get("precision_at_top"), metrics.get("lift_at_top")
+    return 10, metrics.get("precision_at_10"), metrics.get("lift_at_10")
 
 
 def precision_at(y: np.ndarray, scores: np.ndarray, k: int) -> float | None:
@@ -624,12 +641,11 @@ def train(
             scores = _shift(scores, [posts[int(i)] for i in test_idx], offsets)
             yt = y[test_idx]
             base = float(yt.mean())
-            p10 = precision_at(yt, scores, 10)
             p_n = precision_at(yt, scores, max(int(yt.sum()), 1))
             metrics.update({
                 "holdout_posts": int(len(yt)), "holdout_likes": int(yt.sum()), "base_rate": base,
-                "auc": auc(yt, scores), "precision_at_10": p10, "precision_at_likes": p_n,
-                "lift_at_10": (p10 / base) if base and p10 is not None else None,
+                "auc": auc(yt, scores), "precision_at_likes": p_n,
+                **top_hits(yt, scores, int(cfg.get("eval_top", 50))),
                 "holdout_by_source": {
                     source: {"likes": int(yt[mask].sum()), "posts": int(mask.sum()), "auc": auc(yt[mask], scores[mask])}
                     for source in likes.SOURCES

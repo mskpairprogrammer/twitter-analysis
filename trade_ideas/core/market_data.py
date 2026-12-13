@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS price_bar_fetches (
 BAR_COLUMNS = ["symbol", "bar_date", "open", "high", "low", "close", "volume"]
 _FAILED_RETRY_SECONDS = 3600
 _YAHOO_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
-_ALIASES = {"SPX": "^GSPC", "NDX": "^NDX", "VIX": "^VIX", "DJI": "^DJI", "RUT": "^RUT"}
+_ALIASES = {"SPX": "^GSPC", "NDX": "^NDX", "VIX": "^VIX", "DJI": "^DJI", "RUT": "^RUT", "TNX": "^TNX",
+            "DXY": "DX-Y.NYB"}
 
 
 class MarketDataError(RuntimeError):

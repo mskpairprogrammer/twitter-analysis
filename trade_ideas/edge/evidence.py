@@ -100,7 +100,7 @@ def build(path: Path, *, bars: pd.DataFrame | None = None, calls: pd.DataFrame |
         if bars.empty:
             return Evidence(horizon=horizon)
         calls = scorecard.backtest_calls(path) if calls is None else calls
-        universe = scorecard.collect_calls(path)
+        universe = scorecard.collect_calls(path, youtube=True)
         scores = scorecard.collect_scores(path)
         regimes = regime.table(bars)
         outcomes = scorecard.compute_outcomes(calls, bars)

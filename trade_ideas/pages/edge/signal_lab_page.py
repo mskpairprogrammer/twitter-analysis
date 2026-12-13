@@ -25,7 +25,7 @@ def _featured_outcomes(db_path: str, version: tuple, horizons: tuple[int, ...]) 
     calls = scorecard.backtest_calls(path)
     if calls.empty:
         return calls
-    universe = scorecard.collect_calls(path)
+    universe = scorecard.collect_calls(path, youtube=True)
     scores = scorecard.collect_scores(path)
     bars = market_data.load_bars(path)
     outcomes = scorecard.compute_outcomes(calls, bars, list(horizons))

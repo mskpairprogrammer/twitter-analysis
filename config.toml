@@ -159,6 +159,7 @@ use_images = true               # read image descriptions and alt text alongside
 max_images_per_run = 150        # new images described per pipeline run (liked posts first)
 max_negatives = 6000            # unliked feed posts sampled for training
 holdout_fraction = 0.25         # newest share of posts kept back to measure the model honestly
+eval_top = 50                   # hit rate is measured on the model's top this-many held-back posts
 min_likes = 20                  # likes needed before training
 lookback_days = 1               # suggest from feed posts this recent (For you page default)
 top_n = 30
@@ -203,6 +204,7 @@ favorite_channels = [
 max_negatives = 3000            # unliked subscription uploads sampled for training
 min_likes = 20                  # liked videos needed before training
 holdout_fraction = 0.25         # newest share kept back to measure the model honestly
+eval_top = 50                   # hit rate is measured on the model's top this-many held-back videos
 classify_per_run = 1000         # uploads tagged markets / not by the local model per sync
 classify_days = 7               # ... only uploads this recent (never less than lookback_days); older ones are never shown
 feed_workers = 8                # channel feeds checked at once (public RSS, no quota)
@@ -231,6 +233,8 @@ enabled = true
 windows_toast = true            # pop-up on this PC
 min_rank = 10                   # only ideas ranked this high or better
 require_follow_author = true    # only authors whose measured record is positive
+confluence = true               # also alert when X, Stocktwits and YouTube all lean the same way on a market
+confluence_days = 3             # ... over this many days (the Confluence page's window); repeats only if it flips or after this long
 taste_min = 0                   # e.g. 85: also alert on a taste match >= 85% with positive evidence, once taste is proven (0: off)
 # Optional: email (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ALERT_EMAIL_TO in .env)
 # Optional: phone push via ntfy.sh (ALERT_NTFY_TOPIC in .env). The alert text then leaves this PC.

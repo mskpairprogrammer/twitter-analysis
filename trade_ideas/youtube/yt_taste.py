@@ -121,10 +121,8 @@ def train(path: Path, *, log: Callable[[str], None] = lambda _m: None,
             scores = taste.predict(held, X.take(test_idx), dense[test_idx] if dense is not None else None)
             yt = y[test_idx]
             base = float(yt.mean())
-            p10 = taste.precision_at(yt, scores, 10)
             metrics.update({"holdout_videos": int(len(yt)), "holdout_likes": int(yt.sum()), "base_rate": base,
-                            "auc": taste.auc(yt, scores), "precision_at_10": p10,
-                            "lift_at_10": (p10 / base) if base and p10 is not None else None})
+                            "auc": taste.auc(yt, scores), **taste.top_hits(yt, scores, int(cfg.get("eval_top", 50)))})
         log("Training on everything...")
         params = taste.fit(X, y, weights, dense)
         names: dict[str, str] = {}

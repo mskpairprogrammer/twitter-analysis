@@ -29,6 +29,7 @@ from typing import Any, Callable, Literal
 from pydantic import BaseModel, Field
 
 from trade_ideas.core import extractors
+from trade_ideas.core import markets
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
 
@@ -77,9 +78,7 @@ ALIASES = {
     "VIX": ("VIX", "VOLATILITY", "UVXY", "VXX"),
 }
 _ALIAS = {name: symbol for symbol, names in ALIASES.items() for name in names}
-NAMES = {"SPX": "S&P 500", "NDX": "Nasdaq 100", "RUT": "Russell 2000", "DJI": "Dow", "GOLD": "Gold",
-         "SILVER": "Silver", "OIL": "Oil", "BTC": "Bitcoin", "ETH": "Ethereum", "DXY": "US dollar",
-         "US10Y": "10-year yield", "VIX": "VIX"}
+NAMES = markets.NAMES
 
 PROMPT = """You summarize a trading or markets YouTube video from its transcript, like YouTube's
 "Ask about this video" panel. Transcript lines start with [seconds].
