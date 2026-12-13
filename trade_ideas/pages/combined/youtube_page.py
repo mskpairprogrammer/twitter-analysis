@@ -227,17 +227,23 @@ def summary_block(container, path: Path, item: dict, summary: dict | None, key: 
                 st.markdown(f"- **{point['instrument']}{view}:** {point['text']}{stamp}")
         return
     if summary and summary["status"] == "no_transcript":
-        container.caption("No captions, so no summary.")
-        return
-    if summary and summary["status"] == "error":
+        container.caption("No captions found yet.")
+        button_label = "🔄 Retry captions"
+    elif summary and summary["status"] == "error":
         container.caption(f"Summary failed: {summary.get('error') or 'unknown error'}")
-    if container.button("📝 Summarize", key=f"yt_sum_{key}",
+        button_label = "📝 Retry summary"
+    else:
+        button_label = "📝 Summarize"
+    if container.button(button_label, key=f"yt_sum_{key}",
                         help="Read the captions and summarize them with Gemini (the transcript is sent to Google)."):
         with st.spinner("Reading the transcript and summarizing..."):
             try:
                 yt_summary.summarize_video(path, item["video_id"])
             except yt_summary.TranscriptBlocked as blocked:
                 st.warning(str(blocked).capitalize() + ". Try again later.")
+                return
+            except Exception as error:  # noqa: BLE001 - show any API/network problem cleanly on the page
+                st.error(f"Could not summarize video: {error}")
                 return
         st.rerun()
 
@@ -276,26 +282,30 @@ def marked_card(path: Path, item: dict, verdict: str) -> None:
             st.rerun()
 
 
-def video_card(path: Path, item: dict, index: int, summary: dict | None = None) -> None:
+def video_card(path: Path, item: dict, summary: dict | None = None) -> None:
+    vid = item["video_id"]
     with st.container(border=True):
         pic, body = st.columns([1, 3])
         if item.get("thumbnail"):
             pic.image(item["thumbnail"], width="stretch")
-        body.markdown(f"**[{item['title']}]({item['url']})**")
+        head, score = body.columns([5, 1.3], vertical_alignment="center")
+        head.markdown(f"**[{item['title']}]({item['url']})**")
+        score.markdown(f"### {item['score']:.0%}",
+                       help="How much this looks like the videos you like (50% is neutral).")
         body.caption(" · ".join(part for part in (
             item["channel"], _when(item.get("published_at")), _duration(item.get("duration_s")),
-            f"match {item['score']:.0%}", "⭐ favorite channel" if item.get("favorite") else "") if part))
+            "⭐ favorite channel" if item.get("favorite") else "") if part))
         if item.get("reasons"):
             body.caption("Because: " + ", ".join(item["reasons"]))
         if settings.youtube()["summaries"]:
-            summary_block(body, path, item, summary, str(index))
+            summary_block(body, path, item, summary, vid)
         yes, no, _ = body.columns([1, 1, 2])
-        if yes.button("👍 Good pick", key=f"yt_yes_{index}", help="Learn from it as a like."):
-            yt_taste.mark(path, item["video_id"], "liked")
+        if yes.button("👍 Good pick", key=f"yt_yes_{vid}", help="Learn from it as a like."):
+            yt_taste.mark(path, vid, "liked")
             _suggestions.clear()
             st.rerun()
-        if no.button("👎 Not for me", key=f"yt_no_{index}", help="Hide it and learn from it (counts 3x)."):
-            yt_taste.mark(path, item["video_id"], "dismiss")
+        if no.button("👎 Not for me", key=f"yt_no_{vid}", help="Hide it and learn from it (counts 3x)."):
+            yt_taste.mark(path, vid, "dismiss")
             _suggestions.clear()
             st.rerun()
 
@@ -329,8 +339,8 @@ def main() -> None:
         if not picks:
             st.info("No new uploads in that window that you haven't liked or dismissed.")
         summaries = yt_summary.load(path, [p["video_id"] for p in picks]) if cfg["summaries"] else {}
-        for index, item in enumerate(picks):
-            video_card(path, item, index, summaries.get(item["video_id"]) if cfg["summaries"] else None)
+        for item in picks:
+            video_card(path, item, summaries.get(item["video_id"]) if cfg["summaries"] else None)
     with saved:
         st.caption("Videos you marked 👍 Good pick, newest first. They teach the model as likes.")
         if not good:

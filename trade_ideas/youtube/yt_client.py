@@ -257,6 +257,8 @@ def video_details(ids: list[str], get: Callable[[str, dict[str, Any]], dict[str,
 
 
 _FEEDS_LOCAL = threading.local()  # feeds are fetched from several threads; a Session isn't thread-safe
+_FEEDS_SESSIONS: list[requests.Session] = []
+_FEEDS_LOCK = threading.Lock()
 
 
 def _feeds_session() -> requests.Session:
@@ -265,7 +267,23 @@ def _feeds_session() -> requests.Session:
     if session is None:
         session = _FEEDS_LOCAL.session = requests.Session()
         session.headers["User-Agent"] = "Mozilla/5.0"
+        with _FEEDS_LOCK:
+            _FEEDS_SESSIONS.append(session)
     return session
+
+
+def close_feed_sessions() -> None:
+    """Close all thread-local RSS feed sessions after a crawl pool finishes."""
+    with _FEEDS_LOCK:
+        sessions = list(_FEEDS_SESSIONS)
+        _FEEDS_SESSIONS.clear()
+    for session in sessions:
+        try:
+            session.close()
+        except Exception:  # noqa: BLE001
+            pass
+    if hasattr(_FEEDS_LOCAL, "session"):
+        delattr(_FEEDS_LOCAL, "session")
 
 
 def _feed_text(url: str, *, tries: int = 3, pause: Callable[[float], None] | None = None) -> str:
