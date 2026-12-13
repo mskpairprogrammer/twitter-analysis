@@ -153,7 +153,7 @@ class SyncAndModelTests(YouTubeDb):
         again = yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
         self.assertEqual((again["new_likes"], again["new_uploads"]), (0, 0))
         counts = yt_taste.counts(self.path)
-        self.assertEqual((counts["likes"], counts["uploads"], counts["markets"]), (8, 14, 3))
+        self.assertEqual((counts["likes"], counts["uploads"], counts["markets"]), (8, 14, 2))  # the Short is never tagged
         with closing(medallion.connect(self.path)) as db:
             self.assertEqual(yt_store.last_sync(db)["status"], "ok")
 
@@ -163,12 +163,12 @@ class SyncAndModelTests(YouTubeDb):
         yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
         with closing(medallion.connect(self.path)) as db:
             tagged = {v for (v,) in db.execute("SELECT video_id FROM yt_markets")}
-        # cook0..cook9 are 5..14 days old: only those inside the 7-day window are tagged.
-        self.assertEqual(tagged, {"t-new", "t-short", "macro-new", "cook-new", "cook0", "cook1"})
+        # cook0..cook9 are 5..14 days old: only those inside the 7-day window are tagged; never the Short.
+        self.assertEqual(tagged, {"t-new", "macro-new", "cook-new", "cook0", "cook1"})
         self.overrides = {"classify_days": 1, "lookback_days": 20}  # never narrower than the page's window
         yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
         with closing(medallion.connect(self.path)) as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM yt_markets").fetchone()[0], 14)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM yt_markets").fetchone()[0], 13)  # all but the Short
 
     def test_feeds_are_read_in_parallel_and_failures_reported(self):
         get, feed, _ask = self.world()
@@ -293,6 +293,23 @@ class SyncAndModelTests(YouTubeDb):
             self.assertEqual(auto_pipeline.run_youtube(self.path, now=lambda: night, sync=sync),
                              "0 new likes, 3 new uploads")
             self.assertEqual(calls, [self.path])
+
+    def test_interval_allows_slack_for_the_hourly_schedule(self):
+        self.overrides = {"sync_window": [], "sync_interval_minutes": 240}
+        finished = datetime(2026, 12, 12, 9, 40, tzinfo=timezone.utc)
+        with closing(medallion.connect(self.path)) as db:
+            yt_store.ensure_schema(db)
+            db.execute("INSERT INTO yt_syncs(at, status, new_likes, new_uploads, detail) VALUES (?, 'ok', 0, 0, '')",
+                       (finished.isoformat(timespec="seconds"),))
+            db.commit()
+        sync = lambda p: {"new_likes": 0, "new_uploads": 1, "problems": []}  # noqa: E731
+        with patch.object(yt_client, "signed_in", return_value=True), \
+                patch.object(yt_taste, "needs_training", return_value=False):
+            with self.assertRaisesRegex(auto_pipeline.Skipped, "synced under 240 min ago"):
+                auto_pipeline.run_youtube(self.path, now=lambda: finished + timedelta(hours=3, minutes=20), sync=sync)
+            # The next hourly run, 3h52m after the last sync finished (4 hours after it started), syncs.
+            self.assertEqual(auto_pipeline.run_youtube(self.path, now=lambda: finished + timedelta(hours=3, minutes=52),
+                                                       sync=sync), "0 new likes, 1 new uploads")
 
     def test_window_can_cross_midnight(self):
         def at(hour):
