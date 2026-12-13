@@ -1,6 +1,8 @@
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -15,6 +17,7 @@ from trade_ideas.core import settings
 from trade_ideas.taste import taste
 from trade_ideas.youtube import yt_client
 from trade_ideas.youtube import yt_store
+from trade_ideas.youtube import yt_summary
 from trade_ideas.youtube import yt_taste
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,7 +82,7 @@ class ClientTests(unittest.TestCase):
                 raise yt_client.requests.ConnectionError("EOF occurred in violation of protocol")
             return Flaky()
 
-        with patch.object(yt_client._FEEDS, "get", side_effect=get):
+        with patch.object(yt_client._feeds_session(), "get", side_effect=get):
             self.assertEqual(yt_client._feed_text("https://f", pause=lambda _s: None), "<feed/>")
         self.assertEqual(len(calls), 3)
         self.assertEqual(yt_store.summarize(["feed a: SSLError", "feed b: SSLError", "markets tags waiting"]),
@@ -106,7 +109,7 @@ class YouTubeDb(unittest.TestCase):
         self.overrides = {}
         for target, defaults in ((settings, "youtube"), (settings, "taste")):
             base = dict(settings.YOUTUBE_DEFAULTS if defaults == "youtube" else settings.TASTE_DEFAULTS)
-            extra = {"min_likes": 3, "lookback_days": 7} if defaults == "youtube" else {"use_embeddings": False, "vision_model": ""}
+            extra = {"min_likes": 3, "lookback_days": 7, "summaries": False} if defaults == "youtube" else {"use_embeddings": False, "vision_model": ""}
             patcher = patch.object(target, defaults, side_effect=lambda b=base, e=extra, d=defaults: {
                 **b, **e, **(self.overrides if d == "youtube" else {})})
             patcher.start()
@@ -153,6 +156,37 @@ class SyncAndModelTests(YouTubeDb):
         self.assertEqual((counts["likes"], counts["uploads"], counts["markets"]), (8, 14, 3))
         with closing(medallion.connect(self.path)) as db:
             self.assertEqual(yt_store.last_sync(db)["status"], "ok")
+
+    def test_only_recent_uploads_are_classified(self):
+        get, feed, ask = self.world()
+        self.overrides = {"classify_days": 7, "lookback_days": 2}
+        yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
+        with closing(medallion.connect(self.path)) as db:
+            tagged = {v for (v,) in db.execute("SELECT video_id FROM yt_markets")}
+        # cook0..cook9 are 5..14 days old: only those inside the 7-day window are tagged.
+        self.assertEqual(tagged, {"t-new", "t-short", "macro-new", "cook-new", "cook0", "cook1"})
+        self.overrides = {"classify_days": 1, "lookback_days": 20}  # never narrower than the page's window
+        yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
+        with closing(medallion.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM yt_markets").fetchone()[0], 14)
+
+    def test_feeds_are_read_in_parallel_and_failures_reported(self):
+        get, feed, _ask = self.world()
+        threads = set()
+
+        def flaky(channel):
+            threads.add(threading.get_ident())
+            time.sleep(0.05)
+            if channel == "c-Chef":
+                raise ConnectionError("dropped")
+            return feed(channel)
+
+        with closing(medallion.connect(self.path)) as db:
+            yt_store.ensure_schema(db)
+            yt_store.sync_subscriptions(db, "main", get)
+            new, problems = yt_store.sync_uploads(db, get, feed=flaky, workers=3)
+        self.assertEqual((new, problems), (3, ["feed c-Chef: ConnectionError"]))
+        self.assertGreater(len(threads), 1)
 
     def test_likes_and_subscriptions_from_several_accounts_are_pooled(self):
         get, feed, ask = self.world()
@@ -267,6 +301,93 @@ class SyncAndModelTests(YouTubeDb):
         self.assertTrue(auto_pipeline.in_window(at(4), ["22:00", "05:00"], "UTC"))
         self.assertFalse(auto_pipeline.in_window(at(12), ["22:00", "05:00"], "UTC"))
         self.assertTrue(auto_pipeline.in_window(at(12), [], "UTC"))
+
+
+def outlook(*views, kind="outlook"):
+    """A Summary with one takeaway per (symbol, direction)."""
+    return yt_summary.Summary(overview="Updates.", kind=kind, takeaways=[
+        yt_summary.Takeaway(instrument=symbol, symbol=symbol, direction=direction, text="Because.", start_s=60, end_s=120)
+        for symbol, direction in views])
+
+
+class SummaryTests(YouTubeDb):
+    def setUp(self):
+        super().setUp()
+        self.overrides = {"summaries": True, "align_hours": 72}  # macro-new is 2 days old
+        get, feed, ask = self.world()
+        yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
+        self.sent = []
+        self.channels = {"test": lambda title, body: self.sent.append((title, body)) or True}
+
+    def test_symbols_and_transcript_lines(self):
+        self.assertEqual([yt_summary.normalize_symbol(s) for s in ("SPY", "$ES", "qqq", "NVDA", "")],
+                         ["SPX", "SPX", "NDX", "NVDA", ""])
+        self.assertEqual(yt_summary.normalize_symbol("", "S&P 500"), "SPX")
+        self.assertEqual(yt_summary.normalize_symbol("not a ticker"), "")
+        text = yt_summary.transcript_text([(0.2, "Hello  my friends"), (12, "the S&P"), (25, "is weak"), (40, "gold")])
+        self.assertEqual(text, "[0] Hello my friends the S&P is weak\n[40] gold")
+
+    def test_picks_are_summarized_once_within_the_daily_cap(self):
+        asked = []
+
+        def ask(model, text):
+            asked.append(text)
+            return outlook(("SPY", "bearish"), ("GOLD", "bullish"), ("", "none"))
+
+        captions = {"t-new": [(0, "the market")], "macro-new": [(0, "the Fed")], "cook-new": None}
+        picks = [{"video_id": v} for v in ("t-new", "cook-new", "macro-new")]
+        self.overrides = {"summaries": True, "summaries_per_day": 1}
+        counts = yt_summary.summarize_picks(self.path, picks, transcript=captions.get, ask=ask)
+        self.assertEqual(counts, {"ok": 1, "no_transcript": 0, "error": 0, "left": 2})  # the cap of 1 is used up
+        self.assertIn("Title: SPX options order flow today\nChannel: Trader Joe", asked[0])
+        self.assertEqual([t["symbol"] for t in yt_summary.load(self.path, ["t-new"])["t-new"]["takeaways"]],
+                         ["SPX", "GOLD", ""])
+        self.overrides = {"summaries": True, "summaries_per_day": 2}
+        counts = yt_summary.summarize_picks(self.path, picks, transcript=captions.get, ask=ask)
+        # t-new is already done; no captions cost nothing, so the 1 left in the cap still covers macro-new.
+        self.assertEqual(counts, {"ok": 1, "no_transcript": 1, "error": 0, "left": 0})
+        self.assertEqual(yt_summary.load(self.path, ["cook-new"])["cook-new"]["status"], "no_transcript")
+        self.assertEqual(len(asked), 2)
+
+    def test_lessons_are_summarized_but_do_not_vote(self):
+        yt_summary.save(self.path, "t-new", "ok", outlook(("ES", "none"), kind="lesson"), model="m")
+        self.assertEqual(yt_summary.load(self.path, ["t-new"])["t-new"]["kind"], "lesson")
+        self.assertEqual(yt_summary.alignment(self.path), [])
+
+    def test_a_blocked_ip_stops_the_run(self):
+        def blocked(_video_id):
+            raise yt_summary.TranscriptBlocked("limited")
+
+        counts = yt_summary.summarize_picks(self.path, [{"video_id": "t-new"}, {"video_id": "macro-new"}],
+                                            transcript=blocked, ask=lambda m, t: outlook())
+        self.assertEqual(counts["left"], 2)
+        self.assertEqual(yt_summary.load(self.path, ["t-new"]), {})
+
+    def test_two_channels_on_one_side_alert_once_until_the_direction_changes(self):
+        yt_summary.save(self.path, "t-new", "ok", outlook(("SPY", "bearish"), ("NVDA", "bullish")), model="m")
+        self.assertEqual(yt_summary.send_alerts(self.path, channels=self.channels), [])  # one channel isn't enough
+        yt_summary.save(self.path, "macro-new", "ok", outlook(("ES", "bearish")), model="m")
+        found = yt_summary.alignment(self.path)
+        self.assertEqual([(a["symbol"], a["direction"], sorted(a["channels"])) for a in found],
+                         [("SPX", "bearish", ["Macro Mike", "Trader Joe"])])
+        messages = yt_summary.send_alerts(self.path, channels=self.channels)
+        self.assertEqual(messages, ["S&P 500 bearish (down): 2 channels agree: " + ", ".join(found[0]["channels"])])
+        self.assertEqual(self.sent[0][0], "YouTube channels agree: S&P 500 bearish")
+        self.assertEqual(yt_summary.send_alerts(self.path, channels=self.channels), [])  # already sent
+        # A third channel disagreeing leaves 2 of 3 (0.67): still aligned, and still no repeat alert.
+        yt_summary.save(self.path, "cook-new", "ok", outlook(("SPX", "bullish")), model="m")
+        self.assertEqual(len(yt_summary.alignment(self.path)), 1)
+        self.assertEqual(yt_summary.send_alerts(self.path, channels=self.channels), [])
+        # Two channels now bullish against one bearish: the direction flipped, so it alerts again.
+        yt_summary.save(self.path, "macro-new", "ok", outlook(("SPX", "bullish")), model="m")
+        self.assertEqual([a["direction"] for a in yt_summary.alignment(self.path)], ["bullish"])
+        self.assertEqual(len(yt_summary.send_alerts(self.path, channels=self.channels)), 1)
+
+    def test_old_videos_fall_out_of_the_window(self):
+        yt_summary.save(self.path, "t-new", "ok", outlook(("SPY", "bearish")), model="m")
+        yt_summary.save(self.path, "macro-new", "ok", outlook(("SPY", "bearish")), model="m")
+        self.assertEqual(len(yt_summary.alignment(self.path)), 1)
+        self.assertEqual(yt_summary.alignment(self.path, hours=30), [])  # macro-new is 2 days old
 
 
 class PageTests(YouTubeDb):

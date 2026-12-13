@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -255,8 +256,16 @@ def video_details(ids: list[str], get: Callable[[str, dict[str, Any]], dict[str,
     return rows
 
 
-_FEEDS = requests.Session()  # one kept-alive connection for hundreds of feeds, not a new handshake each
-_FEEDS.headers["User-Agent"] = "Mozilla/5.0"
+_FEEDS_LOCAL = threading.local()  # feeds are fetched from several threads; a Session isn't thread-safe
+
+
+def _feeds_session() -> requests.Session:
+    """This thread's kept-alive connection for hundreds of feeds, not a new handshake each."""
+    session = getattr(_FEEDS_LOCAL, "session", None)
+    if session is None:
+        session = _FEEDS_LOCAL.session = requests.Session()
+        session.headers["User-Agent"] = "Mozilla/5.0"
+    return session
 
 
 def _feed_text(url: str, *, tries: int = 3, pause: Callable[[float], None] | None = None) -> str:
@@ -265,7 +274,7 @@ def _feed_text(url: str, *, tries: int = 3, pause: Callable[[float], None] | Non
 
     for attempt in range(tries):
         try:
-            response = _FEEDS.get(url, timeout=20)
+            response = _feeds_session().get(url, timeout=20)
             response.raise_for_status()
             return response.text
         except (requests.ConnectionError, requests.Timeout):
