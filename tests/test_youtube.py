@@ -350,9 +350,53 @@ class SummaryTests(YouTubeDb):
         self.assertEqual(len(asked), 2)
 
     def test_lessons_are_summarized_but_do_not_vote(self):
-        yt_summary.save(self.path, "t-new", "ok", outlook(("ES", "none"), kind="lesson"), model="m")
+        # Even if the model puts a direction on a lesson takeaway, non-outlook kinds must not vote.
+        yt_summary.save(self.path, "t-new", "ok", outlook(("ES", "bullish"), kind="lesson"), model="m")
+        yt_summary.save(self.path, "macro-new", "ok", outlook(("ES", "bullish"), kind="lesson"), model="m")
         self.assertEqual(yt_summary.load(self.path, ["t-new"])["t-new"]["kind"], "lesson")
         self.assertEqual(yt_summary.alignment(self.path), [])
+
+    def test_transient_transcript_error_does_not_abort_and_retries_later(self):
+        calls = []
+
+        def flaky(video_id):
+            calls.append(video_id)
+            if video_id == "t-new" and calls.count("t-new") == 1:
+                raise ConnectionError("reset by peer")
+            return [(0.0, "market update")]
+
+        t0 = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+        picks = [
+            {"video_id": "t-new", "published_at": "2026-12-12T11:30:00Z"},
+            {"video_id": "macro-new", "published_at": "2026-12-10T11:30:00Z"},
+        ]
+        counts = yt_summary.summarize_picks(self.path, picks, transcript=flaky, ask=lambda m, t: outlook(), now=t0)
+        self.assertEqual(counts, {"ok": 1, "no_transcript": 0, "error": 1, "left": 0})
+        # Immediately after: error is inside the 1h cooldown, so nothing retries yet.
+        self.assertEqual(
+            yt_summary.summarize_picks(self.path, picks, transcript=flaky, ask=lambda m, t: outlook(),
+                                       now=t0 + timedelta(minutes=10)),
+            {"ok": 0, "no_transcript": 0, "error": 0, "left": 0},
+        )
+        # After 2 hours: the failed video is retried and succeeds.
+        retry = yt_summary.summarize_picks(
+            self.path, picks, transcript=flaky, ask=lambda m, t: outlook(), now=t0 + timedelta(hours=2)
+        )
+        self.assertEqual(retry["ok"], 1)
+        self.assertEqual(yt_summary.load(self.path, ["t-new"])["t-new"]["status"], "ok")
+
+    def test_recent_no_transcript_retries_once_captions_arrive(self):
+        t0 = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+        pick = [{"video_id": "t-new", "published_at": "2026-12-12T11:30:00Z"}]
+        yt_summary.summarize_picks(self.path, pick, transcript=lambda _v: None, ask=lambda m, t: outlook(), now=t0)
+        self.assertEqual(yt_summary.load(self.path, ["t-new"])["t-new"]["status"], "no_transcript")
+        # 45 minutes later (within 6h of publish and >= 30m after first attempt): captions are ready.
+        retried = yt_summary.summarize_picks(
+            self.path, pick, transcript=lambda _v: [(0.0, "captions ready")], ask=lambda m, t: outlook(),
+            now=t0 + timedelta(minutes=45),
+        )
+        self.assertEqual(retried["ok"], 1)
+        self.assertEqual(yt_summary.load(self.path, ["t-new"])["t-new"]["status"], "ok")
 
     def test_a_blocked_ip_stops_the_run(self):
         def blocked(_video_id):
@@ -388,6 +432,7 @@ class SummaryTests(YouTubeDb):
         yt_summary.save(self.path, "macro-new", "ok", outlook(("SPY", "bearish")), model="m")
         self.assertEqual(len(yt_summary.alignment(self.path)), 1)
         self.assertEqual(yt_summary.alignment(self.path, hours=30), [])  # macro-new is 2 days old
+        self.assertEqual(yt_summary.alignment(self.path, hours=0), [])  # explicit 0 hours does not fall back to default
 
 
 class PageTests(YouTubeDb):
@@ -413,7 +458,7 @@ class PageTests(YouTubeDb):
             self.assertEqual(len(at.exception), 0, at.exception)
             self.assertTrue(any("SPX options order flow today" in m.value for m in at.markdown))
             self.assertEqual(at.button(key="yt_add").label, "Add another account")
-            at.button(key="yt_yes_0").click().run(timeout=30)
+            at.button(key="yt_yes_t-new").click().run(timeout=30)
             # A good pick leaves the recommendations but stays under 👍 Good picks, where it can be removed.
             self.assertIn("Good picks (1)", at.tabs[1].label)
             self.assertTrue(any("SPX options order flow today" in m.value for m in at.tabs[1].markdown))

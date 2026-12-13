@@ -167,14 +167,17 @@ def sync_uploads(
             return channel, None, f"feed {channel}: {type(error).__name__}"
 
     # No writes during the crawl: an open write would lock the database for the whole of it.
-    with ThreadPoolExecutor(max_workers=max(1, int(workers or settings.youtube()["feed_workers"]))) as pool:
-        for channel, entries, problem in pool.map(read, channels):  # results in channel order
-            if entries is None:
-                problems.append(problem or f"feed {channel}")
-                continue
-            fresh += [(e["video_id"], e["channel_id"]) for e in entries if e["video_id"] not in known]
-            known.update(e["video_id"] for e in entries)
-            checked.append((stamp, channel))
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, int(workers or settings.youtube()["feed_workers"]))) as pool:
+            for channel, entries, problem in pool.map(read, channels):  # results in channel order
+                if entries is None:
+                    problems.append(problem or f"feed {channel}")
+                    continue
+                fresh += [(e["video_id"], e["channel_id"]) for e in entries if e["video_id"] not in known]
+                known.update(e["video_id"] for e in entries)
+                checked.append((stamp, channel))
+    finally:
+        yt_client.close_feed_sessions()
     db.executemany("UPDATE yt_channels SET checked_at = ? WHERE channel_id = ?", checked)
     db.commit()
     if fresh:

@@ -175,12 +175,26 @@ def transcript_text(snippets: list[tuple[float, str]], *, every: float = 20.0, m
     return "\n".join(lines)
 
 
-def ask_gemini(model: str, text: str) -> Summary:
+_GEMINI_CLIENT: tuple[str, Any] | None = None
+
+
+def _gemini() -> Any:
+    """Reuse one Gemini client across a batch of summaries (rebuilt if GEMINI_API_KEY changes)."""
+    global _GEMINI_CLIENT
+    import os
     from google import genai
     from google.genai import types
 
-    client = genai.Client(http_options=types.HttpOptions(timeout=180_000))  # reads GEMINI_API_KEY
-    response = client.models.generate_content(
+    key = os.getenv("GEMINI_API_KEY", "")
+    if _GEMINI_CLIENT is None or _GEMINI_CLIENT[0] != key:
+        _GEMINI_CLIENT = (key, genai.Client(http_options=types.HttpOptions(timeout=180_000)))
+    return _GEMINI_CLIENT[1]
+
+
+def ask_gemini(model: str, text: str) -> Summary:
+    from google.genai import types
+
+    response = _gemini().models.generate_content(
         model=model, contents=text,
         config=types.GenerateContentConfig(system_instruction=PROMPT, response_mime_type="application/json",
                                            response_schema=Summary, temperature=0.2),
@@ -197,6 +211,7 @@ def summarize_video(
     path: Path, video_id: str, *,
     transcript: Callable[[str], list[tuple[float, str]] | None] = fetch_transcript,
     ask: Callable[[str, str], Summary] = ask_gemini,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Summarize one video (transcript, then Gemini), save it, and return it as `load` would."""
     model = settings.youtube()["summary_model"]
@@ -204,26 +219,34 @@ def summarize_video(
         ensure_schema(db)
         row = db.execute("SELECT title, channel_title FROM yt_videos WHERE video_id = ?", (video_id,)).fetchone()
     title, channel = row or ("", "")
-    snippets = transcript(video_id)  # TranscriptBlocked propagates: the caller stops the run
     status, summary, problem = "no_transcript", None, None
+    try:
+        snippets = transcript(video_id)  # TranscriptBlocked propagates: the caller stops the run
+    except TranscriptBlocked:
+        raise
+    except Exception as error:  # noqa: BLE001 - transient transcript/network failure on one video
+        snippets = None
+        status, problem = "error", f"{type(error).__name__}: {error}"[:300]
     if snippets:
         try:
             summary = ask(model, f"Title: {title}\nChannel: {channel}\n\n{transcript_text(snippets)}")
             status = "ok"
         except Exception as error:  # noqa: BLE001 - recorded; one bad answer must not stop the rest
             status, problem = "error", f"{type(error).__name__}: {error}"[:300]
-    save(path, video_id, status, summary, model=model, error=problem)
+    save(path, video_id, status, summary, model=model, error=problem, now=now)
     return load(path, [video_id]).get(video_id, {"status": status, "error": problem})
 
 
 def save(path: Path, video_id: str, status: str, summary: Summary | None, *, model: str,
-         error: str | None = None) -> None:
+         error: str | None = None, now: datetime | None = None) -> None:
     takeaways = summary.takeaways if summary else []
     views = {}
-    for item in takeaways:
-        symbol = normalize_symbol(item.symbol, item.instrument)
-        if symbol and item.direction in ("bullish", "bearish"):
-            views.setdefault(symbol, item.direction)  # the first (most important) takeaway wins
+    if summary and summary.kind == "outlook":
+        for item in takeaways:
+            symbol = normalize_symbol(item.symbol, item.instrument)
+            if symbol and item.direction in ("bullish", "bearish"):
+                views.setdefault(symbol, item.direction)  # the first (most important) takeaway wins
+    stamp = now.isoformat(timespec="seconds") if now is not None else medallion.utc_now()
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         db.execute(
@@ -231,7 +254,7 @@ def save(path: Path, video_id: str, status: str, summary: Summary | None, *, mod
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (video_id, status, summary.kind if summary else None, summary.overview if summary else None,
              json.dumps([t.model_dump() for t in takeaways]), summary.promo if summary else None,
-             model, error, medallion.utc_now()))
+             model, error, stamp))
         db.execute("DELETE FROM yt_views WHERE video_id = ?", (video_id,))
         db.executemany("INSERT INTO yt_views(video_id, symbol, direction) VALUES (?, ?, ?)",
                        [(video_id, s, d) for s, d in views.items()])
@@ -245,15 +268,15 @@ def load(path: Path, video_ids: list[str]) -> dict[str, dict[str, Any]]:
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         marks = ", ".join("?" * len(video_ids))
-        rows = db.execute(f"SELECT video_id, status, kind, overview, takeaways, promo, error FROM yt_summaries "
+        rows = db.execute(f"SELECT video_id, status, kind, overview, takeaways, promo, error, at FROM yt_summaries "
                           f"WHERE video_id IN ({marks})", video_ids).fetchall()
     out = {}
-    for vid, status, kind, overview, takeaways, promo, error in rows:
+    for vid, status, kind, overview, takeaways, promo, error, at in rows:
         items = json.loads(takeaways or "[]")
         for item in items:
             item["symbol"] = normalize_symbol(item.get("symbol", ""), item.get("instrument", ""))
         out[vid] = {"status": status, "kind": kind, "overview": overview, "takeaways": items,
-                    "promo": promo, "error": error}
+                    "promo": promo, "error": error, "at": at}
     return out
 
 
@@ -266,6 +289,33 @@ def made_today(path: Path, *, now: datetime | None = None) -> int:
                           (since,)).fetchone()[0]
 
 
+def _parse_utc(stamp: str | None) -> datetime | None:
+    if not stamp:
+        return None
+    try:
+        dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _needs_summary(pick: dict[str, Any], existing: dict[str, Any] | None, moment: datetime) -> bool:
+    if existing is None:
+        return True
+    status = existing.get("status")
+    tried_at = _parse_utc(existing.get("at"))
+    if status == "error":
+        return tried_at is None or (moment - tried_at) >= timedelta(hours=1)
+    if status == "no_transcript":
+        published = _parse_utc(pick.get("published_at"))
+        return (
+            published is not None
+            and (moment - published) <= timedelta(hours=6)
+            and (tried_at is None or (moment - tried_at) >= timedelta(minutes=30))
+        )
+    return False
+
+
 def summarize_picks(
     path: Path, picks: list[dict[str, Any]], *, log: Callable[[str], None] = lambda _m: None,
     transcript: Callable[[str], list[tuple[float, str]] | None] = fetch_transcript,
@@ -273,16 +323,17 @@ def summarize_picks(
 ) -> dict[str, int]:
     """Summarize the picks that have no summary yet (in list order), within the daily cap."""
     cfg = settings.youtube()
-    room = max(0, int(cfg["summaries_per_day"]) - made_today(path, now=now))
+    moment = now or datetime.now(timezone.utc)
+    room = max(0, int(cfg["summaries_per_day"]) - made_today(path, now=moment))
     done = load(path, [p["video_id"] for p in picks])
-    todo = [p["video_id"] for p in picks if p["video_id"] not in done]
+    todo = [p["video_id"] for p in picks if _needs_summary(p, done.get(p["video_id"]), moment)]
     counts = {"ok": 0, "no_transcript": 0, "error": 0, "left": 0}
     for index, video_id in enumerate(todo):
         if room <= 0:
             counts["left"] = len(todo) - index
             break
         try:
-            result = summarize_video(path, video_id, transcript=transcript, ask=ask)
+            result = summarize_video(path, video_id, transcript=transcript, ask=ask, now=moment)
         except TranscriptBlocked as blocked:
             log(str(blocked))
             counts["left"] = len(todo) - index
@@ -303,7 +354,7 @@ def alignment(path: Path, *, now: datetime | None = None, hours: float | None = 
 
     Each: symbol, name, direction, channels (agreeing), against (channels on the other side), videos."""
     cfg = settings.youtube()
-    window = float(hours or cfg["align_hours"])
+    window = float(cfg["align_hours"] if hours is None else hours)
     since = ((now or datetime.now(timezone.utc)) - timedelta(hours=window)).isoformat(timespec="seconds")
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
