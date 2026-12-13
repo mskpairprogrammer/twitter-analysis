@@ -38,6 +38,7 @@ from zoneinfo import ZoneInfo
 from trade_ideas.combined import alerts
 from trade_ideas.youtube import yt_client
 from trade_ideas.youtube import yt_store
+from trade_ideas.youtube import yt_summary
 from trade_ideas.youtube import yt_taste
 from trade_ideas.combined import combined_rankings
 from trade_ideas.core import date_window
@@ -402,8 +403,10 @@ def run_youtube(
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     sync: Callable[..., dict[str, Any]] = yt_store.sync,
     train: Callable[[Path], dict[str, Any]] = yt_taste.train,
+    summarize: Callable[[Path], str] = yt_summary.run,
 ) -> str:
-    """Sync YouTube likes and subscription uploads (at most every `[youtube] sync_interval_minutes`), then retrain."""
+    """Sync YouTube likes and subscription uploads (at most every `[youtube] sync_interval_minutes`), retrain,
+    then summarize the new picks and alert when channels agree on a direction."""
     cfg = settings.youtube()
     if not cfg["enabled"]:
         raise Skipped("YouTube is turned off in config.toml")
@@ -429,6 +432,10 @@ def run_youtube(
             notes.append(f"model retrained on {metrics['positives']} liked videos")
         except ValueError as reason:
             notes.append(f"not trained: {reason}")
+    try:
+        notes += [note for note in [summarize(path)] if note]
+    except Exception as error:  # noqa: BLE001 - summaries are extra: a failure must not fail the sync step
+        notes.append(f"summaries failed ({type(error).__name__}: {error})"[:200])
     return ", ".join(notes + ([yt_store.summarize(result["problems"])] if result["problems"] else []))
 
 

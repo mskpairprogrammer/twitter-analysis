@@ -17,6 +17,7 @@ from trade_ideas.core import medallion
 from trade_ideas.core import settings
 from trade_ideas.youtube import yt_client
 from trade_ideas.youtube import yt_store
+from trade_ideas.youtube import yt_summary
 from trade_ideas.youtube import yt_taste
 
 SETUP = """
@@ -185,6 +186,81 @@ def status_section(path: Path) -> dict | None:
     return metrics
 
 
+ARROWS = {"bullish": "🔺", "bearish": "🔻", "neutral": "➖"}
+
+
+def _clock(seconds: int) -> str:
+    hours, rest = divmod(max(int(seconds or 0), 0), 3600)
+    return f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if hours else f"{rest // 60}:{rest % 60:02d}"
+
+
+def _tags(summary: dict) -> str:
+    """S&P 500 🔺 · NVDA 🔻 ...: the instruments the video takes a side on."""
+    seen, parts = set(), []
+    for item in summary.get("takeaways") or []:
+        arrow = ARROWS.get(item.get("direction", ""))
+        label = yt_summary.NAMES.get(item.get("symbol", ""), item.get("symbol") or "")
+        if arrow and label and label not in seen:
+            seen.add(label)
+            parts.append(f"{label} {arrow}")
+    return " · ".join(parts)
+
+
+def summary_block(container, path: Path, item: dict, summary: dict | None, key: str) -> None:
+    """Direction tags and an expandable Overview + Key takeaways (with timestamp links), or a Summarize button."""
+    if summary and summary["status"] == "ok":
+        line = _tags(summary)
+        if summary.get("promo"):
+            line += (" · " if line else "") + f"*promo: {summary['promo']}*"
+        if line:
+            container.markdown(line)
+        with container.expander("Summary", expanded=False):
+            st.markdown(f"**Overview:** {summary['overview']}")
+            if summary["takeaways"]:
+                st.markdown("**Key takeaways:**")
+            for point in summary["takeaways"]:
+                direction = point.get("direction")
+                view = f" ({direction})" if direction in ("bullish", "bearish", "neutral") else ""
+                start, end = int(point.get("start_s") or 0), int(point.get("end_s") or 0)
+                stamp = (f" [{_clock(start)}–{_clock(end)}]({item['url']}&t={start}s)" if end > start
+                         else f" [{_clock(start)}]({item['url']}&t={start}s)")
+                st.markdown(f"- **{point['instrument']}{view}:** {point['text']}{stamp}")
+        return
+    if summary and summary["status"] == "no_transcript":
+        container.caption("No captions, so no summary.")
+        return
+    if summary and summary["status"] == "error":
+        container.caption(f"Summary failed: {summary.get('error') or 'unknown error'}")
+    if container.button("📝 Summarize", key=f"yt_sum_{key}",
+                        help="Read the captions and summarize them with Gemini (the transcript is sent to Google)."):
+        with st.spinner("Reading the transcript and summarizing..."):
+            try:
+                yt_summary.summarize_video(path, item["video_id"])
+            except yt_summary.TranscriptBlocked as blocked:
+                st.warning(str(blocked).capitalize() + ". Try again later.")
+                return
+        st.rerun()
+
+
+def alignment_section(path: Path) -> None:
+    """Instruments where at least two channels take the same side in the alignment window."""
+    cfg = settings.youtube()
+    found = yt_summary.alignment(path)
+    hours = int(cfg["align_hours"])
+    if not found:
+        st.caption(f"Channels in agreement: none in the last {hours} hours. It needs summarized videos from "
+                   f"at least {cfg['align_min_channels']} channels taking the same side on one instrument.")
+        return
+    with st.expander(f"🤝 Channels in agreement (last {hours} hours): "
+                     + ", ".join(f"{a['name']} {ARROWS[a['direction']]}" for a in found), expanded=True):
+        for item in found:
+            against = f", {len(item['against'])} disagree ({', '.join(item['against'])})" if item["against"] else ""
+            st.markdown(f"**{item['name']} {item['direction']} {ARROWS[item['direction']]}**: "
+                        f"{len(item['channels'])} channels{against}")
+            for video in item["videos"]:
+                st.markdown(f"- [{video['title']}]({video['url']}) · {video['channel']} · {_when(video['published_at'])}")
+
+
 def marked_card(path: Path, item: dict, verdict: str) -> None:
     with st.container(border=True):
         pic, body = st.columns([1, 5])
@@ -200,7 +276,7 @@ def marked_card(path: Path, item: dict, verdict: str) -> None:
             st.rerun()
 
 
-def video_card(path: Path, item: dict, index: int) -> None:
+def video_card(path: Path, item: dict, index: int, summary: dict | None = None) -> None:
     with st.container(border=True):
         pic, body = st.columns([1, 3])
         if item.get("thumbnail"):
@@ -211,6 +287,8 @@ def video_card(path: Path, item: dict, index: int) -> None:
             f"match {item['score']:.0%}", "⭐ favorite channel" if item.get("favorite") else "") if part))
         if item.get("reasons"):
             body.caption("Because: " + ", ".join(item["reasons"]))
+        if settings.youtube()["summaries"]:
+            summary_block(body, path, item, summary, str(index))
         yes, no, _ = body.columns([1, 1, 2])
         if yes.button("👍 Good pick", key=f"yt_yes_{index}", help="Learn from it as a like."):
             yt_taste.mark(path, item["video_id"], "liked")
@@ -246,10 +324,13 @@ def main() -> None:
         days = left.slider("Uploaded in the last (days)", 1, 30, int(cfg["lookback_days"]), key="yt_days")
         top = right.number_input("Show", 5, 100, int(cfg["top_n"]), step=5, key="yt_top")
         picks = _suggestions(str(path), int(days), int(top), _version(path))
+        if cfg["summaries"]:
+            alignment_section(path)
         if not picks:
             st.info("No new uploads in that window that you haven't liked or dismissed.")
+        summaries = yt_summary.load(path, [p["video_id"] for p in picks]) if cfg["summaries"] else {}
         for index, item in enumerate(picks):
-            video_card(path, item, index)
+            video_card(path, item, index, summaries.get(item["video_id"]) if cfg["summaries"] else None)
     with saved:
         st.caption("Videos you marked 👍 Good pick, newest first. They teach the model as likes.")
         if not good:

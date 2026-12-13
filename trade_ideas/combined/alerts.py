@@ -199,6 +199,14 @@ def ntfy(title: str, body: str) -> bool:
     return response.status_code < 300
 
 
+def delivery_channels() -> dict[str, Callable[[str, str], bool]]:
+    """The configured ways to deliver an alert: Windows toast (if on), email and ntfy (if set in .env)."""
+    channels: dict[str, Callable[[str, str], bool]] = {"email": email, "ntfy": ntfy}
+    if settings.alerts()["windows_toast"]:
+        channels = {"toast": windows_toast, **channels}
+    return channels
+
+
 def send(path: Path, *, ev: evidence.Evidence | None = None,
          channels: dict[str, Callable[[str, str], bool]] | None = None) -> list[str]:
     """Find new alert-worthy ideas, deliver them, and record them so they never repeat."""
@@ -209,9 +217,7 @@ def send(path: Path, *, ev: evidence.Evidence | None = None,
     if frame.empty:
         return []
     if channels is None:
-        channels = {"email": email, "ntfy": ntfy}
-        if cfg["windows_toast"]:
-            channels = {"toast": windows_toast, **channels}
+        channels = delivery_channels()
     messages = [message_for(r) for r in frame.itertuples(index=False)]
     title = f"{len(messages)} strong setup{'s' if len(messages) > 1 else ''} not yet triggered"
     body = "\n".join(messages)

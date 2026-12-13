@@ -16,9 +16,10 @@ import argparse
 import json
 import os
 import sys
-import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -147,26 +148,33 @@ def sync_subscriptions(db, account: str, get: Callable[..., dict[str, Any]]) -> 
 
 def sync_uploads(
     db, get: Callable[..., dict[str, Any]], *, feed: Callable[[str], list[dict[str, Any]]] = yt_client.channel_feed,
-    pause: Callable[[float], None] = time.sleep,
+    workers: int | None = None,
 ) -> tuple[int, list[str]]:
-    """New uploads from every channel any account subscribes to (RSS), with full details; (new, problems)."""
+    """New uploads from every channel any account subscribes to (RSS), with full details; (new, problems).
+
+    Feeds are fetched `workers` at a time (config feed_workers): a public feed costs no quota."""
     channels = [c for (c,) in db.execute("SELECT DISTINCT channel_id FROM yt_channels WHERE subscribed = 1")]
     known = {v for (v,) in db.execute("SELECT video_id FROM yt_feed")}
     stamp = medallion.utc_now()
     fresh: list[tuple[str, str]] = []
     problems: list[str] = []
     checked: list[tuple[str, str]] = []
-    # No writes inside this loop: an open write would lock the database for the whole (minutes-long) crawl.
-    for channel in channels:
+
+    def read(channel: str) -> tuple[str, list[dict[str, Any]] | None, str | None]:
         try:
-            entries = feed(channel)
+            return channel, feed(channel), None
         except Exception as error:  # noqa: BLE001 - one dead feed must not stop the rest
-            problems.append(f"feed {channel}: {type(error).__name__}")
-            continue
-        fresh += [(e["video_id"], e["channel_id"]) for e in entries if e["video_id"] not in known]
-        known.update(e["video_id"] for e in entries)
-        checked.append((stamp, channel))
-        pause(0.2)
+            return channel, None, f"feed {channel}: {type(error).__name__}"
+
+    # No writes during the crawl: an open write would lock the database for the whole of it.
+    with ThreadPoolExecutor(max_workers=max(1, int(workers or settings.youtube()["feed_workers"]))) as pool:
+        for channel, entries, problem in pool.map(read, channels):  # results in channel order
+            if entries is None:
+                problems.append(problem or f"feed {channel}")
+                continue
+            fresh += [(e["video_id"], e["channel_id"]) for e in entries if e["video_id"] not in known]
+            known.update(e["video_id"] for e in entries)
+            checked.append((stamp, channel))
     db.executemany("UPDATE yt_channels SET checked_at = ? WHERE channel_id = ?", checked)
     db.commit()
     if fresh:
@@ -209,14 +217,19 @@ def video_text(title: str, channel: str, description: str, tags: str | None) -> 
 
 
 def classify(db, *, limit: int | None = None, ask: Callable[[str, str], bool] = ask_markets,
-             model: str | None = None) -> tuple[int, int]:
-    """Tag unclassified subscription uploads as markets or not, newest first; (tagged, failed)."""
+             model: str | None = None, now: datetime | None = None) -> tuple[int, int]:
+    """Tag unclassified recent subscription uploads as markets or not, newest first; (tagged, failed)."""
     model = model or extractors.resolve_settings("ollama")[1]
-    cap = int(limit if limit is not None else settings.youtube()["classify_per_run"])
+    cfg = settings.youtube()
+    cap = int(limit if limit is not None else cfg["classify_per_run"])
+    # Only uploads recent enough to be suggested: older ones are never shown, so tagging them is wasted time.
+    days = max(int(cfg["classify_days"]), int(cfg["lookback_days"]))
+    since = ((now or datetime.now(timezone.utc)) - timedelta(days=days)).isoformat(timespec="seconds")
     rows = db.execute(
         "SELECT v.video_id, v.title, v.channel_title, v.description, v.tags FROM yt_feed f "
         "JOIN yt_videos v USING (video_id) LEFT JOIN yt_markets m USING (video_id) "
-        "WHERE m.video_id IS NULL ORDER BY v.published_at DESC LIMIT ?", (cap,)).fetchall()
+        "WHERE m.video_id IS NULL AND v.published_at >= ? ORDER BY v.published_at DESC LIMIT ?",
+        (since, cap)).fetchall()
     done = failed = 0
     for video_id, title, channel, description, tags in rows:
         try:

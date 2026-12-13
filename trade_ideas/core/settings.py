@@ -308,6 +308,15 @@ YOUTUBE_DEFAULTS: dict[str, Any] = {
     "min_likes": 20,
     "holdout_fraction": 0.25,
     "classify_per_run": 1000,
+    "classify_days": 7,
+    "feed_workers": 8,
+    "summaries": True,
+    "summary_model": "gemini-3.5-flash-lite",
+    "summaries_per_day": 100,
+    "align_alerts": True,
+    "align_hours": 48,
+    "align_min_channels": 2,
+    "align_agreement": 0.66,
     "sync_window": [],
 }
 
