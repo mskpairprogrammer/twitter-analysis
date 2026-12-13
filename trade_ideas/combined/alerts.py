@@ -10,6 +10,10 @@ An idea alerts once (keyed by source and post id) when all of these hold:
 * it has no serious safety flag (penny stock, thin volume, earnings soon, stale, hype);
 * the price is still at or before the entry ("At entry" or "Waiting").
 
+Confluence alerts: a market where X, Stocktwits and YouTube all lean the same way over the last
+`confluence_days` (the Confluence page's "All 3 sources agree"). Each repeats only if the direction flips
+or `confluence_days` have passed.
+
 Delivery: a Windows toast on this PC (no data leaves it), plus optional email (SMTP settings in .env)
 and optional phone push via ntfy.sh (ALERT_NTFY_TOPIC in .env), which do send the alert text out.
 """
@@ -20,6 +24,7 @@ import os
 import smtplib
 import subprocess
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Callable
@@ -32,10 +37,19 @@ from trade_ideas.edge import evidence
 from trade_ideas.core import market_data
 from trade_ideas.core import medallion
 from trade_ideas.edge import safety
+from trade_ideas.edge import scorecard
 from trade_ideas.core import settings
 from trade_ideas.edge import setups
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS confluence_alerts (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    market    TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    message   TEXT NOT NULL,
+    channels  TEXT,
+    at        TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS idea_alerts (
     source     TEXT NOT NULL,
     message_id TEXT NOT NULL,
@@ -50,7 +64,8 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def ensure_schema(database) -> None:
-    if database.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='idea_alerts'").fetchone():
+    if database.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                        "AND name IN ('idea_alerts','confluence_alerts')").fetchone()[0] == 2:
         return
     database.executescript(_SCHEMA)
     database.commit()
@@ -229,6 +244,48 @@ def send(path: Path, *, ev: evidence.Evidence | None = None,
             [(r.source, str(r.message_id), medallion.utc_now(), r.symbol, m, ",".join(delivered))
              for r, m in zip(frame.itertuples(index=False), messages)],
         )
+        db.commit()
+    return messages
+
+
+def confluence_message(row: Any) -> str:
+    return (f"{row.ticker} {row.consensus.lower()}: all 3 sources agree (X {row.x_net:+d}, Stocktwits "
+            f"{row.st_net:+d}, YouTube {row.yt_net:+d}; {row.authors} authors)")
+
+
+def send_confluence(path: Path, *, channels: dict[str, Callable[[str, str], bool]] | None = None,
+                    now: datetime | None = None,
+                    dossier: Callable[..., pd.DataFrame] = scorecard.load_dossier) -> list[str]:
+    """Alert on markets where X, Stocktwits and YouTube all lean the same way, once per direction and window."""
+    cfg = settings.alerts()
+    if not (cfg["enabled"] and cfg["confluence"]):
+        return []
+    days = max(int(cfg["confluence_days"]), 1)
+    moment = now or datetime.now(timezone.utc)
+    frame = dossier(path, days=days, as_of=moment.astimezone(medallion.market_tz()).date())
+    agreed = frame[frame["sources_agree"] == 3] if not frame.empty else frame
+    since = (moment - timedelta(days=days)).isoformat(timespec="seconds")
+    fresh = []
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        for row in agreed.itertuples(index=False):
+            last = db.execute("SELECT direction, at FROM confluence_alerts WHERE market = ? ORDER BY id DESC LIMIT 1",
+                              (row.ticker,)).fetchone()
+            if last and last[0] == row.consensus and last[1] >= since:
+                continue
+            fresh.append(row)
+    if not fresh:
+        return []
+    if channels is None:
+        channels = delivery_channels()
+    messages = [confluence_message(row) for row in fresh]
+    title = "All 3 sources agree: " + ", ".join(f"{r.ticker} {r.consensus.lower()}" for r in fresh)
+    delivered = [name for name, deliver in channels.items() if deliver(title[:120], "\n".join(messages))]
+    with closing(medallion.connect(path)) as db:
+        db.executemany(
+            "INSERT INTO confluence_alerts (market, direction, message, channels, at) VALUES (?, ?, ?, ?, ?)",
+            [(r.ticker, r.consensus, m, ",".join(delivered), moment.isoformat(timespec="seconds"))
+             for r, m in zip(fresh, messages)])
         db.commit()
     return messages
 

@@ -168,6 +168,9 @@ def ensure_ollama(
 # ------------------------------------------------------------------ X scrape
 
 
+X_INTERVAL_SLACK = timedelta(minutes=5)
+
+
 def _last_x_run(path: Path) -> dict[str, Any] | None:
     with closing(medallion.connect(path)) as db:
         medallion.init_schema(db)
@@ -200,7 +203,9 @@ def run_x_scrape(
         started = datetime.fromisoformat(last["started_at"])
         if started.tzinfo is None:
             started = started.replace(tzinfo=timezone.utc)
-        if now() - started < min_gap:
+        # A few minutes' slack: the scheduled run lands just short of the gap after an hourly or 15-minute
+        # cadence, and skipping it would stretch a 2-hour gap to 3 hours.
+        if now() - started < min_gap - X_INTERVAL_SLACK:
             raise Skipped(f"last X scrape was under {int(cfg[gap_key])} min ago")
 
     timeout_s = int(cfg["step_timeout_minutes"]) * 60
@@ -368,9 +373,9 @@ def run_likes(
     if taste.needs_training(path, now=moment):
         try:
             metrics = train(path)
-            lift = metrics.get("lift_at_10")
+            top_k, _, lift = taste.top_summary(metrics)
             notes.append(f"model retrained on {metrics['positives']} likes"
-                         + (f", top-10 {lift:.1f}x better than chance" if lift else ""))
+                         + (f", top-{top_k} {lift:.1f}x better than chance" if lift else ""))
         except ValueError as reason:
             notes.append(f"not trained: {reason}")
     stored = taste_edge.result(path)
@@ -443,7 +448,12 @@ def run_alerts(path: Path) -> str:
     if not settings.alerts()["enabled"]:
         raise Skipped("alerts are turned off ([alerts] enabled)")
     sent = alerts.send(path)
-    return f"{len(sent)} new alert{'s' if len(sent) != 1 else ''}" + (f": {sent[0]}" if sent else "")
+    note = f"{len(sent)} new alert{'s' if len(sent) != 1 else ''}" + (f": {sent[0]}" if sent else "")
+    try:
+        agreed = alerts.send_confluence(path)
+    except Exception as error:  # noqa: BLE001 - confluence alerts are extra: they must not fail the idea alerts
+        return note + f", confluence alerts failed ({type(error).__name__}: {error})"[:200]
+    return note + (f", {len(agreed)} confluence alert{'s' if len(agreed) != 1 else ''}: {agreed[0]}" if agreed else "")
 
 
 # ------------------------------------------------------------------ the pipeline

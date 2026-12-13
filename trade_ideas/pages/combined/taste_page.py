@@ -90,10 +90,11 @@ def status_section(path: Path) -> dict | None:
         if last:
             col.caption(("✅" if last["status"] == "ok" else "⚠️") + f" collected {_when(last['at'])}"
                         + (f" — {last['detail']}" if last["status"] != "ok" else f", +{last['new_posts']}"))
-    if metrics and metrics.get("precision_at_10") is not None:
-        cols[2].metric("Top-10 hit rate", f"{metrics['precision_at_10']:.0%}",
-                       f"{metrics['lift_at_10']:.1f}x chance" if metrics.get("lift_at_10") else None,
-                       help="On posts the model never saw (the newest 25% of your likes and feed): of its 10 "
+    top_k, hit_rate, lift = taste.top_summary(metrics)
+    if metrics and hit_rate is not None:
+        cols[2].metric(f"Top-{top_k} hit rate", f"{hit_rate:.0%}",
+                       f"{lift:.1f}x chance" if lift else None,
+                       help=f"On posts the model never saw (the newest 25% of your likes and feed): of its {top_k} "
                             "top picks, how many you had actually liked. Chance is the share of posts you like: "
                             f"{metrics['base_rate']:.0%}.")
         cols[3].metric("Ranking quality (AUC)", f"{metrics['auc']:.2f}",
@@ -281,7 +282,7 @@ def main() -> None:
         st.info(f"No model yet. Click **Collect my likes**: it needs at least {settings.taste()['min_likes']} "
                 "liked posts and some synced or scraped feed posts to compare them with.")
         return
-    if metrics.get("lift_at_10") is not None and metrics["lift_at_10"] < 1.5:
+    if (lift := taste.top_summary(metrics)[2]) is not None and lift < 1.5:
         st.warning("On held-back posts the model barely beats chance, so treat these picks as a weak hint. "
                    "More likes (and 👍 / 👎 here) improve it.")
     trained = metrics.get("sources") or list(likes.SOURCES)

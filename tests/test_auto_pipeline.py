@@ -165,6 +165,18 @@ class XScrapeTests(TempDb):
         with self.assertRaises(auto_pipeline.Skipped):  # 45 min < 120 min off-hours gap
             auto_pipeline.run_x_scrape(self.path, cfg(), runner=MagicMock(), now=lambda: evening)
 
+    def test_a_run_just_short_of_the_gap_still_scrapes(self):
+        # Hourly runs land a few seconds before the 2-hour gap is up; without slack X would wait 3 hours.
+        evening = datetime(2026, 12, 8, 23, 0, tzinfo=timezone.utc)  # Tue 18:00 New York
+        self.add_run((evening - timedelta(minutes=118)).isoformat())
+
+        def runner(command, **kwargs):
+            self.add_run(evening.isoformat(), posts=4, tips=1)
+            return subprocess.CompletedProcess(command, 0)
+
+        self.assertEqual(auto_pipeline.run_x_scrape(self.path, cfg(), runner=runner, now=lambda: evening),
+                         "4 new posts, 1 tips")
+
     def test_scheduled_runs_are_due_every_time_in_market_hours_only(self):
         market = datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc)
         evening = datetime(2026, 12, 8, 23, 0, tzinfo=timezone.utc)

@@ -15,6 +15,7 @@ from trade_ideas.edge import edge_store
 from trade_ideas.edge import evidence
 from trade_ideas.edge import flow_journal
 from trade_ideas.core import market_data
+from trade_ideas.core import markets
 from trade_ideas.core import medallion
 from trade_ideas.edge import scorecard
 from trade_ideas.edge import setups
@@ -276,6 +277,66 @@ class ScorecardTests(unittest.TestCase):
         self.assertEqual(nvda.consensus, "Mixed")
         self.assertEqual(frame.loc["TSLA", "authors"], 1)
         self.assertTrue(scorecard.ticker_dossier(window.iloc[0:0], baseline, days=3).empty)
+
+    def test_markets_merge_index_names_across_sources(self):
+        self.assertEqual([markets.market_of(t) for t in ("SPY", "$SPX", "ES_F", "BTC.X", "NVDA", "ES", "CL")],
+                         ["SPX", "SPX", "SPX", "BTC", "NVDA", "ES", "CL"])
+        self.assertEqual((markets.priced_as("GOLD"), markets.priced_as("NVDA")), ("GLD", "NVDA"))
+        self.assertEqual(market_data.yahoo_symbol("TNX"), "^TNX")
+
+    def test_dossier_counts_sources_agreeing_across_x_stocktwits_and_youtube(self):
+        window = self.calls([
+            ("x", "@a", "SPY", -1, "2026-12-07", "u"),
+            ("stocktwits", "b", "SPX", -1, "2026-12-07", "u"),
+            ("youtube", "Chan One", "SPX", -1, "2026-12-07", "u"),
+            ("youtube", "Chan Two", "SPX", -1, "2026-12-07", "u"),
+            ("x", "@a", "NVDA", 1, "2026-12-07", "u"),
+            ("youtube", "Chan One", "NVDA", 1, "2026-12-07", "u"),
+            ("stocktwits", "c", "NVDA", -1, "2026-12-07", "u"),
+        ])
+        frame = scorecard.ticker_dossier(window, window.iloc[0:0], days=3, spike=99).set_index("ticker")
+        spx = frame.loc["S&P 500"]
+        self.assertEqual((spx.authors, spx.sources_agree, spx.x_net, spx.st_net, spx.yt_net), (4, 3, -1, -1, -2))
+        self.assertIn("All 3 sources agree", spx["flags"])
+        nvda = frame.loc["NVDA"]
+        self.assertEqual((nvda.consensus, nvda.sources_agree), ("Bullish", 2))
+        self.assertNotIn("sources agree", nvda["flags"])  # Stocktwits leans the other way
+        self.assertNotIn("split", nvda["flags"])          # a net of 1 against isn't a clear split
+        self.assertEqual(list(frame.index)[0], "S&P 500")
+        split = scorecard.ticker_dossier(self.calls([
+            ("x", "@a", "AMD", 1, "2026-12-07", "u"), ("x", "@b", "AMD", 1, "2026-12-07", "u"),
+            ("youtube", "Chan One", "AMD", -1, "2026-12-07", "u"), ("youtube", "Chan Two", "AMD", -1, "2026-12-07", "u"),
+        ]), window.iloc[0:0], days=3, spike=99)
+        self.assertIn("Sources split: X up, YouTube down", split.loc[0, "flags"])
+
+    def test_collect_calls_adds_youtube_views_and_sources_feature(self):
+        from trade_ideas.youtube import yt_store, yt_summary
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calls.db"
+            with contextlib.closing(medallion.connect(path)) as db:
+                medallion.init_schema(db)
+                stocktwits_store.ensure_schema(db)
+                yt_store.ensure_schema(db)
+                yt_summary.ensure_schema(db)
+                db.execute("INSERT INTO silver_tips (tweet_id,author,url,text,is_trading_tip,ticker,sentiment,model,"
+                           "processed_at,market_date) VALUES ('1','@a','u','t',1,'SPY','bearish','m','x','2026-12-02')")
+                db.execute("INSERT INTO yt_videos (video_id, channel_title, published_at, fetched_at) "
+                           "VALUES ('v1', 'Chan One', '2026-12-01T15:00:00Z', 'f')")
+                db.executemany("INSERT INTO yt_views (video_id, symbol, direction) VALUES (?, ?, ?)",
+                               [("v1", "SPX", "bearish"), ("v1", "GOLD", "bullish")])
+                db.commit()
+            self.assertEqual(len(scorecard.collect_calls(path)), 1)
+            calls = scorecard.collect_calls(path, youtube=True)
+            youtube = calls[calls.source == "youtube"].sort_values("ticker")
+            self.assertEqual(list(zip(youtube.ticker, youtube.market, youtube.direction, youtube.call_date)),
+                             [("GLD", "GOLD", 1, "2026-12-01"), ("SPX", "SPX", -1, "2026-12-01")])
+            self.assertEqual(youtube.iloc[0].author_key, "chan one")
+            self.assertEqual(len(scorecard.collect_calls(path, since="2026-12-02", youtube=True)), 1)
+            x_call = calls[calls.source == "x"]
+            featured = scorecard.add_features(x_call, calls, pd.DataFrame())
+            self.assertEqual(featured.iloc[0]["sources"], "+1 source")
+            self.assertEqual(featured.iloc[0]["confluence"], "+1 author")
 
     def test_entry_timing_excess_returns_clustering_and_persistence(self):
         # 2026-12-01 is Tuesday in America/New_York (EST = UTC-5)

@@ -234,6 +234,8 @@ ALERT_DEFAULTS: dict[str, Any] = {
     "min_rank": 10,
     "require_follow_author": True,
     "taste_min": 0,
+    "confluence": True,
+    "confluence_days": 3,
 }
 
 TASTE_DEFAULTS: dict[str, Any] = {
@@ -250,6 +252,7 @@ TASTE_DEFAULTS: dict[str, Any] = {
     "max_images_per_run": 150,
     "max_negatives": 6000,
     "holdout_fraction": 0.25,
+    "eval_top": 50,
     "min_likes": 20,
     "lookback_days": 1,
     "top_n": 30,
@@ -307,6 +310,7 @@ YOUTUBE_DEFAULTS: dict[str, Any] = {
     "max_negatives": 3000,
     "min_likes": 20,
     "holdout_fraction": 0.25,
+    "eval_top": 50,
     "classify_per_run": 1000,
     "classify_days": 7,
     "feed_workers": 8,

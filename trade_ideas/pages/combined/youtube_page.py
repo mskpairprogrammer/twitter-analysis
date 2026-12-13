@@ -19,6 +19,7 @@ from trade_ideas.youtube import yt_client
 from trade_ideas.youtube import yt_store
 from trade_ideas.youtube import yt_summary
 from trade_ideas.youtube import yt_taste
+from trade_ideas.taste import taste
 
 SETUP = """
 **One-time setup** (free, about 5 minutes; only you can do it, because it is your Google account):
@@ -167,9 +168,9 @@ def status_section(path: Path) -> dict | None:
     cols[1].metric("Subscriptions", counts["channels"])
     cols[2].metric("Uploads seen", counts["uploads"])
     cols[3].metric("About markets", counts["markets"])
-    lift = (metrics or {}).get("lift_at_10")
-    cols[4].metric("Top-10 vs chance", f"{lift:.1f}x" if lift else "—",
-                   help="On the newest liked videos it never saw, how much more often its top 10 were likes "
+    top_k, _, lift = taste.top_summary(metrics)
+    cols[4].metric(f"Top-{top_k} vs chance", f"{lift:.1f}x" if lift else "—",
+                   help=f"On the newest liked videos it never saw, how much more often its top {top_k} were likes "
                         "than a random pick. Near 1x: it hasn't learned your taste yet.")
     with closing(medallion.connect(path)) as db:
         last = yt_store.last_sync(db)
@@ -267,7 +268,7 @@ def alignment_section(path: Path) -> None:
                 st.markdown(f"- [{video['title']}]({video['url']}) · {video['channel']} · {_when(video['published_at'])}")
 
 
-def marked_card(path: Path, item: dict, verdict: str) -> None:
+def marked_card(path: Path, item: dict, verdict: str, summary: dict | None = None) -> None:
     with st.container(border=True):
         pic, body = st.columns([1, 5])
         if item.get("thumbnail"):
@@ -275,6 +276,8 @@ def marked_card(path: Path, item: dict, verdict: str) -> None:
         body.markdown(f"**[{item['title']}]({item['url']})**")
         body.caption(" · ".join(part for part in (
             item["channel"], _duration(item.get("duration_s")), f"marked {_when(item.get('marked_at'))}") if part))
+        if verdict == "liked" and settings.youtube()["summaries"]:
+            summary_block(body, path, item, summary, f"good_{item['video_id']}")
         label = "Remove from good picks" if verdict == "liked" else "Undo: show it again"
         if body.button(label, key=f"yt_undo_{verdict}_{item['video_id']}"):
             yt_taste.unmark(path, item["video_id"])
@@ -324,7 +327,7 @@ def main() -> None:
         st.info(f"No model yet. Click **Sync now**: it needs at least {settings.youtube()['min_likes']} liked "
                 "videos and some subscription uploads you haven't liked to compare them with.")
         return
-    if metrics.get("lift_at_10") is not None and metrics["lift_at_10"] < 1.5:
+    if (lift := taste.top_summary(metrics)[2]) is not None and lift < 1.5:
         st.warning("On held-back videos the model barely beats chance, so treat these picks as a weak hint.")
     cfg = settings.youtube()
     good, hidden = yt_taste.marked(path, "liked"), yt_taste.marked(path, "dismiss")
@@ -345,8 +348,9 @@ def main() -> None:
         st.caption("Videos you marked 👍 Good pick, newest first. They teach the model as likes.")
         if not good:
             st.info("Nothing here yet: 👍 a recommendation to keep it.")
+        kept = yt_summary.load(path, [g["video_id"] for g in good]) if good and cfg["summaries"] else {}
         for item in good:
-            marked_card(path, item, "liked")
+            marked_card(path, item, "liked", kept.get(item["video_id"]))
     with dismissed:
         st.caption("Videos you marked 👎 Not for me. They teach the model 3x as dislikes; Undo shows one again.")
         if not hidden:
