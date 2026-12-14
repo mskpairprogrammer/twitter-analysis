@@ -64,7 +64,7 @@ STATUS_PATH = PROJECT_DIR / "logs" / "pipeline_status.json"
 LOCK_PATH = PROJECT_DIR / "logs" / "pipeline.lock"
 SCRAPE_LOG = PROJECT_DIR / "logs" / "scrape.log"
 STEPS = ("ollama", "x_scrape", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini", "likes", "youtube",
-         "brief", "alerts")
+         "schwab", "brief", "alerts")
 STEP_LABELS = {
     "ollama": "Ollama",
     "x_scrape": "X scrape + classify",
@@ -76,17 +76,14 @@ STEP_LABELS = {
     "gemini": "Gemini ranking",
     "likes": "Likes + For you model",
     "youtube": "YouTube likes + recommendations",
+    "schwab": "Schwab gamma + trade import",
     "brief": "Market brief",
     "alerts": "Alerts",
 }
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def market_open(now: datetime | None = None) -> bool:
-    """True Mon-Fri 9:30-16:00 New York time (holidays aren't known; they just run more often)."""
-    local = (now or datetime.now(timezone.utc)).astimezone(medallion.EXCHANGE_TZ)
-    minutes = local.hour * 60 + local.minute
-    return local.weekday() < 5 and 9 * 60 + 30 <= minutes < 16 * 60
+market_open = medallion.market_open  # kept here too: the schedule below and its tests use it
 
 
 def is_due(cfg: dict[str, Any], last: dict[str, Any] | None, now: datetime | None = None) -> bool:
@@ -452,6 +449,33 @@ def run_youtube(
     return ", ".join(notes + ([yt_store.summarize(result["problems"])] if result["problems"] else []))
 
 
+def run_schwab(path: Path, *, now: datetime | None = None) -> str:
+    """Take today's gamma snapshot (once per trading day) and import new Schwab fills into the Trade journal."""
+    from trade_ideas.core import schwab_client
+    from trade_ideas.edge import flow_journal, gamma, schwab_import
+
+    cfg = settings.schwab()
+    if not cfg["enabled"]:
+        raise Skipped("Schwab is turned off ([schwab] enabled)")
+    state = schwab_client.status()
+    if not state["configured"]:
+        raise Skipped("Schwab isn't set up (SCHWAB_APP_KEY / SCHWAB_APP_SECRET in .env)")
+    if not state["signed_in"]:
+        raise Skipped("Schwab sign-in expired: sign in again on Edge > Trade journal")
+    journal = flow_journal.trades(path)
+    open_tickers = journal.loc[journal["status"] == "open", "ticker"].tolist() if not journal.empty else []
+    notes = []
+    levels = gamma.snapshot(path, [*cfg["gex_symbols"], *open_tickers], now=now)
+    saved = [f"{s} {v['regime']} (flip {v['flip']})" for s, v in levels.items() if isinstance(v, dict)]
+    failed = [f"{s}: {v}" for s, v in levels.items() if isinstance(v, str)]
+    notes.append(("gamma " + ", ".join(saved)) if saved else "gamma already taken today")
+    if failed:
+        notes.append("gamma failed for " + "; ".join(failed))
+    counts = schwab_import.run(path, now=now)
+    notes.append(f"trades: {counts['added']} added, {counts['matched']} matched, {counts['closed']} closed")
+    return ", ".join(notes)
+
+
 def run_brief(path: Path, *, now: datetime | None = None, make: Callable[..., dict[str, Any]] | None = None) -> str:
     """Write a fresh Market brief when one is due (hourly while the market is open, less often otherwise)."""
     from trade_ideas.combined import market_brief
@@ -565,6 +589,7 @@ def run_pipeline(
     attempt("gemini", lambda: run_gemini(path, cfg, first, last, fresh=fresh, force=force_gemini))
     attempt("likes", lambda: run_likes(path, cfg))
     attempt("youtube", lambda: run_youtube(path))
+    attempt("schwab", lambda: run_schwab(path))
     attempt("brief", lambda: run_brief(path))
     attempt("alerts", lambda: run_alerts(path))
 

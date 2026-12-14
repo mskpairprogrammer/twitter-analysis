@@ -96,6 +96,7 @@ def save_turn(
     images: list[tuple[str, str, bytes]] | None = None,
     model: str | None = None,
     now: datetime | None = None,
+    title: str | None = None,
 ) -> str:
     """Append one message, creating the conversation on its first message. Returns the conversation id."""
     stamp = (now or datetime.now(timezone.utc)).isoformat(timespec="seconds")
@@ -108,7 +109,7 @@ def save_turn(
             conversation_id = conversation_id or uuid.uuid4().hex[:12]
             db.execute(
                 "INSERT INTO chat_conversations (id, created_at, updated_at, title, model) VALUES (?,?,?,?,?)",
-                (conversation_id, stamp, stamp, _title(text, len(images)), model),
+                (conversation_id, stamp, stamp, _title(title or text, len(images)), model),
             )
         seq = db.execute(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_messages WHERE conversation_id=?", (conversation_id,)

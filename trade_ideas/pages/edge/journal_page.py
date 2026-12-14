@@ -89,11 +89,12 @@ def main() -> None:
         labels = [f"#{r.id} {r.ticker} {r.side} ({r.status})" for r in evaluated.itertuples(index=False)]
         pick = st.selectbox("Entry", labels, key="journal_pick")
         row = evaluated.iloc[labels.index(pick)]
-        c1, c2, c3 = st.columns([2, 2, 3])
+        c1, c2, _ = st.columns([2, 2, 3])
         status = c1.selectbox("Status", ["watching", "open", "closed"],
                               index=["watching", "open", "closed"].index(row["status"]), key="journal_status")
         exit_price = c2.number_input("Exit price (when closing)", min_value=0.0, value=0.0, key="journal_exit")
-        notes = c3.text_input("Notes", value=row["notes"] or "", key="journal_notes")
+        notes = st.text_area("Notes", value=row["notes"] or "", key=f"journal_notes_{int(row['id'])}",
+                             placeholder="Your own thoughts on this trade")
         b1, b2, _ = st.columns([1, 1, 4])
         if b1.button("Save", key="journal_save"):
             edge_store.update_trade(

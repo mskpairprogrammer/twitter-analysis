@@ -26,6 +26,14 @@ ACTIONS = ("buy", "sell")
 STATUSES = ("open", "closed", "passed")
 CVD_TRENDS = ("rising", "flat", "falling")
 LABELS = ("textbook", "partial", "not my setup")
+# The four-step checklist (environment, location, confirmation, management): optional, filled in by you.
+GAMMA_REGIMES = ("positive", "negative")          # price above the gamma flip = positive (rotation day)
+LOCATIONS = ("discount", "value", "premium")      # entry vs the value area of the range or impulse
+FIB_POCKET = ("yes", "no")                        # entry inside the 0.705-0.886 retracement pocket
+CONFIRMATIONS = ("double failure", "single failure", "none")  # how many times the other side failed at the zone
+CHECKLIST = ("gamma_regime", "call_wall", "put_wall", "gamma_flip", "location", "fib_pocket", "confirmation")
+_CHOICES = {"gamma_regime": GAMMA_REGIMES, "location": LOCATIONS, "fib_pocket": FIB_POCKET,
+            "confirmation": CONFIRMATIONS}
 DEFAULT_SETUP = "CVD rising at support"
 SHOT_DIR = "journal_screenshots"
 
@@ -48,9 +56,13 @@ COLUMNS = [
     "entry_price", "underlying_entry", "setup", "support", "support_size", "resistance", "cvd", "cvd_trend",
     "book_pct", "thesis", "exit_plan", "entry_shot", "status", "closed_at", "exit_price", "underlying_exit",
     "label", "lesson", "exit_shot", "pattern_outcome", "mfe_r", "mae_r", "settled_at", "target2", "run_r",
-    "target2_outcome",
+    "target2_outcome", "gamma_regime", "call_wall", "put_wall", "gamma_flip", "location", "fib_pocket",
+    "confirmation", "notes", "broker_ref", "broker_close_ref",
 ]
 _ADDED_V3 = {"target2": "REAL", "run_r": "REAL", "target2_outcome": "TEXT"}
+_ADDED_V4 = {"gamma_regime": "TEXT", "call_wall": "REAL", "put_wall": "REAL", "gamma_flip": "REAL",
+             "location": "TEXT", "fib_pocket": "TEXT", "confirmation": "TEXT", "notes": "TEXT",
+             "broker_ref": "TEXT", "broker_close_ref": "TEXT"}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS flow_trades (
@@ -88,28 +100,39 @@ CREATE TABLE IF NOT EXISTS flow_trades (
     settled_at       TEXT,
     target2          REAL,
     run_r            REAL,
-    target2_outcome  TEXT
+    target2_outcome  TEXT,
+    gamma_regime     TEXT,
+    call_wall        REAL,
+    put_wall         REAL,
+    gamma_flip       REAL,
+    location         TEXT,
+    fib_pocket       TEXT,
+    confirmation     TEXT,
+    notes            TEXT,
+    broker_ref       TEXT,             -- Schwab order/fill this entry was imported from (or matched to)
+    broker_close_ref TEXT              -- ... and the one that closed it
 );
 """
 
 
 def ensure_schema(database) -> None:
-    """Create the table, add the second-target columns, or rebuild a first-version table.
+    """Create the table, add newer columns in place, or rebuild a first-version table.
 
     The first version had no 'passed' status (a CHECK constraint, so the table is rebuilt); the second
-    lacked ``target2``, ``run_r`` and ``target2_outcome`` (added in place).
+    lacked ``target2``, ``run_r`` and ``target2_outcome``; the third lacked the checklist columns and
+    ``notes`` (both added in place).
     """
     row = database.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='flow_trades'").fetchone()
-    if row and "target2_outcome" in row[0]:
-        return
     if row is None:
         database.executescript(_SCHEMA)
         database.commit()
         return
     if "pattern_outcome" in row[0]:
-        for name, kind in _ADDED_V3.items():
-            database.execute(f"ALTER TABLE flow_trades ADD COLUMN {name} {kind}")
-        database.commit()
+        present = {r[1] for r in database.execute("PRAGMA table_info(flow_trades)")}
+        missing = {**_ADDED_V3, **_ADDED_V4}.items()
+        added = [database.execute(f"ALTER TABLE flow_trades ADD COLUMN {n} {k}") for n, k in missing if n not in present]
+        if added:
+            database.commit()
         return
     old_columns = [r[1] for r in database.execute("PRAGMA table_info(flow_trades)")]
     keep = ", ".join(c for c in COLUMNS if c in old_columns)
@@ -161,6 +184,14 @@ def add_trade(
     book_pct: float | None = None,
     thesis: str | None = None,
     exit_plan: str | None = None,
+    gamma_regime: str | None = None,
+    call_wall: float | None = None,
+    put_wall: float | None = None,
+    gamma_flip: float | None = None,
+    location: str | None = None,
+    fib_pocket: str | None = None,
+    confirmation: str | None = None,
+    notes: str | None = None,
 ) -> int:
     symbol = setups.normalize_symbol(ticker)
     if symbol is None:
@@ -179,6 +210,9 @@ def add_trade(
         raise ValueError(f"cvd_trend must be one of {', '.join(CVD_TRENDS)}")
     if entry_price is not None and entry_price < 0:
         raise ValueError("entry price cannot be negative")
+    checklist = {"gamma_regime": gamma_regime, "location": location, "fib_pocket": fib_pocket,
+                 "confirmation": confirmation}
+    _check_choices(checklist)
     _check_levels(_positive(underlying_entry), _positive(support), _positive(resistance))
     _check_target2(bias(instrument, action), _positive(underlying_entry), _positive(support),
                    _positive(resistance), _positive(target2))
@@ -194,6 +228,8 @@ def add_trade(
         "target2": _positive(target2), "cvd": cvd,
         "cvd_trend": cvd_trend, "book_pct": book_pct, "thesis": (thesis or "").strip() or None,
         "exit_plan": (exit_plan or "").strip() or None,
+        **checklist, "call_wall": _positive(call_wall), "put_wall": _positive(put_wall),
+        "gamma_flip": _positive(gamma_flip), "notes": (notes or "").strip() or None,
     }
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
@@ -202,6 +238,12 @@ def add_trade(
         )
         db.commit()
         return int(cursor.lastrowid)
+
+
+def _check_choices(fields: dict[str, Any]) -> None:
+    for name, value in fields.items():
+        if name in _CHOICES and value not in (None, *_CHOICES[name]):
+            raise ValueError(f"{name.replace('_', ' ')} must be one of {', '.join(_CHOICES[name])}")
 
 
 def _check_levels(underlying: float | None, support: float | None, resistance: float | None) -> None:
@@ -224,12 +266,13 @@ def _check_target2(direction: str, underlying, support, resistance, target2) -> 
 
 _EDITABLE = {"entry_price", "underlying_entry", "exit_price", "underlying_exit", "label", "lesson", "thesis",
              "exit_plan", "support", "support_size", "resistance", "cvd", "cvd_trend", "book_pct", "setup",
-             "entry_shot", "exit_shot", "quantity", "opened_at", "target2"}
+             "entry_shot", "exit_shot", "quantity", "opened_at", "target2", "notes", *CHECKLIST}
 _LEVEL_FIELDS = ("underlying_entry", "support", "resistance", "target2")
 _RESET_OUTCOME = dict(pattern_outcome=None, mfe_r=None, mae_r=None, settled_at=None, run_r=None, target2_outcome=None)
 
 
-def update_trade(path: Path, trade_id: int, *, status: str | None = None, **fields: Any) -> None:
+def update_trade(path: Path, trade_id: int, *, status: str | None = None, closed_at: str | None = None,
+                 **fields: Any) -> None:
     """Change any editable field; ``status='closed'`` stamps ``closed_at``, other statuses clear it.
 
     Changing a price level (including the second target) or the entry time clears the stored outcome so
@@ -242,6 +285,7 @@ def update_trade(path: Path, trade_id: int, *, status: str | None = None, **fiel
         raise ValueError(f"label must be one of {', '.join(LABELS)}")
     if fields.get("cvd_trend") not in (None, *CVD_TRENDS):
         raise ValueError(f"cvd_trend must be one of {', '.join(CVD_TRENDS)}")
+    _check_choices(fields)
     if "quantity" in fields and (not fields["quantity"] or fields["quantity"] <= 0):
         raise ValueError("quantity must be positive")
     updates = dict(fields)
@@ -251,7 +295,7 @@ def update_trade(path: Path, trade_id: int, *, status: str | None = None, **fiel
         if status not in STATUSES:
             raise ValueError(f"status must be one of {', '.join(STATUSES)}")
         updates["status"] = status
-        updates["closed_at"] = medallion.utc_now() if status == "closed" else None
+        updates["closed_at"] = (closed_at or medallion.utc_now()) if status == "closed" else None
     if not updates:
         return
     with closing(medallion.connect(path)) as db:
@@ -261,7 +305,7 @@ def update_trade(path: Path, trade_id: int, *, status: str | None = None, **fiel
         if found is None:
             return
         current = dict(zip(names, found))
-        if status == "closed" and current["closed_at"]:
+        if status == "closed" and current["closed_at"] and not closed_at:
             updates["closed_at"] = current["closed_at"]  # keep the first close time when re-saving a closed trade
         changed = {k: v for k, v in updates.items() if k in _LEVEL_FIELDS and v != current[k]}
         if changed:
@@ -272,6 +316,17 @@ def update_trade(path: Path, trade_id: int, *, status: str | None = None, **fiel
             updates.update(_RESET_OUTCOME)
         assignments = ", ".join(f"{name}=?" for name in updates)
         db.execute(f"UPDATE flow_trades SET {assignments} WHERE id=?", (*updates.values(), trade_id))
+        db.commit()
+
+
+def set_broker_refs(path: Path, trade_id: int, *, open_ref: str | None = None, close_ref: str | None = None) -> None:
+    """Record which broker order opened / closed an entry, so an import never adds or closes it twice."""
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        if open_ref is not None:
+            db.execute("UPDATE flow_trades SET broker_ref=? WHERE id=?", (open_ref, trade_id))
+        if close_ref is not None:
+            db.execute("UPDATE flow_trades SET broker_close_ref=? WHERE id=?", (close_ref, trade_id))
         db.commit()
 
 
@@ -409,7 +464,8 @@ def settle(path: Path, bars: pd.DataFrame, now: datetime | None = None) -> int:
 def evaluate(frame: pd.DataFrame, bars: pd.DataFrame | None = None, now: datetime | None = None) -> pd.DataFrame:
     """Add P&L, result, reward/risk geometry and (for unsettled rows, if ``bars`` given) a live outcome."""
     out = frame.copy()
-    extra = ("pnl", "result", "bias", "risk", "room", "rr", "room2", "rr2", "support_gap", "strike_gap")
+    extra = ("pnl", "result", "bias", "risk", "room", "rr", "room2", "rr2", "support_gap", "strike_gap",
+             "minutes_after_open", "trade_of_day", "losses_before")
     if out.empty:
         for column in extra:
             out[column] = pd.Series(dtype="object" if column in ("result", "bias") else "float64")
@@ -433,6 +489,7 @@ def evaluate(frame: pd.DataFrame, bars: pd.DataFrame | None = None, now: datetim
     room2 = (out["target2"] - out["underlying_entry"]).abs()
     out["room2"] = room2.round(2)
     out["rr2"] = (room2 / risk.where(risk > 0)).round(1)
+    out = session_context(out)
     out["support_gap"] = (out["underlying_entry"] - out["support"]).round(2)
     out["strike_gap"] = (out["underlying_entry"] - out["strike"]).round(2)
     if bars is not None:
@@ -443,6 +500,36 @@ def evaluate(frame: pd.DataFrame, bars: pd.DataFrame | None = None, now: datetim
                 for key, value in live.items():
                     out.at[index, key] = value
     return out
+
+
+def session_context(frame: pd.DataFrame) -> pd.DataFrame:
+    """Add minutes_after_open (vs 9:30 New York), trade_of_day (taken trades only) and losses_before.
+
+    losses_before counts the losing trades in a row just before this one on the same day, so the
+    results can be split the way the video's "stop after two losses" rule needs."""
+    out = frame.copy()
+    stamps = pd.to_datetime(out["opened_at"], utc=True, errors="coerce", format="ISO8601").dt.tz_convert(medallion.EXCHANGE_TZ)
+    opens = stamps.dt.normalize() + pd.Timedelta(hours=9, minutes=30)
+    out["minutes_after_open"] = ((stamps - opens).dt.total_seconds() / 60).round()
+    out["trade_of_day"] = pd.Series([None] * len(out), index=out.index, dtype="object")
+    out["losses_before"] = pd.Series([None] * len(out), index=out.index, dtype="object")
+    taken = out[out["status"] != "passed"].assign(_day=stamps.dt.date, _at=stamps)
+    for _day, group in taken.sort_values("_at", kind="stable").groupby("_day"):
+        streak = 0
+        for number, (index, row) in enumerate(group.iterrows(), start=1):
+            out.at[index, "trade_of_day"] = number
+            out.at[index, "losses_before"] = streak
+            pnl = row.get("pnl")
+            streak = streak + 1 if pnl is not None and not pd.isna(pnl) and pnl < 0 else 0
+    return out
+
+
+def minutes_bucket(minutes) -> str | None:
+    """The time-of-day groups the results are split by (the video's trader stopped at 90 minutes)."""
+    if minutes is None or pd.isna(minutes):
+        return None
+    return ("pre-market" if minutes < 0 else "first 30 min" if minutes < 30 else "30-90 min" if minutes < 90
+            else "after 90 min")
 
 
 def summary(evaluated: pd.DataFrame) -> dict[str, Any]:
@@ -476,6 +563,20 @@ def outcome_table(evaluated: pd.DataFrame) -> pd.DataFrame:
     groups = [("all", decided)]
     groups += [(name, part) for name, part in decided.groupby("taken")]
     groups += [(f"label: {name}", part) for name, part in decided.groupby("label_group")]
+    # The checklist: each filled-in condition gets its own rows, so you can see which ones matter for you.
+    conditions = {
+        "gamma": decided.get("gamma_regime"), "location": decided.get("location"),
+        "fib pocket": decided.get("fib_pocket"), "confirmation": decided.get("confirmation"),
+        "time": decided["minutes_after_open"].map(minutes_bucket) if "minutes_after_open" in decided else None,
+        "losses before": decided["losses_before"].map(lambda n: None if n is None or pd.isna(n) else
+                                                      ("0" if n == 0 else "1" if n == 1 else "2+"))
+        if "losses_before" in decided else None,
+    }
+    for title, values in conditions.items():
+        if values is None:
+            continue
+        for name, part in decided.groupby(values.dropna()):
+            groups.append((f"{title}: {name}", part))
     rows = []
     for name, part in groups:
         hits = int((part["pattern_outcome"] == TARGET_FIRST).sum())

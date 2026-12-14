@@ -249,6 +249,25 @@ local_symbols = 8               # ... and the names your own sources called most
 max_candidates = 22
 calls_days = 3                  # your stored calls from this many days back count
 
+# 🤖 Ask about this page: a Gemini chat in every page's sidebar, grounded in what the page shows.
+[assistant]
+enabled = true
+model = ""                      # Gemini model; "" = [llm] gemini_chat_default
+max_table_rows = 30             # rows of each table the assistant sees
+max_page_chars = 60000          # cap on the page content sent with each question
+max_source_chars = 40000        # cap on the page's source code sent with each question
+panel_width = 420               # width of the assistant panel on the right, in pixels
+
+# Schwab (read-only): daily gamma levels from the option chain, and your fills imported into the Trade
+# journal. Needs SCHWAB_APP_KEY / SCHWAB_APP_SECRET in .env and a sign-in on Edge > Trade journal (every 7 days).
+[schwab]
+enabled = true                  # the pipeline takes the gamma snapshot and imports trades
+token_file = "schwab_tokens.json"   # Schwab sign-in tokens (sensitive, git-ignored)
+gex_symbols = ["NVDA", "SPY", "QQQ"]  # daily gamma levels for these (plus tickers of open journal trades)
+gex_strikes = 80                # strikes around the price requested per option chain
+gex_days = 45                   # expirations within this many days count
+import_days = 7                 # each import looks back this far (repeats are recognised and skipped)
+
 # Position sizing and exposure (Setups and Journal pages).
 [risk]
 account_size = 25000            # paper account size in $

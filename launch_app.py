@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
+import threading
 import os
 import shutil
 import subprocess
@@ -145,6 +147,68 @@ def stop_process(process: subprocess.Popen) -> None:
             process.kill()
 
 
+def prefer_maximized(profile_dir: Path | None = None) -> bool:
+    """Mark the app window's remembered placement as maximized.
+
+    Chrome/Edge reopen an --app window at its saved size, which overrides --start-maximized; this flips
+    the saved "maximized" flag in the profile's Preferences. Returns True when the file was changed.
+    """
+    path = (profile_dir or APP_PROFILE_DIR) / "Default" / "Preferences"
+    try:
+        prefs = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    changed = False
+
+    def walk(node: object) -> None:
+        nonlocal changed
+        if isinstance(node, dict):
+            if node.get("maximized") is False:
+                node["maximized"] = True
+                changed = True
+            for value in node.values():
+                walk(value)
+
+    walk(prefs.get("browser", {}).get("app_window_placement"))
+    if changed:
+        try:
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(prefs, separators=(",", ":")), encoding="utf-8")
+            temporary.replace(path)
+        except OSError:
+            return False
+    return changed
+
+
+def maximize_window_of(pid: int, timeout_s: float = 20.0) -> bool:
+    """Windows only: maximize the first visible top-level window of `pid` once it appears."""
+    if os.name != "nt":
+        return False
+    user32 = ctypes.windll.user32
+    found: list[int] = []
+    callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def check(hwnd, _param):
+        owner = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0:
+            found.append(hwnd)
+            return False
+        return True
+
+    callback = callback_type(check)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        found.clear()
+        user32.EnumWindows(callback, 0)
+        if found:
+            if not user32.IsZoomed(found[0]):
+                user32.ShowWindow(found[0], 3)  # SW_MAXIMIZE
+            return True
+        time.sleep(0.25)
+    return False
+
+
 def launch(
     *,
     host: str = DEFAULT_HOST,
@@ -172,6 +236,7 @@ def launch(
     # independent app window that exits cleanly when closed instead of handing off to an
     # already-open browser session.
     APP_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    prefer_maximized()
     popen_kwargs: dict[str, object] = {
         "cwd": PROJECT_DIR,
         "stdin": subprocess.DEVNULL,
@@ -182,7 +247,7 @@ def launch(
         # Always force a visible window even when launched from a hidden parent (pythonw / background task).
         startupinfo = subprocess.STARTUPINFO()
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startupinfo.wShowWindow = 1  # SW_SHOWNORMAL
+        startupinfo.wShowWindow = 3  # SW_SHOWMAXIMIZED: the app always opens full screen (maximized)
         popen_kwargs["startupinfo"] = startupinfo
     launched_at = time.monotonic()
     app_proc = subprocess.Popen(
@@ -191,11 +256,14 @@ def launch(
             f"--app={url}",
             f"--user-data-dir={APP_PROFILE_DIR}",
             "--new-window",
+            "--start-maximized",
             "--no-first-run",
             "--no-default-browser-check",
         ],
         **popen_kwargs,
     )
+    # Belt and braces: if the browser still restores a smaller saved size, maximize the window it opens.
+    threading.Thread(target=maximize_window_of, args=(app_proc.pid,), daemon=True).start()
     if server is not None and not keep_running:
         handed_off = False
         try:

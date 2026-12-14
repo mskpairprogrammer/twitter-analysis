@@ -27,6 +27,13 @@ _EMPTY = {"", "null", "none", "n/a", "na", "not specified", "unknown"}
 EXCHANGE_TZ = ZoneInfo("America/New_York")
 
 
+def market_open(now: datetime | None = None) -> bool:
+    """True Mon-Fri 9:30-16:00 New York time (holidays aren't known; they just run more often)."""
+    local = (now or datetime.now(timezone.utc)).astimezone(EXCHANGE_TZ)
+    minutes = local.hour * 60 + local.minute
+    return local.weekday() < 5 and 9 * 60 + 30 <= minutes < 16 * 60
+
+
 def market_tz() -> ZoneInfo:
     """Active market timezone from config.toml (tracks config reloads)."""
     return ZoneInfo(settings.market_timezone())

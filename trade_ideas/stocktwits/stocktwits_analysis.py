@@ -91,19 +91,32 @@ _PROJECT_DIR = Path(__file__).resolve().parents[2]
 _MODULE = "trade_ideas.stocktwits.stocktwits_analysis"
 
 
+# The launcher only starts the detached worker, so it imports nothing but the standard library: importing
+# the worker's module first took 12-30 s when the machine was busy (antivirus scanning every file read),
+# which hit the launch timeout and the job failed with "Could not start worker".
+_LAUNCHER = (
+    "import subprocess, sys\n"
+    "flags = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)\n"
+    "subprocess.Popen([sys.executable, '-m', sys.argv[1], '--worker', sys.argv[2], sys.argv[3]],\n"
+    "                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+    "                 creationflags=flags, start_new_session=(sys.platform != 'win32'))\n"
+)
+_LAUNCH_TIMEOUT_S = 60
+
+
 def _spawn(path: Path, job_id: str, *, module: str | None = None) -> None:
     # The short-lived launcher exits before returning, so closing the app's process tree
     # does not also terminate the detached worker on Windows.
     try:
         subprocess.run(
-            [sys.executable, "-m", module or _MODULE, "--launch", str(path), job_id],
+            [sys.executable, "-c", _LAUNCHER, module or _MODULE, str(path), job_id],
             cwd=str(_PROJECT_DIR),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             check=True,
-            timeout=30,
+            timeout=_LAUNCH_TIMEOUT_S,
         )
     except subprocess.CalledProcessError as error:
         details = error.stderr.decode("utf-8", errors="replace").strip() if error.stderr else str(error)

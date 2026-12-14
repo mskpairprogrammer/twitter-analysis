@@ -55,8 +55,10 @@ The snapshot has: Stocktwits trending symbols (price, % change, watchers); what 
 watchlist is talking about (mentions, bullish/bearish tags); Stocktwits sentiment scores (0-100 with a
 label); and per candidate symbol the trader's own stored calls over the last few days by source (X,
 stocktwits = their followed feed, youtube = channel views), daily price action (1d and 5d % change,
-% from the 50-day average, % from the 52-week high, ATR %), and upcoming earnings dates. `backdrop` has
-SPY/QQQ price action and which way YouTube channels agree on markets.
+% from the 50-day average, % from the 52-week high, ATR %), upcoming earnings dates, and (when known) dealer
+gamma levels from the option chain: regime (positive = dealers trade against moves, expect rotation and
+failed breakouts; negative = moves can extend), flip, call wall and put wall. `backdrop` has SPY/QQQ price
+action and gamma, and which way YouTube channels agree on markets. Use walls as likely targets or stops.
 
 Write:
 - `backdrop`: 2-3 sentences on the market (index trend, risk mood, this week's key events from the data).
@@ -238,6 +240,7 @@ def gather(path: Path, *, now: datetime | None = None, stocktwits: Callable[...,
             notes.append(f"Price refresh failed ({error}); using cached prices.")
     prices = price_action(path, [*BACKDROP, *priced])
     upcoming = earnings.upcoming(path, priced, start=today, days=10)
+    levels = gamma_today(path, [*BACKDROP, *priced], moment)
     trending = {t["symbol"]: t for t in st["trending"]}
     mentions = {m["symbol"]: m for m in st["mentions"]}
     rows = []
@@ -250,6 +253,7 @@ def gather(path: Path, *, now: datetime | None = None, stocktwits: Callable[...,
             "your_calls": calls.get(markets.market_of(symbol), {}),
             "price": prices.get(quoted),
             "earnings": upcoming.get(quoted),
+            "gamma": levels.get(quoted),
         })
     alignment: list[dict[str, Any]] = []
     try:
@@ -264,10 +268,22 @@ def gather(path: Path, *, now: datetime | None = None, stocktwits: Callable[...,
         "watchlist": st.get("watchlist"), "watchlist_messages": st.get("watchlist_messages", 0),
         "trending": st["trending"], "mentions": st["mentions"][:20],
         "backdrop": {"prices": {s: prices.get(s) for s in BACKDROP},
+                     "gamma": {s: levels[s] for s in BACKDROP if s in levels},
                      "your_calls": {m: calls.get(m, {}) for m in ("SPX", "NDX")},
                      "youtube_agreement": alignment},
         "candidates": rows,
     }
+
+
+def gamma_today(path: Path, symbols: list[str], moment: datetime) -> dict[str, dict[str, Any]]:
+    """Today's saved gamma levels (from Schwab's option chain) for the symbols that have them."""
+    try:
+        from trade_ideas.edge import gamma
+
+        keep = ("regime", "flip", "call_wall", "put_wall")
+        return {g["symbol"]: {k: g[k] for k in keep} for g in gamma.today(path, symbols, now=moment)}
+    except Exception:  # noqa: BLE001 - gamma is optional context
+        return {}
 
 
 # ------------------------------------------------------------------ write and store

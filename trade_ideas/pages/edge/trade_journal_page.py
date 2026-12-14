@@ -9,9 +9,12 @@ import pandas as pd
 import streamlit as st
 
 from trade_ideas.core import analytics
+from trade_ideas.core import schwab_client
 from trade_ideas.core import market_data
 from trade_ideas.core import settings
 from trade_ideas.edge import flow_journal
+from trade_ideas.edge import gamma
+from trade_ideas.edge import schwab_import
 from trade_ideas.pages.edge import _common
 
 LABEL_HELP = (
@@ -27,6 +30,51 @@ TAKEN, PASSED = "Took the trade", "Passed (watched only)"
 TARGET2_HELP = ("A further level the move could reach, such as the next higher-timeframe supply zone above "
                 "resistance (below support for bearish trades). The outcome check records whether it was reached "
                 "before support broke or the close.")
+
+
+CHECKLIST_HELP = {
+    "gamma_regime": "Positive gamma (price above the flip): dealers trade against moves, so expect rotation and "
+                    "failed breakouts. Negative (below the flip): moves can extend. Optional, e.g. from Moomoo.",
+    "location": "Where entry sat against the value area (most-traded zone) of the range or impulse. Longs belong "
+                "in discount, shorts in premium.",
+    "fib_pocket": "Was entry inside the 0.705-0.886 retracement pocket of the swing? A close beyond 0.886 kills "
+                  "the idea.",
+    "confirmation": "Double failure: the other side pushed into the zone, got absorbed, and failed a second time "
+                    "(the trigger). Single failure: absorbed once. None: entered on the level alone.",
+    "notes": "Anything else on your mind: how you felt, what you'd do differently, what to watch next time.",
+}
+
+
+def _choice(column, label: str, options: tuple[str, ...], current, key: str | None = None, help_text: str = ""):
+    value = current if current in options else None
+    return column.selectbox(label, options, index=options.index(value) if value else None, placeholder="—",
+                            key=key, help=help_text)
+
+
+def _checklist_inputs(row=None, key: str = "") -> dict:
+    """The four-step checklist widgets (inside a form); returns the values to save."""
+    get = (lambda name: row[name] if row is not None and name in row and not pd.isna(row[name]) else None)
+    k = (lambda suffix: f"{key}_{suffix}" if key else None)
+    st.markdown("**Checklist** (environment → location → confirmation; all optional)")
+    a, b, c, d = st.columns(4)
+    values = {
+        "gamma_regime": _choice(a, "Gamma regime", flow_journal.GAMMA_REGIMES, get("gamma_regime"),
+                                k("gamma"), CHECKLIST_HELP["gamma_regime"]),
+        "call_wall": b.number_input("Call wall", min_value=0.0, value=get("call_wall"), format="%.2f",
+                                    key=k("cw"), placeholder="optional"),
+        "put_wall": c.number_input("Put wall", min_value=0.0, value=get("put_wall"), format="%.2f",
+                                   key=k("pw"), placeholder="optional"),
+        "gamma_flip": d.number_input("Gamma flip", min_value=0.0, value=get("gamma_flip"), format="%.2f",
+                                     key=k("flip"), placeholder="optional"),
+    }
+    e, f, g = st.columns(3)
+    values["location"] = _choice(e, "Location", flow_journal.LOCATIONS, get("location"), k("loc"),
+                                 CHECKLIST_HELP["location"])
+    values["fib_pocket"] = _choice(f, "In the 0.705-0.886 pocket?", flow_journal.FIB_POCKET, get("fib_pocket"),
+                                   k("fib"), CHECKLIST_HELP["fib_pocket"])
+    values["confirmation"] = _choice(g, "Confirmation", flow_journal.CONFIRMATIONS, get("confirmation"),
+                                     k("conf"), CHECKLIST_HELP["confirmation"])
+    return values
 
 
 def _contract(row) -> str:
@@ -49,6 +97,7 @@ def main() -> None:
         "entry is checked against 5-minute bars: **did price reach the target level before breaking the "
         "invalidation level?** The labelled rows become training data for a pattern model (**⬇️ Export CSV**)."
     )
+    _schwab_section(path)
     raw = flow_journal.trades(path)
     pending = flow_journal.unsettled_tickers(raw)
     bars = market_data.load_intraday(path, pending) if pending else pd.DataFrame(columns=market_data.INTRADAY_COLUMNS)
@@ -92,6 +141,70 @@ def main() -> None:
     _add_section(path, tz_name)
 
 
+def _schwab_section(path) -> None:
+    """Sign in to Schwab (read-only), import fills, and refresh today's gamma levels."""
+    state = schwab_client.status()
+    label = ("🔗 Schwab: " + (f"signed in, {state['days_left']:g} days left" if state["signed_in"] else
+             "sign-in needed" if state["configured"] else "not set up"))
+    with st.expander(label, expanded=state["configured"] and not state["signed_in"]):
+        if note := st.session_state.pop("tj_schwab_msg", None):
+            getattr(st, note[0])(note[1])
+        if not state["configured"]:
+            st.markdown(
+                "Read-only: imports your fills and reads option chains for gamma levels; it never places orders.\n"
+                "1. Create an app at [developer.schwab.com](https://developer.schwab.com) with the **Accounts and "
+                "Trading Production** and **Market Data Production** APIs and the callback URL `https://127.0.0.1`.\n"
+                "2. Once it's approved, add `SCHWAB_APP_KEY` and `SCHWAB_APP_SECRET` to `.env` and restart the app.")
+            return
+        if not state["signed_in"]:
+            st.markdown("1. Open Schwab, log in and approve. 2. The browser then lands on an address that doesn't "
+                        "load (`https://127.0.0.1/?code=...`): copy the whole address and paste it below. "
+                        "The sign-in lasts 7 days.")
+            st.link_button("Open Schwab sign-in", schwab_client.sign_in_url())
+            pasted = st.text_input("Address you landed on", key="tj_schwab_code", type="password")
+            if st.button("Finish sign-in", key="tj_schwab_finish", disabled=not pasted):
+                try:
+                    schwab_client.finish_sign_in(pasted)
+                    st.session_state["tj_schwab_msg"] = ("success", "Signed in to Schwab.")
+                except schwab_client.SchwabError as error:
+                    st.session_state["tj_schwab_msg"] = ("error", str(error))
+                st.rerun()
+            return
+        cfg = settings.schwab()
+        a, b, _ = st.columns([1, 1, 2])
+        if a.button(f"⬇️ Import trades (last {cfg['import_days']} days)", key="tj_schwab_import", width="stretch"):
+            try:
+                counts = schwab_import.run(path)
+                st.session_state["tj_schwab_msg"] = (
+                    "success", f"{counts['added']} added, {counts['matched']} matched to entries you typed, "
+                               f"{counts['closed']} closed, {counts['unchanged']} already imported"
+                               + (f", {counts['unmatched_closes']} closes without an open entry"
+                                  if counts["unmatched_closes"] else "") + ".")
+            except schwab_client.SchwabError as error:
+                st.session_state["tj_schwab_msg"] = ("error", str(error))
+            st.rerun()
+        if b.button("📐 Refresh gamma levels", key="tj_schwab_gamma", width="stretch",
+                    help="Re-read today's option chains. Open interest only updates overnight, so once a day is enough."):
+            try:
+                results = gamma.snapshot(path, cfg["gex_symbols"], force=True)
+                failed = {s: v for s, v in results.items() if isinstance(v, str)}
+                st.session_state["tj_schwab_msg"] = (
+                    "warning" if failed else "success",
+                    f"Gamma levels saved for {len(results) - len(failed)} symbols."
+                    + (f" Failed: {', '.join(f'{s} ({v})' for s, v in failed.items())}" if failed else ""))
+            except schwab_client.SchwabError as error:
+                st.session_state["tj_schwab_msg"] = ("error", str(error))
+            st.rerun()
+        levels = gamma.today(path, cfg["gex_symbols"])
+        if levels:
+            st.caption("Today's gamma levels (estimated from open interest; context, not signals). New entries for "
+                       "these tickers get them filled in when you leave the gamma fields blank.")
+            st.dataframe(pd.DataFrame(levels)[["symbol", "spot", "regime", "flip", "call_wall", "put_wall", "at"]],
+                         hide_index=True, width="stretch")
+        else:
+            st.caption("No gamma levels for today yet: the pipeline takes them once a day, or click Refresh.")
+
+
 def _table(evaluated: pd.DataFrame, tz_name: str) -> None:
     view = analytics.format_timestamps(evaluated, ["opened_at", "closed_at"], tz_name)
     view = view.assign(
@@ -101,7 +214,9 @@ def _table(evaluated: pd.DataFrame, tz_name: str) -> None:
     st.dataframe(
         view[["id", "opened_at", "result", "pattern_outcome", "contract", "entry_price", "exit_price", "pnl",
               "label", "setup", "bias", "underlying_entry", "support", "resistance", "risk", "room", "rr", "mfe_r",
-              "mae_r", "run_r", "target2", "rr2", "target2_outcome", "support_size", "cvd", "cvd_trend", "book_pct", "strike_gap", "closed_at", "thesis", "lesson"]],
+              "mae_r", "run_r", "target2", "rr2", "target2_outcome", "minutes_after_open", "trade_of_day",
+              "losses_before", "gamma_regime", "location", "fib_pocket", "confirmation", "support_size", "cvd",
+              "cvd_trend", "book_pct", "strike_gap", "closed_at", "thesis", "lesson", "notes"]],
         hide_index=True, width="stretch",
         column_config={
             "pattern_outcome": st.column_config.TextColumn(
@@ -132,6 +247,12 @@ def _table(evaluated: pd.DataFrame, tz_name: str) -> None:
                                                         help="Underlying at entry minus the option strike"),
             "cvd": st.column_config.NumberColumn("CVD", format="%,.0f"),
             "book_pct": st.column_config.NumberColumn("book %", format="%+.0f"),
+            "minutes_after_open": st.column_config.NumberColumn(
+                "min after open", format="%d", help="Minutes after 9:30 New York (negative = pre-market)"),
+            "trade_of_day": st.column_config.NumberColumn("# today", format="%d", help="Your nth trade that day"),
+            "losses_before": st.column_config.NumberColumn(
+                "losses before", format="%d", help="Losing trades in a row just before this one, same day"),
+            "gamma_regime": "gamma", "fib_pocket": "fib pocket",
         },
     )
 
@@ -142,7 +263,9 @@ def _outcomes_section(evaluated: pd.DataFrame) -> None:
     if table.empty:
         st.caption("Shows once entries are settled as target first or broke first. Compare **taken** with "
                    "**passed** to see whether your judgement adds anything, and **textbook** with the other labels "
-                   "to see whether the clean version is what works. Treat it as a hint until each group has 20+ entries.")
+                   "to see whether the clean version is what works. The checklist rows (gamma, location, fib pocket, "
+                   "confirmation, time after the open, losses before) show which conditions matter for you. Treat "
+                   "it as a hint until each group has 20+ entries.")
         return
     st.dataframe(
         table, hide_index=True, width="stretch",
@@ -179,6 +302,11 @@ def _review_section(path, evaluated: pd.DataFrame) -> None:
 
     if row["thesis"] or row["exit_plan"]:
         st.markdown(f"**Thesis:** {row['thesis'] or '—'}  \n**Exit plan:** {row['exit_plan'] or '—'}")
+    context = [f"{_num(row['minutes_after_open']):+.0f} min after the open" if _num(row["minutes_after_open"]) is not None else None,
+               f"trade #{int(row['trade_of_day'])} of the day" if _num(row["trade_of_day"]) is not None else None,
+               f"{int(row['losses_before'])} loss(es) in a row before it" if _num(row["losses_before"]) else None]
+    if any(context):
+        st.caption(" · ".join(c for c in context if c))
 
     with st.form(f"tj_close_{trade_id}"):
         c1, c2, c3 = st.columns(3)
@@ -196,6 +324,9 @@ def _review_section(path, evaluated: pd.DataFrame) -> None:
         label = c5.selectbox("Label", flow_journal.LABELS, index=flow_journal.LABELS.index(current) if current else None,
                              placeholder="choose", help=LABEL_HELP)
         lesson = st.text_area("What happened / lesson", value=row["lesson"] or "")
+        checklist = _checklist_inputs(row, key=f"tj_ck_{trade_id}")
+        notes = st.text_area("Notes", value=row["notes"] if isinstance(row["notes"], str) else "",
+                             help=CHECKLIST_HELP["notes"], placeholder="Your own thoughts")
         if st.form_submit_button("Save"):
             if status == "closed" and exit_price is None:
                 st.error("Enter an exit price to close the trade (0 if it expired worthless).")
@@ -203,7 +334,9 @@ def _review_section(path, evaluated: pd.DataFrame) -> None:
                 try:
                     flow_journal.update_trade(path, trade_id, status=status, entry_price=entry_price,
                                               exit_price=exit_price, underlying_exit=underlying_exit, label=label,
-                                              lesson=lesson.strip() or None, target2=target2 or None)
+                                              lesson=lesson.strip() or None, target2=target2 or None,
+                                              notes=notes.strip() or None,
+                                              **{k: (v or None) for k, v in checklist.items()})
                 except ValueError as error:
                     st.error(str(error))
                 else:
@@ -250,10 +383,15 @@ def _add_section(path, tz_name: str) -> None:
             book_pct = q.number_input("Book imbalance %", value=None, format="%.0f", help="Bookmap 'Book' reading")
             thesis = st.text_area("Thesis", placeholder="Why this trade, what you saw (or why you passed)")
             exit_plan = st.text_area("Exit plan", placeholder="Where you're wrong, where you take profit")
+            checklist = _checklist_inputs()
+            notes = st.text_area("Notes", placeholder="Your own thoughts", help=CHECKLIST_HELP["notes"])
             shot = st.file_uploader("Entry screenshot", type=["png", "jpg", "jpeg", "webp", "gif"])
             if st.form_submit_button("Add"):
                 try:
                     opened = datetime.combine(opened_date, opened_time, ZoneInfo(tz_name))
+                    if ticker and not any(checklist[k] for k in ("gamma_regime", "call_wall", "put_wall", "gamma_flip")):
+                        day = opened.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+                        checklist.update(gamma.journal_fields(path, ticker.strip().upper(), day))
                     trade_id = flow_journal.add_trade(
                         path, ticker=ticker, instrument=instrument, action=action, quantity=quantity,
                         opened_at=opened, status="passed" if taken == PASSED else "open",
@@ -261,7 +399,7 @@ def _add_section(path, tz_name: str) -> None:
                         expiry=expiry.isoformat() if instrument != "stock" else None,
                         underlying_entry=underlying, setup=setup, support=support, support_size=support_size,
                         resistance=resistance, target2=target2, cvd=cvd, cvd_trend=cvd_trend, book_pct=book_pct,
-                        thesis=thesis, exit_plan=exit_plan,
+                        thesis=thesis, exit_plan=exit_plan, notes=notes, **checklist,
                     )
                     if shot is not None:
                         flow_journal.save_screenshot(path, trade_id, "entry", shot.getvalue(), shot.name)
