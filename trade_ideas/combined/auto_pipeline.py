@@ -63,7 +63,8 @@ LOG_PATH = PROJECT_DIR / "logs" / "pipeline.log"
 STATUS_PATH = PROJECT_DIR / "logs" / "pipeline_status.json"
 LOCK_PATH = PROJECT_DIR / "logs" / "pipeline.lock"
 SCRAPE_LOG = PROJECT_DIR / "logs" / "scrape.log"
-STEPS = ("ollama", "x_scrape", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini", "likes", "youtube", "alerts")
+STEPS = ("ollama", "x_scrape", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini", "likes", "youtube",
+         "brief", "alerts")
 STEP_LABELS = {
     "ollama": "Ollama",
     "x_scrape": "X scrape + classify",
@@ -75,6 +76,7 @@ STEP_LABELS = {
     "gemini": "Gemini ranking",
     "likes": "Likes + For you model",
     "youtube": "YouTube likes + recommendations",
+    "brief": "Market brief",
     "alerts": "Alerts",
 }
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -394,6 +396,9 @@ def run_likes(
     return ", ".join(notes)
 
 
+BRIEF_SLACK_MINUTES = 5  # a run a few minutes early still writes the brief, so an hourly brief isn't skipped to 2h
+
+
 def in_window(moment: datetime, window: list[str] | tuple[str, ...], tz: str) -> bool:
     """Whether `moment` falls in a ["HH:MM", "HH:MM"] local-time window (it may cross midnight); empty means always."""
     if not window:
@@ -445,6 +450,23 @@ def run_youtube(
     except Exception as error:  # noqa: BLE001 - summaries are extra: a failure must not fail the sync step
         notes.append(f"summaries failed ({type(error).__name__}: {error})"[:200])
     return ", ".join(notes + ([yt_store.summarize(result["problems"])] if result["problems"] else []))
+
+
+def run_brief(path: Path, *, now: datetime | None = None, make: Callable[..., dict[str, Any]] | None = None) -> str:
+    """Write a fresh Market brief when one is due (hourly while the market is open, less often otherwise)."""
+    from trade_ideas.combined import market_brief
+
+    if not settings.brief()["enabled"]:
+        raise Skipped("market briefs are turned off ([brief] enabled)")
+    moment = now or datetime.now(timezone.utc)
+    wait = market_brief.minutes_until_due(path, market_open=market_open(moment), now=moment)
+    if wait > BRIEF_SLACK_MINUTES:
+        raise Skipped(f"next brief in {wait:.0f} min")
+    brief = (make or market_brief.make)(path, trigger="auto")
+    ideas = (brief or {}).get("brief", {}).get("ideas", [])
+    notes = (brief or {}).get("snapshot", {}).get("notes", [])
+    return f"{len(ideas)} ideas: " + ", ".join(f"{i['symbol']} {i['stance']}" for i in ideas) + (
+        f" ({notes[0]})" if notes else "")
 
 
 def run_alerts(path: Path) -> str:
@@ -543,6 +565,7 @@ def run_pipeline(
     attempt("gemini", lambda: run_gemini(path, cfg, first, last, fresh=fresh, force=force_gemini))
     attempt("likes", lambda: run_likes(path, cfg))
     attempt("youtube", lambda: run_youtube(path))
+    attempt("brief", lambda: run_brief(path))
     attempt("alerts", lambda: run_alerts(path))
 
     result["finished_at"] = medallion.utc_now()
