@@ -27,6 +27,7 @@ from trade_ideas.core import extractors
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
 from trade_ideas.stocktwits import stocktwits_client
+from trade_ideas.stocktwits import stocktwits_web
 
 ST_SCHEMA_VERSION = 9
 
@@ -597,6 +598,30 @@ async def _snapshot_prices(
     return quotes
 
 
+def _sync_from_web(
+    database: sqlite3.Connection, result: SyncResult, failed: str, cutoff: datetime | None,
+    persist: Callable[[list[dict[str, Any]]], None],
+) -> None:
+    """The signed-in sync failed: read followed authors' public streams on stocktwits.com instead."""
+    cfg = settings.stocktwits()
+    who = stocktwits_web.authors(database, int(cfg.get("web_fallback_days", 30)))
+    if not who:
+        raise stocktwits_client.StocktwitsError(f"{failed} (no stored authors to read from the website yet)")
+    deadline = time.monotonic() + float(cfg["time_budget_s"])
+    try:
+        report = stocktwits_web.run(lambda get: stocktwits_web.fetch(
+            get, who, cutoff=cutoff, max_pages=int(cfg.get("web_fallback_pages", 3)),
+            deadline=deadline, on_page=persist))
+    except stocktwits_web.WebSyncError as error:
+        raise stocktwits_client.StocktwitsError(f"{failed}; reading stocktwits.com instead also failed: {error}") from error
+    result.warning = (
+        f"Signed-in sync failed ({failed.rstrip('.')}), so posts were read from the public profiles of "
+        f"{report['authors']} of {len(who)} authors you follow on stocktwits.com"
+        + (f"; {report['stopped']}" if report["stopped"] else "")
+        + ". No price snapshots this time; fix the sign-in on the Connection page."
+    )
+
+
 def sync_following(database: sqlite3.Connection, *, direction: str = "new") -> SyncResult:
     """Pull your following feed into st_messages and snapshot prices for the symbols seen.
 
@@ -639,11 +664,11 @@ def sync_following(database: sqlite3.Connection, *, direction: str = "new") -> S
                 cutoff = None
                 start_after, stop_at = latest_message_id(database, oldest=True), None
 
-            def persist_page(page: list[dict[str, Any]]) -> None:
+            def persist_page(page: list[dict[str, Any]], *, newer_than: int | None = stop_at) -> None:
                 fetched = medallion.utc_now()
                 rows = [row for raw in page if (row := parse_message(raw, fetched)) is not None]
-                if stop_at is not None:
-                    rows = [row for row in rows if row["message_id"] > stop_at]
+                if newer_than is not None:
+                    rows = [row for row in rows if row["message_id"] > newer_than]
                 result.pages += 1
                 if rows:
                     result.messages_added += save_messages(database, rows)
@@ -683,7 +708,18 @@ def sync_following(database: sqlite3.Connection, *, direction: str = "new") -> S
                     session, mentioned, int(cfg["max_price_symbols"]), deadline=deadline
                 )
 
-            quotes = stocktwits_client.run(work)
+            failed: str | None = None
+            try:
+                quotes = stocktwits_client.run(work)
+            except stocktwits_client.StocktwitsError as error:
+                if result.pages or direction != "new" or not stocktwits_web.enabled():
+                    raise
+                failed, quotes = str(error), {}
+            if failed is None and direction == "new" and not result.pages and result.warning \
+                    and stocktwits_web.enabled():
+                failed = result.warning  # the feed call itself failed or timed out before the first page
+            if failed is not None:
+                _sync_from_web(database, result, failed, cutoff, lambda page: persist_page(page, newer_than=None))
             if quotes:
                 captured = medallion.utc_now()
                 result.prices_saved = sum(

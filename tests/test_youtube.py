@@ -451,6 +451,20 @@ class SummaryTests(YouTubeDb):
         self.assertEqual(yt_summary.alignment(self.path, hours=30), [])  # macro-new is 2 days old
         self.assertEqual(yt_summary.alignment(self.path, hours=0), [])  # explicit 0 hours does not fall back to default
 
+    def test_past_moment_replays_the_panel_and_alerts_are_logged(self):
+        yt_summary.save(self.path, "t-new", "ok", outlook(("SPY", "bearish")), model="m")      # 1 day old
+        yt_summary.save(self.path, "macro-new", "ok", outlook(("SPY", "bearish")), model="m")  # 2 days old
+        now = datetime.now(timezone.utc)
+        # 36 hours ago only macro-new was out, so one channel: no agreement yet.
+        self.assertEqual(yt_summary.alignment(self.path, now=now - timedelta(hours=36)), [])
+        # 12 hours ago both were out and within 48 hours.
+        self.assertEqual(len(yt_summary.alignment(self.path, now=now - timedelta(hours=12))), 1)
+        self.assertEqual(yt_summary.alert_history(self.path), [])
+        yt_summary.send_alerts(self.path, channels=self.channels)
+        history = yt_summary.alert_history(self.path)
+        self.assertEqual([(h["name"], h["direction"], sorted(h["channels"])) for h in history],
+                         [("S&P 500", "bearish", ["Macro Mike", "Trader Joe"])])
+
 
 class PageTests(YouTubeDb):
     def test_page_shows_setup_then_suggestions(self):
@@ -482,6 +496,31 @@ class PageTests(YouTubeDb):
             self.assertFalse(any("SPX options order flow today" in m.value for m in at.tabs[0].markdown))
             at.button(key="yt_undo_liked_t-new").click().run(timeout=30)
             self.assertIn("Good picks (0)", at.tabs[1].label)
+            self.assertTrue(any("SPX options order flow today" in m.value for m in at.tabs[0].markdown))
+            # A click right after a sync is skipped, and says so after the refresh.
+            at.button(key="yt_sync").click().run(timeout=30)
+            self.assertTrue(any("click was skipped" in m.value for m in at.info))
+            # A real sync runs after the page is drawn: the old cards are already on screen when it starts.
+            with closing(medallion.connect(self.path)) as db:
+                db.execute("UPDATE yt_syncs SET at = '2026-01-01T00:00:00+00:00'")
+                db.commit()
+            order, real_marked = [], yt_taste.marked
+
+            def fake_sync(path, *, full=False, log=lambda _m: None):
+                order.append("sync")
+                return {"new_likes": 0, "new_uploads": 0}
+
+            def marked(*args, **kwargs):
+                order.append("feed")
+                return real_marked(*args, **kwargs)
+
+            with patch.object(yt_store, "sync", side_effect=fake_sync), \
+                    patch.object(yt_taste, "marked", side_effect=marked):
+                at.button(key="yt_sync").click().run(timeout=30)
+            self.assertEqual(len(at.exception), 0, at.exception)
+            self.assertEqual(order.count("sync"), 1)
+            self.assertLess(order.index("feed"), order.index("sync"))
+            self.assertTrue(any("Synced: 0 new likes, 0 new uploads" in m.value for m in at.success))
             self.assertTrue(any("SPX options order flow today" in m.value for m in at.tabs[0].markdown))
 
 

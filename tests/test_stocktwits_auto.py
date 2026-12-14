@@ -17,6 +17,7 @@ from trade_ideas.stocktwits import stocktwits_auto
 from trade_ideas.stocktwits import stocktwits_client
 from trade_ideas.stocktwits import stocktwits_rankings
 from trade_ideas.stocktwits import stocktwits_store
+from trade_ideas.stocktwits import stocktwits_web
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -84,12 +85,21 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([m.split("]")[0] for m in self.logs], ["[sync", "[classify", "[review"])
 
     def test_expired_sign_in_fails_sync_but_still_classifies_and_reviews(self):
-        result, _ = self.run_pipeline(connected=False)
+        with patch.object(stocktwits_web, "enabled", return_value=False):
+            result, _ = self.run_pipeline(connected=False)
         self.assertFalse(result["ok"])
         self.assertEqual(result["steps"]["sync"]["status"], "error")
         self.assertIn("Connection", result["steps"]["sync"]["detail"])
         self.assertEqual(result["steps"]["classify"]["status"], "ok")
         self.assertEqual(result["steps"]["review"]["status"], "ok")
+
+    def test_no_sign_in_still_syncs_when_the_website_fallback_is_on(self):
+        calls = []
+        with patch.object(stocktwits_web, "enabled", return_value=True):
+            result, _ = self.run_pipeline(
+                connected=False, sync=lambda db, direction: calls.append(direction) or stocktwits_store.SyncResult(1, 3, 0))
+        self.assertEqual(calls, ["new"])
+        self.assertEqual(result["steps"]["sync"]["status"], "ok")
 
     def test_unexpected_sync_error_is_contained(self):
         def boom(db, direction):

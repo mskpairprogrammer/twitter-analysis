@@ -1,0 +1,241 @@
+"""Strategy backtest: turn the scored calls into a portfolio you could have traded, and measure it.
+
+A rule picks calls (feature buckets, direction, the author's record so far), and the simulator
+trades them like a small account:
+
+* **Entry and exit** follow the same honest timing as the scorecard: the first price someone could
+  have acted on, then the close `horizon` sessions later (sessions from the benchmark's calendar).
+* **No lookahead.** An author's record at a call only counts their earlier calls whose exit came
+  before this entry. That record (shrunk toward zero, like `evidence`) also ranks calls on busy days.
+* **A real account.** At most `max_positions` open at once, each sized at 1/`max_positions` of the
+  equity at entry; at most `max_new_per_day` new trades a day; one position per ticker; slippage on
+  entry and exit. Calls that don't fit are skipped (and the reason recorded), not squeezed in.
+* **Older vs newer.** The same rule is also run separately on the older calls and the newest
+  `oos_fraction`, so a rule that only worked on old data shows it.
+
+Equity moves when a trade closes (open trades aren't marked to market), so the drawdown is measured
+on closed trades and understates swings while positions are open.
+"""
+
+from __future__ import annotations
+
+import heapq
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from trade_ideas.core import settings
+from trade_ideas.edge import scorecard
+
+TRADING_DAYS = 252
+
+
+@dataclass
+class Rule:
+    horizon: int = 5
+    basis: str = "raw"                                  # raw: the stock's own move; excess: hedged with the benchmark
+    direction: str = "both"                             # both | long | short
+    allowed: dict[str, list[str]] = field(default_factory=dict)  # feature -> buckets kept (missing = all)
+    min_prior_calls: int = 0                            # author's calls closed before this entry
+    min_prior_score: float | None = None                # author's shrunk average return so far, %
+    max_positions: int = 10
+    max_new_per_day: int = 5
+    slippage_bps: float = 10.0
+
+
+def timing(frame: pd.DataFrame, calendar: list[str], horizon: int) -> pd.DataFrame:
+    """Add fill_date and exit_date from the trading calendar, matching the scorecard's entry rule."""
+    out = frame.copy()
+    dates = np.array(sorted(calendar), dtype=str)
+    out["fill_date"], out["exit_date"] = None, None
+    if out.empty or not len(dates) or "entry_date" not in out:
+        return out
+    wanted = out["entry_date"].astype(str).to_numpy()
+    start = np.searchsorted(dates, wanted)
+    inside = start < len(dates)
+    safe = np.where(inside, start, len(dates) - 1)
+    open_mode = (out["entry_mode"].astype(str).to_numpy() == "open") | (dates[safe] != wanted)
+    end = start + int(horizon) - open_mode.astype(int)
+    ok = inside & (end >= 0) & (end < len(dates))
+    out.loc[ok, "fill_date"] = dates[safe[ok]]
+    out.loc[ok, "exit_date"] = dates[end[ok]]
+    return out
+
+
+def prior_record(frame: pd.DataFrame, column: str, *, k: float, cap: float) -> pd.DataFrame:
+    """Add prior_calls and prior_score: the author's calls that closed before this one was entered."""
+    out = frame.copy()
+    out["prior_calls"], out["prior_score"] = 0, 0.0
+    if out.empty:
+        return out
+    scored = out[out[column].notna() & out["exit_date"].notna() & out["fill_date"].notna()]
+    for _key, group in out.groupby(["source", "author_key"]).groups.items():
+        mine = scored.loc[scored.index.intersection(group)].sort_values("exit_date", kind="stable")
+        if mine.empty:
+            continue
+        exits = mine["exit_date"].astype(str).to_numpy()
+        sums = np.concatenate([[0.0], np.cumsum(mine[column].clip(-cap, cap).to_numpy(dtype=float))])
+        fills = out.loc[group, "fill_date"]
+        known = fills.notna()
+        counts = np.zeros(len(group), dtype=int)
+        counts[known.to_numpy()] = np.searchsorted(exits, fills[known].astype(str).to_numpy(), side="left")
+        out.loc[group, "prior_calls"] = counts
+        out.loc[group, "prior_score"] = np.round(np.divide(sums[counts], counts + k, out=np.zeros(len(counts)), where=counts > 0), 3)
+    return out
+
+
+def candidates(frame: pd.DataFrame, rule: Rule, calendar: list[str]) -> pd.DataFrame:
+    """Calls the rule would consider, with timing, P&L column `pnl_pct` and the point-in-time author record."""
+    cfg = settings.edge()
+    column, _label = scorecard.pick_basis(frame, rule.horizon, rule.basis)
+    if frame.empty or column not in frame:
+        return frame.iloc[0:0].assign(pnl_pct=[], fill_date=[], exit_date=[], prior_calls=[], prior_score=[])
+    timed = timing(frame, calendar, rule.horizon)
+    timed = prior_record(timed, column, k=float(cfg["shrinkage_calls"]), cap=float(cfg["return_cap_pct"]))
+    keep = timed[column].notna() & timed["fill_date"].notna()
+    if rule.direction == "long":
+        keep &= timed["direction"] > 0
+    elif rule.direction == "short":
+        keep &= timed["direction"] < 0
+    for feature, buckets in rule.allowed.items():
+        if feature in timed:
+            keep &= timed[feature].astype(str).isin([str(b) for b in buckets])
+    keep &= timed["prior_calls"] >= int(rule.min_prior_calls)
+    if rule.min_prior_score is not None:
+        keep &= timed["prior_score"] >= float(rule.min_prior_score)
+    out = timed[keep].copy()
+    out["pnl_pct"] = out[column].astype(float) - 2 * float(rule.slippage_bps) / 100
+    return out.sort_values(["fill_date", "prior_score"], ascending=[True, False], kind="stable")
+
+
+def simulate(picks: pd.DataFrame, rule: Rule, calendar: list[str]) -> dict[str, Any]:
+    """Trade the picks in order; returns trades (with taken/skip reason), a daily equity curve and stats."""
+    trades = picks.copy()
+    trades["taken"], trades["skip"] = False, ""
+    equity, start = 100.0, 100.0
+    open_heap: list[tuple[str, int, float, float]] = []  # (exit_date, row, alloc, pnl_pct)
+    held: dict[str, int] = {}
+    closes: list[tuple[str, float]] = []
+    open_counts: list[int] = []
+    new_today: dict[str, int] = {}
+
+    def close_before(day: str | None) -> None:
+        nonlocal equity
+        while open_heap and (day is None or open_heap[0][0] < day):
+            exit_date, row, alloc, pnl = heapq.heappop(open_heap)
+            equity += alloc * pnl / 100
+            ticker = trades.at[row, "ticker"]
+            held[ticker] -= 1
+            if not held[ticker]:
+                del held[ticker]
+            closes.append((exit_date, equity))
+
+    for row, pick in trades.iterrows():
+        day = str(pick["fill_date"])
+        close_before(day)
+        if new_today.get(day, 0) >= int(rule.max_new_per_day):
+            trades.at[row, "skip"] = "daily limit"
+        elif len(open_heap) >= int(rule.max_positions):
+            trades.at[row, "skip"] = "account full"
+        elif pick["ticker"] in held:
+            trades.at[row, "skip"] = "already holding"
+        else:
+            alloc = equity / int(rule.max_positions)
+            heapq.heappush(open_heap, (str(pick["exit_date"]), row, alloc, float(pick["pnl_pct"])))
+            held[pick["ticker"]] = held.get(pick["ticker"], 0) + 1
+            new_today[day] = new_today.get(day, 0) + 1
+            trades.at[row, "taken"] = True
+            open_counts.append(len(open_heap))
+    close_before(None)
+
+    taken = trades[trades["taken"]]
+    curve = pd.Series(dtype=float)
+    if not taken.empty:
+        days = [d for d in sorted(calendar) if str(taken["fill_date"].min()) <= d <= str(taken["exit_date"].max())]
+        points = pd.Series({d: e for d, e in closes}).groupby(level=0).last()
+        curve = pd.Series(np.nan, index=days, dtype=float)
+        curve.iloc[0] = start
+        curve.update(points)
+        curve = curve.ffill()
+    return {"trades": trades, "curve": curve, "stats": stats(curve, taken, open_counts)}
+
+
+def curve_stats(curve: pd.Series) -> dict[str, float | None]:
+    """Total and annualized return, Sharpe and worst drawdown of a daily value series."""
+    if curve is None or len(curve) < 2:
+        return {"total_pct": None, "annual_pct": None, "sharpe": None, "max_dd_pct": None}
+    values = curve.to_numpy(dtype=float)
+    daily = values[1:] / values[:-1] - 1
+    years = max(len(values) - 1, 1) / TRADING_DAYS
+    total = values[-1] / values[0] - 1
+    sd = float(np.std(daily, ddof=1)) if len(daily) > 1 else 0.0
+    peak = np.maximum.accumulate(values)
+    return {
+        "total_pct": round(total * 100, 2),
+        "annual_pct": round(((1 + total) ** (1 / years) - 1) * 100, 2) if total > -1 else -100.0,
+        "sharpe": round(float(np.mean(daily)) / sd * np.sqrt(TRADING_DAYS), 2) if sd > 0 else None,
+        "max_dd_pct": round(float(np.min(values / peak - 1)) * 100, 2),
+    }
+
+
+def stats(curve: pd.Series, taken: pd.DataFrame, open_counts: list[int] | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"trades": len(taken), **curve_stats(curve)}
+    pnl = taken["pnl_pct"].astype(float) if not taken.empty else pd.Series(dtype=float)
+    wins, losses = pnl[pnl > 0], pnl[pnl <= 0]
+    out["win_rate"] = round(float((pnl > 0).mean()), 3) if len(pnl) else None
+    out["avg_trade_pct"] = round(float(pnl.mean()), 2) if len(pnl) else None
+    out["avg_win_pct"] = round(float(wins.mean()), 2) if len(wins) else None
+    out["avg_loss_pct"] = round(float(losses.mean()), 2) if len(losses) else None
+    out["profit_factor"] = round(float(wins.sum() / -losses.sum()), 2) if len(losses) and losses.sum() < 0 else None
+    out["avg_open"] = round(float(np.mean(open_counts)), 1) if open_counts else None
+    return out
+
+
+def benchmark_curve(bars: pd.DataFrame, symbol: str, days: list[str]) -> pd.Series:
+    """The benchmark's closes over `days`, rescaled to start at 100."""
+    if bars.empty or not days:
+        return pd.Series(dtype=float)
+    closes = bars[bars["symbol"] == symbol].set_index("bar_date")["close"].astype(float)
+    closes = closes[~closes.index.duplicated(keep="last")].reindex(days).ffill().dropna()
+    return closes / closes.iloc[0] * 100 if len(closes) else closes
+
+
+def backtest(frame: pd.DataFrame, bars: pd.DataFrame, rule: Rule) -> dict[str, Any]:
+    """Run the rule on all calls and on older / newer calls separately.
+
+    Returns: picks (all candidate calls with taken/skip), curve, bench (benchmark curve over the same days),
+    stats, periods (a row per period: all, older, newer, with the benchmark's return), basis label."""
+    cfg = settings.edge()
+    benchmark = str(cfg.get("benchmark") or "SPY").upper()
+    calendar = sorted(bars.loc[bars["symbol"] == benchmark, "bar_date"].astype(str).unique()) if not bars.empty else []
+    if not calendar and not bars.empty:  # no benchmark history: fall back to every day any symbol traded
+        calendar = sorted(bars["bar_date"].astype(str).unique())
+    _column, label = scorecard.pick_basis(frame, rule.horizon, rule.basis)
+    picks = candidates(frame, rule, calendar)
+    result = simulate(picks, rule, calendar)
+    result["bench"] = benchmark_curve(bars, benchmark, list(result["curve"].index))
+    result["basis"] = label
+    result["benchmark"] = benchmark
+    periods = [{"period": "All", **_period_row(result, bars, benchmark)}]
+    if len(picks) >= 2:
+        cut = str(picks["fill_date"].iloc[int(len(picks) * (1 - float(cfg["oos_fraction"])))])
+        for name, part in (("Older", picks[picks["fill_date"] < cut]), (f"Newer (from {cut})", picks[picks["fill_date"] >= cut])):
+            run = simulate(part, rule, calendar)
+            run["bench"] = benchmark_curve(bars, benchmark, list(run["curve"].index))
+            periods.append({"period": name, **_period_row(run, bars, benchmark)})
+    result["periods"] = pd.DataFrame(periods)
+    return result
+
+
+def _period_row(run: dict[str, Any], bars: pd.DataFrame, benchmark: str) -> dict[str, Any]:
+    s = run["stats"]
+    bench = curve_stats(run["bench"])
+    return {
+        "trades": s["trades"], "win_rate": s["win_rate"], "avg_trade_pct": s["avg_trade_pct"],
+        "total_pct": s["total_pct"], "annual_pct": s["annual_pct"], "sharpe": s["sharpe"],
+        "max_dd_pct": s["max_dd_pct"], "bench_total_pct": bench["total_pct"], "bench_sharpe": bench["sharpe"],
+        "start": run["curve"].index[0] if len(run["curve"]) else None,
+        "end": run["curve"].index[-1] if len(run["curve"]) else None,
+    }
