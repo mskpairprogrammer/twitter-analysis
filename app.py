@@ -5,7 +5,12 @@ Run with: streamlit run app.py
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import streamlit as st
+from streamlit.runtime.scriptrunner_utils.exceptions import StopException
+
+from trade_ideas.ui import page_assistant
 
 SOURCES: dict[str, list[st.Page]] = {
     "X": [
@@ -49,7 +54,7 @@ def source_of(page: st.Page) -> str:
     return next(name for name, pages in SOURCES.items() if any(p.url_path == page.url_path for p in pages))
 
 
-def render_switcher(current: st.Page) -> None:
+def render_switcher(current: st.Page):
     source = source_of(current)
     remembered = st.session_state.setdefault("last_page", {})
     remembered[source] = current
@@ -74,15 +79,29 @@ def render_switcher(current: st.Page) -> None:
             st.switch_page(remembered.get(choice) or SOURCES[choice][0])
         for page in SOURCES[source]:
             st.page_link(page)
+        slot = st.container()
         st.divider()
+    return slot
 
 
 def main() -> None:
     st.set_page_config(page_title="Trading Tips", page_icon="📈", layout="wide")
     st.session_state["_app_shell"] = True
     current = st.navigation([page for pages in SOURCES.values() for page in pages], position="hidden")
-    render_switcher(current)
-    current.run()
+    slot = render_switcher(current)
+    page_assistant.install()
+    page_assistant.start()
+    script = getattr(current, "_page", None)
+    script = str(script) if isinstance(script, (str, Path)) else None
+    try:
+        current.run()
+    except StopException:  # st.stop() part-way: what the page showed so far still counts
+        page_assistant.finish(slot, current.url_path, current.title, script)
+        raise
+    except BaseException:
+        page_assistant.stop()
+        raise
+    page_assistant.finish(slot, current.url_path, current.title, script)
 
 
 if __name__ == "__main__":

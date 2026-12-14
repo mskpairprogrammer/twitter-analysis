@@ -9,9 +9,9 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from trade_ideas.combined import auto_pipeline
 from trade_ideas.combined import market_brief
 from trade_ideas.core import analytics
+from trade_ideas.core import medallion
 from trade_ideas.core import settings
 
 STANCES = {"long": ("🟢", "Long"), "short": ("🔴", "Short"), "event": ("📅", "Event"),
@@ -52,6 +52,9 @@ def data_strip(row: dict | None) -> str:
         parts.append(" · ".join(f"{named.get(source, source)} {_calls(side)}" for source, side in calls.items()))
     if row.get("earnings"):
         parts.append(f"earnings {row['earnings']}")
+    if level := row.get("gamma"):
+        parts.append(f"gamma {level['regime']} (flip {level['flip'] or '—'}, call wall {level['call_wall'] or '—'}, "
+                     f"put wall {level['put_wall'] or '—'})")
     return " · ".join(parts)
 
 
@@ -136,7 +139,7 @@ def main() -> None:
         st.warning("That brief couldn't be read.")
         return
     snapshot = brief["snapshot"] or {}
-    wait = market_brief.minutes_until_due(path, market_open=auto_pipeline.market_open())
+    wait = market_brief.minutes_until_due(path, market_open=medallion.market_open())
     newest_failed = past[0] if past and past[0]["status"] == "error" else None
     st.caption(f"Written {_when(brief['at'])} by {brief['model']} · "
                + (f"next automatic brief in about {wait:.0f} min" if cfg["enabled"] else "automatic briefs are off")

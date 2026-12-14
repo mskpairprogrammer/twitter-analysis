@@ -154,6 +154,24 @@ def stocktwits() -> dict[str, Any]:
         return defaults
 
 
+SCHWAB_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "token_file": "schwab_tokens.json",
+    "gex_symbols": ["NVDA", "SPY", "QQQ"],
+    "gex_strikes": 80,
+    "gex_days": 45,
+    "import_days": 7,
+}
+
+
+def schwab() -> dict[str, Any]:
+    """Schwab settings with defaults (`[schwab]` in config.toml)."""
+    try:
+        return {**SCHWAB_DEFAULTS, **section("schwab")}
+    except KeyError:
+        return dict(SCHWAB_DEFAULTS)
+
+
 BRIEF_DEFAULTS: dict[str, Any] = {
     "enabled": True,
     "model": "",
@@ -178,6 +196,24 @@ def brief() -> dict[str, Any]:
         return {**BRIEF_DEFAULTS, **section("brief")}
     except KeyError:
         return dict(BRIEF_DEFAULTS)
+
+
+ASSISTANT_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "model": "",
+    "max_table_rows": 30,
+    "max_page_chars": 60000,
+    "max_source_chars": 40000,
+    "panel_width": 420,
+}
+
+
+def assistant() -> dict[str, Any]:
+    """Page assistant settings with defaults (`[assistant]` in config.toml)."""
+    try:
+        return {**ASSISTANT_DEFAULTS, **section("assistant")}
+    except KeyError:
+        return dict(ASSISTANT_DEFAULTS)
 
 
 PIPELINE_DEFAULTS: dict[str, Any] = {

@@ -79,7 +79,7 @@ class PipelineTests(TempDb):
             auto_pipeline, "run_likes", return_value="Stocktwits +0"
         ), patch.object(auto_pipeline, "run_youtube", return_value="0 new likes, 0 new uploads"), patch.object(
             auto_pipeline, "run_brief", return_value="5 ideas"
-        ):
+        ), patch.object(auto_pipeline, "run_schwab", return_value="gamma NVDA positive"):
             result = auto_pipeline.run_pipeline(self.path, sleep=lambda _s: None, log=logs.append, **kwargs)
         return result, logs, gemini_calls, review_calls, st_run
 

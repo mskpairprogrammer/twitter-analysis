@@ -716,6 +716,18 @@ class FlowJournalTests(unittest.TestCase):
                 self.assertEqual(len(at.exception), 0, at.exception)
             row = flow_journal.evaluate(flow_journal.trades(path)).iloc[0]
             self.assertEqual((row.status, row.pnl, row.label), ("closed", 170.0, "textbook"))
+            # Notes and the checklist are editable in the review form.
+            with patch.dict(os.environ, {"DB_PATH": str(path)}):
+                at = AppTest.from_file(page, default_timeout=30).run(timeout=30)
+                review_notes = [t for t in at.text_area if t.label == "Notes"][0]
+                review_notes.set_value("Waited for the second failure this time.")
+                next(s for s in at.selectbox if s.label == "Confirmation").set_value("double failure")
+                next(s for s in at.selectbox if s.label == "Location").set_value("discount")
+                next(b for b in at.button if b.label == "Save").click().run(timeout=30)
+                self.assertEqual(len(at.exception), 0, at.exception)
+            row = flow_journal.trades(path).iloc[0]
+            self.assertEqual((row.notes, row.confirmation, row.location),
+                             ("Waited for the second failure this time.", "double failure", "discount"))
 
 
 def five_minute_bars(symbol, day, start, rows):
@@ -870,6 +882,72 @@ class FlowJournalOutcomeTests(unittest.TestCase):
             flow_journal.update_trade(path, trade, target2=128.0)
             reset = flow_journal.trades(path).set_index("id").loc[trade]
             self.assertTrue(pd.isna(reset.settled_at) and pd.isna(reset.run_r) and pd.isna(reset.target2_outcome))
+
+    def test_checklist_notes_and_session_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "c.db"
+            add = dict(ticker="NVDA", instrument="stock", action="buy", quantity=1, underlying_entry=125.05,
+                       support=125.0, resistance=126.2)
+            first = flow_journal.add_trade(path, opened_at="2026-12-11T08:40:00-06:00", entry_price=125.0,
+                                           gamma_regime="negative", call_wall=130, put_wall=120, gamma_flip=126.5,
+                                           location="discount", fib_pocket="yes", confirmation="double failure",
+                                           notes="  felt calm  ", **add)
+            second = flow_journal.add_trade(path, opened_at="2026-12-11T09:10:00-06:00", entry_price=125.0, **add)
+            third = flow_journal.add_trade(path, opened_at="2026-12-11T10:45:00-06:00", **add)
+            flow_journal.add_trade(path, opened_at="2026-12-11T09:00:00-06:00", status="passed", **add)
+            flow_journal.update_trade(path, first, status="closed", exit_price=124.0)   # loss
+            flow_journal.update_trade(path, second, status="closed", exit_price=124.5)  # loss
+            with self.assertRaisesRegex(ValueError, "location must be one of"):
+                flow_journal.update_trade(path, third, location="cheap")
+            with self.assertRaisesRegex(ValueError, "confirmation must be one of"):
+                flow_journal.add_trade(path, opened_at="2026-12-11T10:00:00-06:00", confirmation="maybe", **add)
+            flow_journal.update_trade(path, third, notes="after two losses", location="premium")
+            rows = flow_journal.evaluate(flow_journal.trades(path)).set_index("id")
+            self.assertEqual(rows.loc[first, "notes"], "felt calm")
+            self.assertEqual((rows.loc[first, "gamma_regime"], rows.loc[first, "gamma_flip"]), ("negative", 126.5))
+            self.assertEqual(rows.loc[third, "location"], "premium")
+            # 08:40 CST = 9:40 New York, 10 minutes after the open; 10:45 CST = 11:45 New York, 135 minutes.
+            self.assertEqual(list(rows.loc[[first, second, third], "minutes_after_open"]), [10, 40, 135])
+            self.assertEqual(list(rows.loc[[first, second, third], "trade_of_day"]), [1, 2, 3])
+            self.assertEqual(list(rows.loc[[first, second, third], "losses_before"]), [0, 1, 2])
+            self.assertTrue(rows["trade_of_day"][rows["status"] == "passed"].isna().all())
+            self.assertEqual([flow_journal.minutes_bucket(m) for m in (-5, 10, 40, 105, None)],
+                             ["pre-market", "first 30 min", "30-90 min", "after 90 min", None])
+
+    def test_outcome_table_splits_by_checklist(self):
+        frame = pd.DataFrame({
+            "status": ["closed"] * 4, "label": [None] * 4, "rr": [1.0] * 4, "mfe_r": [1.0] * 4, "run_r": [1.0] * 4,
+            "target2_outcome": [None] * 4,
+            "pattern_outcome": [flow_journal.TARGET_FIRST, flow_journal.TARGET_FIRST, flow_journal.BROKE_FIRST,
+                                flow_journal.BROKE_FIRST],
+            "gamma_regime": ["negative", "negative", "positive", None], "location": [None] * 4,
+            "fib_pocket": [None] * 4, "confirmation": ["double failure", "double failure", "none", "none"],
+            "minutes_after_open": [10, 20, 100, 120], "losses_before": [0, 0, 1, 2],
+        })
+        table = flow_journal.outcome_table(frame).set_index("group")
+        self.assertEqual(table.loc["gamma: negative", "hit_rate"], 1.0)
+        self.assertEqual(table.loc["gamma: positive", "settled"], 1)
+        self.assertEqual(table.loc["confirmation: none", "hit_rate"], 0.0)
+        self.assertEqual(table.loc["time: first 30 min", "settled"], 2)
+        self.assertEqual(table.loc["time: after 90 min", "broke_first"], 2)
+        self.assertEqual(table.loc["losses before: 2+", "settled"], 1)
+        self.assertNotIn("location: discount", table.index)
+
+    def test_third_version_table_gains_checklist_and_notes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "v3.db"
+            v3 = flow_journal._SCHEMA.split(",\n    gamma_regime")[0] + "\n);"
+            self.assertNotIn("notes", v3)
+            with contextlib.closing(medallion.connect(path)) as db:
+                db.executescript(v3)
+                db.execute("INSERT INTO flow_trades (created_at, opened_at, ticker, instrument, action, quantity, "
+                           "target2) VALUES ('t', '2026-12-11T10:07:00-06:00', 'NVDA', 'put', 'sell', 1, 127)")
+                db.commit()
+            frame = flow_journal.trades(path)
+            self.assertEqual(frame.loc[0, "target2"], 127)
+            flow_journal.update_trade(path, int(frame.loc[0, "id"]), notes="added later", confirmation="single failure")
+            row = flow_journal.trades(path).iloc[0]
+            self.assertEqual((row.notes, row.confirmation), ("added later", "single failure"))
 
     def test_second_version_table_gains_target2_columns(self):
         with tempfile.TemporaryDirectory() as directory:

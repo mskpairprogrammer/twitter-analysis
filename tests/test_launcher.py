@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +15,7 @@ class LauncherTests(unittest.TestCase):
             patch.object(launch_app, "LOG_DIR", root / "logs"),
             patch.object(launch_app, "DASHBOARD_LOG", root / "logs" / "dashboard.log"),
             patch.object(launch_app, "APP_PROFILE_DIR", root / "logs" / "app_window_profile"),
+            patch.object(launch_app, "maximize_window_of"),
         ]
         for item in patches:
             item.start()
@@ -41,8 +43,36 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(cmd[0], str(browser))
         self.assertIn("--app=http://127.0.0.1:8502", cmd)
         self.assertIn(f"--user-data-dir={launch_app.APP_PROFILE_DIR}", cmd)
+        self.assertIn("--start-maximized", cmd)
+        if launch_app.os.name == "nt":
+            self.assertEqual(popen.call_args.kwargs["startupinfo"].wShowWindow, 3)
         browser_proc.wait.assert_called_once()
         stop_st.assert_called_once_with(server)
+
+    def test_launch_maximizes_the_opened_window(self):
+        browser_proc = Mock(pid=222)
+        with patch.object(launch_app, "server_healthy", return_value=True), \
+                patch.object(launch_app.subprocess, "Popen", return_value=browser_proc):
+            launch_app.launch(browser_path=Path("chrome.exe"))
+        for _ in range(100):  # the maximize runs on a background thread
+            if launch_app.maximize_window_of.called:
+                break
+            launch_app.time.sleep(0.01)
+        launch_app.maximize_window_of.assert_called_once_with(222)
+
+    def test_prefer_maximized_flips_the_saved_window_placement(self):
+        prefs = launch_app.APP_PROFILE_DIR / "Default" / "Preferences"
+        self.assertFalse(launch_app.prefer_maximized())  # no profile yet
+        prefs.parent.mkdir(parents=True)
+        placement = {"127": {"0": {"1_/": {"maximized": False, "left": 10, "right": 1060}}}}
+        prefs.write_text(json.dumps({"browser": {"app_window_placement": placement}, "other": {"maximized": False}}),
+                         encoding="utf-8")
+        self.assertTrue(launch_app.prefer_maximized())
+        saved = json.loads(prefs.read_text(encoding="utf-8"))
+        self.assertTrue(saved["browser"]["app_window_placement"]["127"]["0"]["1_/"]["maximized"])
+        self.assertEqual(saved["browser"]["app_window_placement"]["127"]["0"]["1_/"]["right"], 1060)
+        self.assertFalse(saved["other"]["maximized"])  # only the app window placement is touched
+        self.assertFalse(launch_app.prefer_maximized())  # already maximized: nothing to change
 
     def test_launch_keeps_server_alive_on_fast_browser_handoff(self):
         server = Mock(pid=111)
