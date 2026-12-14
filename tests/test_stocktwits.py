@@ -1499,8 +1499,8 @@ class PageTests(unittest.TestCase):
             with patch.dict(os.environ, {"DB_PATH": str(db_path)}):
                 at = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
             self.assertEqual(len(at.exception), 0, at.exception)
-            # The app opens on the Combined ideas page.
-            self.assertEqual(at.title[0].value, "🧭 Combined top ideas")
+            # The app opens on the Market brief page.
+            self.assertEqual(at.title[0].value, "🗞️ Market brief")
 
     def test_combined_page_disables_consolidate_without_gemini_key(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1968,6 +1968,8 @@ class PageTests(unittest.TestCase):
             ):
                 at = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
+                # The app opens on Market brief, which has no date panel: start from Combined ideas.
+                at.switch_page("trade_ideas/pages/combined/combined_ideas.py").run(timeout=30)
                 at.sidebar.radio[0].set_value("Last 30 days").run(timeout=30)
                 for page in ("trade_ideas/pages/stocktwits/feed.py", "trade_ideas/pages/combined/combined_ideas.py", "trade_ideas/pages/x/dashboard.py"):
                     with self.subTest(page=page):
@@ -1985,6 +1987,7 @@ class PageTests(unittest.TestCase):
                 )
                 # A new browser session reopens with the saved choice (the pipeline reads the same one).
                 fresh = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
+                fresh.switch_page("trade_ideas/pages/combined/combined_ideas.py").run(timeout=30)
                 self.assertEqual(next(r for r in fresh.sidebar.radio if r.label == "Period").value, "Custom")
                 self.assertEqual(
                     next(d for d in fresh.sidebar.date_input if d.label == "Created from").value, date(2026, 11, 1)

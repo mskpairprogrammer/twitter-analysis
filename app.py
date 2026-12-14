@@ -19,8 +19,9 @@ SOURCES: dict[str, list[st.Page]] = {
     ],
     "Combined": [
         st.Page(
-            "trade_ideas/pages/combined/combined_ideas.py", title="Combined ideas", icon="🧭", url_path="combined", default=True
+            "trade_ideas/pages/combined/brief_page.py", title="Market brief", icon="🗞️", url_path="brief", default=True
         ),
+        st.Page("trade_ideas/pages/combined/combined_ideas.py", title="Combined ideas", icon="🧭", url_path="combined"),
         st.Page("trade_ideas/pages/combined/taste_page.py", title="For you", icon="⭐", url_path="for-you"),
         st.Page("trade_ideas/pages/combined/youtube_page.py", title="YouTube for you", icon="📺", url_path="youtube"),
         st.Page("trade_ideas/pages/combined/automation_page.py", title="Automation", icon="⏱️", url_path="automation"),

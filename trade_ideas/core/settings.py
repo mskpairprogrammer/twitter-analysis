@@ -154,6 +154,32 @@ def stocktwits() -> dict[str, Any]:
         return defaults
 
 
+BRIEF_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "model": "",
+    "interval_market_minutes": 60,
+    "interval_minutes": 240,
+    "watchlist": "",
+    "watchlist_pages": 2,
+    "trending_limit": 25,
+    "sentiment_symbols": 15,
+    "stocktwits_budget_s": 90,
+    "watchlist_symbols": 10,
+    "trending_symbols": 10,
+    "local_symbols": 8,
+    "max_candidates": 22,
+    "calls_days": 3,
+}
+
+
+def brief() -> dict[str, Any]:
+    """Market brief settings with defaults (`[brief]` in config.toml)."""
+    try:
+        return {**BRIEF_DEFAULTS, **section("brief")}
+    except KeyError:
+        return dict(BRIEF_DEFAULTS)
+
+
 PIPELINE_DEFAULTS: dict[str, Any] = {
     "task_name": "TradeIdeasPipeline",
     "interval_minutes": 60,

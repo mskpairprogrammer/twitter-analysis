@@ -1,0 +1,369 @@
+"""Market brief: trade ideas from your Stocktwits watchlist and trending list, checked against your own data.
+
+Each brief is built in two steps and saved, so the Market brief page always has the latest one:
+
+1. **Gather** (no AI): Stocktwits trending symbols, the messages on your watchlist (which symbols it is
+   talking about, and which way), Stocktwits sentiment for the busiest names, then for each candidate:
+   your stored X / Stocktwits-feed / YouTube calls over the last `calls_days`, price action from daily
+   bars (1-day and 5-day change, distance from the 50-day average and the 52-week high), and upcoming
+   earnings. The market backdrop adds SPY, QQQ and the YouTube channel agreement panel.
+2. **Write**: Gemini turns that snapshot into a short backdrop and a handful of ideas (stance, the signal
+   behind it, what argues against it, and a plan with a trigger and a stop), using only the numbers given.
+
+If Stocktwits can't be reached (sign-in expired, rate limit), the brief is still written from your stored
+calls and prices, and says so. The pipeline refreshes it every `interval_market_minutes` while the US
+market is open and every `interval_minutes` otherwise; the page's Refresh button makes one any time.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections import Counter
+from contextlib import closing
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+from pydantic import BaseModel, Field
+
+from trade_ideas.core import earnings
+from trade_ideas.core import extractors
+from trade_ideas.core import market_data
+from trade_ideas.core import markets
+from trade_ideas.core import medallion
+from trade_ideas.core import settings
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS market_briefs (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    at        TEXT NOT NULL,
+    status    TEXT NOT NULL,          -- ok | error
+    trigger   TEXT NOT NULL,          -- auto | manual
+    model     TEXT,
+    snapshot  TEXT,                   -- JSON: everything the brief was written from
+    brief     TEXT,                   -- JSON: Brief
+    error     TEXT
+);
+"""
+BACKDROP = ("SPY", "QQQ")
+_LOCK = threading.Lock()
+
+PROMPT = """You write a short market brief for one active trader, from a JSON snapshot of data.
+
+The snapshot has: Stocktwits trending symbols (price, % change, watchers); what the trader's Stocktwits
+watchlist is talking about (mentions, bullish/bearish tags); Stocktwits sentiment scores (0-100 with a
+label); and per candidate symbol the trader's own stored calls over the last few days by source (X,
+stocktwits = their followed feed, youtube = channel views), daily price action (1d and 5d % change,
+% from the 50-day average, % from the 52-week high, ATR %), and upcoming earnings dates. `backdrop` has
+SPY/QQQ price action and which way YouTube channels agree on markets.
+
+Write:
+- `backdrop`: 2-3 sentences on the market (index trend, risk mood, this week's key events from the data).
+- `ideas`: 4 to 7 of the most actionable ideas, best first. Prefer names where several sources agree, or
+  where sources clearly disagree with each other or with the price trend (say which is likely right and
+  why). Event setups around earnings are useful; so are "avoid" calls on falling knives.
+  For each idea:
+  * `symbol`: the ticker as given.
+  * `stance`: long | short | event | avoid | watch.
+  * `headline`: under 12 words.
+  * `signal`: the evidence for it, citing the actual numbers (calls by source, sentiment score, % moves).
+  * `caution`: what argues against it, with numbers.
+  * `plan`: a concrete trigger, where the stop goes (a price or level derived from the data, e.g. the
+    last close, the 50-day average, a % below), and when to exit. Never hold through earnings unless
+    the stance is `event`, and then prefer defined-risk options.
+  * `confidence`: low | medium | high. High only when 3+ independent signals agree with the trend.
+Use only the data given; don't invent news, prices or levels. Plain language, no hype, no disclaimers."""
+
+
+class Idea(BaseModel):
+    symbol: str
+    stance: Literal["long", "short", "event", "avoid", "watch"]
+    headline: str
+    signal: str
+    caution: str
+    plan: str
+    confidence: Literal["low", "medium", "high"]
+
+
+class Brief(BaseModel):
+    backdrop: str
+    ideas: list[Idea] = Field(default_factory=list)
+
+
+def ensure_schema(db) -> None:
+    db.executescript(_SCHEMA)
+    db.commit()
+
+
+# ------------------------------------------------------------------ gather
+
+
+def _mentions(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Per symbol on the watchlist feed: messages, and how many were tagged bullish / bearish."""
+    counts, bulls, bears = Counter(), Counter(), Counter()
+    for message in messages:
+        symbols = {str(s).upper() for s in message.get("symbols") or [] if s}
+        for symbol in symbols:
+            counts[symbol] += 1
+            bulls[symbol] += message.get("sentiment") == "Bullish"
+            bears[symbol] += message.get("sentiment") == "Bearish"
+    return [{"symbol": s, "messages": n, "bullish": bulls[s], "bearish": bears[s]} for s, n in counts.most_common()]
+
+
+def stocktwits_data(cfg: dict[str, Any], local_symbols: list[str], *, run: Callable | None = None) -> dict[str, Any]:
+    """Trending, watchlist mentions and sentiment from Stocktwits in one MCP session."""
+    import time
+
+    from trade_ideas.stocktwits import stocktwits_client
+
+    run = run or stocktwits_client.run
+
+    async def work(session) -> dict[str, Any]:
+        if hasattr(session, "deadline"):
+            session.deadline = time.monotonic() + float(cfg["stocktwits_budget_s"])
+        out: dict[str, Any] = {"trending": [], "watchlist": None, "mentions": [], "sentiment": {}}
+        trending = await session.call("get_trending_symbols", asset_class="all", limit=int(cfg["trending_limit"]))
+        out["trending"] = [
+            {"symbol": t.get("symbol"), "title": t.get("title"), "price": t.get("price"),
+             "change_pct": round(float(t["change"]), 2) if t.get("change") is not None else None,
+             "watchers": t.get("watchers"), "rank": t.get("rank")}
+            for t in (trending or {}).get("symbols") or [] if t.get("symbol")]
+        listing = await session.call("get_watchlist_feed")
+        lists = (listing or {}).get("watchlists") or []
+        wanted = str(cfg.get("watchlist") or "").strip().lower()
+        chosen = next((w for w in lists if str(w.get("name", "")).lower() == wanted), lists[0] if lists else None)
+        messages: list[dict[str, Any]] = []
+        if chosen:
+            out["watchlist"] = chosen.get("name")
+            cursor = None
+            for _ in range(int(cfg["watchlist_pages"])):
+                page = await session.call("get_watchlist_feed", watchlist_id=int(chosen["id"]), limit=50, max=cursor)
+                batch = (page or {}).get("messages") or []
+                messages += batch
+                cursor = ((page or {}).get("cursor") or {}).get("max")
+                if not batch or not (page or {}).get("more") or not cursor:
+                    break
+        out["watchlist_messages"] = len(messages)
+        out["mentions"] = _mentions(messages)
+        order = [m["symbol"] for m in out["mentions"][:10]] + [t["symbol"] for t in out["trending"]] + local_symbols
+        for symbol in list(dict.fromkeys(order))[: int(cfg["sentiment_symbols"])]:
+            try:
+                found = await session.call("get_sentiment", symbol=symbol)
+            except stocktwits_client.BudgetExceededError:
+                break
+            except stocktwits_client.StocktwitsError:
+                continue
+            if isinstance(found, dict):
+                out["sentiment"][symbol] = {"score": found.get("score"), "label": found.get("label"),
+                                            "bullish_pct": found.get("bullish_pct")}
+        return out
+
+    return run(work)
+
+
+def local_calls(path: Path, days: int, today: date) -> dict[str, dict[str, dict[str, int]]]:
+    """{market: {source: {"bullish": n, "bearish": n}}} from stored X, Stocktwits-feed and YouTube calls."""
+    from trade_ideas.edge import scorecard
+
+    calls = scorecard.collect_calls(path, youtube=True)
+    if calls.empty:
+        return {}
+    recent = calls[calls["call_date"].astype(str) >= (today - timedelta(days=days)).isoformat()]
+    out: dict[str, dict[str, dict[str, int]]] = {}
+    for (ticker, source, direction), n in recent.groupby(["ticker", "source", "direction"]).size().items():
+        side = out.setdefault(markets.market_of(ticker), {}).setdefault(str(source), {"bullish": 0, "bearish": 0})
+        side["bullish" if int(direction) > 0 else "bearish"] += int(n)
+    return out
+
+
+def price_action(path: Path, symbols: list[str]) -> dict[str, dict[str, float | None]]:
+    """Per symbol from cached daily bars: last close and date, 1d/5d %, % from the 50-day average and 52-week high."""
+    bars = market_data.load_bars(path, symbols)
+    out: dict[str, dict[str, float | None]] = {}
+    for symbol, group in bars.groupby("symbol"):
+        frame = group.sort_values("bar_date")
+        close = frame["close"].astype(float).dropna()
+        if len(close) < 2:
+            continue
+        last = float(close.iloc[-1])
+        tech = market_data.technicals(frame)
+
+        def pct(a: float, b: float) -> float | None:
+            return round((a / b - 1) * 100, 1) if b else None
+
+        out[str(symbol)] = {
+            "close": round(last, 2), "as_of": str(frame["bar_date"].iloc[-1]),
+            "chg_1d_pct": pct(last, float(close.iloc[-2])),
+            "chg_5d_pct": pct(last, float(close.iloc[-6])) if len(close) >= 6 else None,
+            "vs_50d_pct": round(tech["dist_sma50_pct"], 1) if tech["dist_sma50_pct"] is not None else None,
+            "from_52w_high_pct": pct(last, float(close.tail(252).max())),
+            "atr_pct": round(tech["atr_pct"], 1) if tech["atr_pct"] is not None else None,
+        }
+    return out
+
+
+def gather(path: Path, *, now: datetime | None = None, stocktwits: Callable[..., dict[str, Any]] | None = None,
+           refresh_prices: bool = True) -> dict[str, Any]:
+    """The snapshot a brief is written from (see the module docstring). Never raises for one bad source."""
+    cfg = settings.brief()
+    moment = now or datetime.now(timezone.utc)
+    today = moment.astimezone(medallion.market_tz()).date()
+    notes: list[str] = []
+    calls = local_calls(path, int(cfg["calls_days"]), today)
+    busiest = sorted(calls, key=lambda m: -sum(v for side in calls[m].values() for v in side.values()))
+    st: dict[str, Any] = {"trending": [], "watchlist": None, "mentions": [], "sentiment": {}, "watchlist_messages": 0}
+    try:
+        st = (stocktwits or stocktwits_data)(cfg, busiest[:10])
+    except Exception as error:  # noqa: BLE001 - the brief still works from stored data
+        notes.append(f"Stocktwits unavailable ({error}); trending, watchlist and sentiment are missing.")
+    candidates = list(dict.fromkeys(
+        [m["symbol"] for m in st["mentions"][: int(cfg["watchlist_symbols"])]]
+        + [t["symbol"] for t in st["trending"][: int(cfg["trending_symbols"])]]
+        + busiest[: int(cfg["local_symbols"])]))
+    index_markets = {markets.market_of(b) for b in BACKDROP}  # SPY/SPX/ES and QQQ/NDX/NQ go in the backdrop
+    seen: set[str] = set(index_markets)
+    unique = []
+    for symbol in candidates:  # BTC.X from Stocktwits and BTC from your calls are one market: keep the first
+        if symbol and (market := markets.market_of(symbol)) not in seen:
+            seen.add(market)
+            unique.append(symbol)
+    candidates = unique[: int(cfg["max_candidates"])]
+    priced = [markets.priced_as(c) for c in candidates]
+    if refresh_prices:
+        try:
+            market_data.refresh(path, [*BACKDROP, *priced])
+            earnings.refresh(path, today, days=10)
+        except Exception as error:  # noqa: BLE001
+            notes.append(f"Price refresh failed ({error}); using cached prices.")
+    prices = price_action(path, [*BACKDROP, *priced])
+    upcoming = earnings.upcoming(path, priced, start=today, days=10)
+    trending = {t["symbol"]: t for t in st["trending"]}
+    mentions = {m["symbol"]: m for m in st["mentions"]}
+    rows = []
+    for symbol, quoted in zip(candidates, priced):
+        rows.append({
+            "symbol": symbol,
+            "trending": {k: trending[symbol].get(k) for k in ("rank", "change_pct", "watchers")} if symbol in trending else None,
+            "watchlist": {k: mentions[symbol][k] for k in ("messages", "bullish", "bearish")} if symbol in mentions else None,
+            "stocktwits_sentiment": st["sentiment"].get(symbol),
+            "your_calls": calls.get(markets.market_of(symbol), {}),
+            "price": prices.get(quoted),
+            "earnings": upcoming.get(quoted),
+        })
+    alignment: list[dict[str, Any]] = []
+    try:
+        from trade_ideas.youtube import yt_summary
+
+        alignment = [{"market": a["name"], "direction": a["direction"], "channels": len(a["channels"]),
+                      "disagree": len(a["against"])} for a in yt_summary.alignment(path, now=moment)]
+    except Exception:  # noqa: BLE001 - YouTube is optional
+        pass
+    return {
+        "at": moment.isoformat(timespec="seconds"), "today": today.isoformat(), "notes": notes,
+        "watchlist": st.get("watchlist"), "watchlist_messages": st.get("watchlist_messages", 0),
+        "trending": st["trending"], "mentions": st["mentions"][:20],
+        "backdrop": {"prices": {s: prices.get(s) for s in BACKDROP},
+                     "your_calls": {m: calls.get(m, {}) for m in ("SPX", "NDX")},
+                     "youtube_agreement": alignment},
+        "candidates": rows,
+    }
+
+
+# ------------------------------------------------------------------ write and store
+
+
+def ask_gemini(model: str, snapshot: dict[str, Any]) -> Brief:
+    from google import genai
+    from google.genai import types
+
+    if missing := extractors.missing_key("gemini"):
+        raise ValueError(f"Set {missing} in .env to write market briefs")
+    client = genai.Client(http_options=types.HttpOptions(timeout=180_000))
+    response = client.models.generate_content(
+        model=model, contents=json.dumps(snapshot, separators=(",", ":")),
+        config=types.GenerateContentConfig(system_instruction=PROMPT, response_mime_type="application/json",
+                                           response_schema=Brief, temperature=0.3),
+    )
+    if not response.text:
+        raise ValueError("Gemini returned no brief")
+    return Brief.model_validate_json(response.text)
+
+
+def model_name() -> str:
+    cfg = settings.brief()
+    chosen = str(cfg.get("model") or "").strip() or settings.gemini_chat_default()
+    return extractors.resolve_settings("gemini", chosen or None)[1]
+
+
+def make(path: Path, *, trigger: str = "manual", gather_fn: Callable[[Path], dict[str, Any]] | None = None,
+         ask: Callable[[str, dict[str, Any]], Brief] = ask_gemini, now: datetime | None = None) -> dict[str, Any]:
+    """Gather, write and save one brief; returns it as `load` would. A failure is saved too, then raised."""
+    if not _LOCK.acquire(blocking=False):
+        raise RuntimeError("a market brief is already being written")
+    try:
+        model = model_name()
+        snapshot: dict[str, Any] | None = None
+        try:
+            snapshot = (gather_fn or gather)(path)
+            brief = ask(model, snapshot)
+            status, body, error = "ok", brief.model_dump_json(), None
+        except Exception as failure:  # noqa: BLE001 - recorded, then re-raised for the caller
+            status, body, error = "error", None, f"{type(failure).__name__}: {failure}"[:500]
+        at = (now or datetime.now(timezone.utc)).isoformat(timespec="seconds")
+        with closing(medallion.connect(path)) as db:
+            ensure_schema(db)
+            db.execute("INSERT INTO market_briefs(at, status, trigger, model, snapshot, brief, error) VALUES (?,?,?,?,?,?,?)",
+                       (at, status, trigger, model, json.dumps(snapshot) if snapshot else None, body, error))
+            db.commit()
+        if error:
+            raise RuntimeError(error)
+        return latest(path)  # type: ignore[return-value]
+    finally:
+        _LOCK.release()
+
+
+def _row(row: tuple) -> dict[str, Any]:
+    keys = ("id", "at", "status", "trigger", "model", "snapshot", "brief", "error")
+    out = dict(zip(keys, row))
+    out["snapshot"] = json.loads(out["snapshot"]) if out["snapshot"] else None
+    out["brief"] = json.loads(out["brief"]) if out["brief"] else None
+    return out
+
+
+def latest(path: Path, *, ok_only: bool = True) -> dict[str, Any] | None:
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        row = db.execute("SELECT id, at, status, trigger, model, snapshot, brief, error FROM market_briefs "
+                         + ("WHERE status = 'ok' " if ok_only else "") + "ORDER BY id DESC LIMIT 1").fetchone()
+    return _row(row) if row else None
+
+
+def history(path: Path, limit: int = 30) -> list[dict[str, Any]]:
+    """Recent briefs (newest first), without their snapshots: id, at, status, trigger, error."""
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        rows = db.execute("SELECT id, at, status, trigger, error FROM market_briefs ORDER BY id DESC LIMIT ?",
+                          (int(limit),)).fetchall()
+    return [dict(zip(("id", "at", "status", "trigger", "error"), r)) for r in rows]
+
+
+def load(path: Path, brief_id: int) -> dict[str, Any] | None:
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        row = db.execute("SELECT id, at, status, trigger, model, snapshot, brief, error FROM market_briefs "
+                         "WHERE id = ?", (int(brief_id),)).fetchone()
+    return _row(row) if row else None
+
+
+def minutes_until_due(path: Path, *, market_open: bool, now: datetime | None = None) -> float:
+    """0 when a scheduled brief is due; else minutes until it is (failed attempts count, so it can't spin)."""
+    cfg = settings.brief()
+    interval = float(cfg["interval_market_minutes"] if market_open else cfg["interval_minutes"])
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        last = db.execute("SELECT at FROM market_briefs ORDER BY id DESC LIMIT 1").fetchone()
+    if not last:
+        return 0.0
+    age = ((now or datetime.now(timezone.utc)) - datetime.fromisoformat(last[0])).total_seconds() / 60
+    return max(0.0, interval - age)

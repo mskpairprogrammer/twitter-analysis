@@ -231,6 +231,24 @@ align_hours = 48                # views from videos published this recently
 align_min_channels = 2          # channels on one side needed
 align_agreement = 0.66          # ... and their share of all the votes (2 vs 1 qualifies, 2 vs 2 doesn't)
 
+# Market brief (the app's main page): ideas from your Stocktwits watchlist and trending list, checked
+# against your own X / Stocktwits / YouTube calls, prices and earnings dates, written by Gemini.
+[brief]
+enabled = true                  # the pipeline writes a fresh brief on the schedule below
+model = ""                      # Gemini model; "" = [llm] gemini_chat_default
+interval_market_minutes = 60    # how often while the US market is open
+interval_minutes = 240          # how often otherwise
+watchlist = ""                  # Stocktwits watchlist name; "" = your first watchlist
+watchlist_pages = 2             # 50 watchlist messages per page
+trending_limit = 25             # trending symbols fetched
+sentiment_symbols = 15          # Stocktwits sentiment looked up for this many of the busiest names
+stocktwits_budget_s = 90        # stop calling Stocktwits after this long (its rate limit is ~1 call / 5 s)
+watchlist_symbols = 10          # candidates: the most-discussed watchlist names ...
+trending_symbols = 10           # ... the top trending names ...
+local_symbols = 8               # ... and the names your own sources called most
+max_candidates = 22
+calls_days = 3                  # your stored calls from this many days back count
+
 # Position sizing and exposure (Setups and Journal pages).
 [risk]
 account_size = 25000            # paper account size in $
