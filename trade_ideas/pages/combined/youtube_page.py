@@ -7,7 +7,7 @@ or changes anything. 👍 / 👎 here only teach this model.
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
 import streamlit as st
@@ -130,37 +130,55 @@ def _recently_synced(path: Path) -> bool:
     return age < timedelta(minutes=RECENT_SYNC_MINUTES)
 
 
+PENDING_SYNC = "yt_pending_sync"   # session key: a sync the buttons asked for, run once the page is drawn
+SYNC_NOTE = "yt_sync_note"         # session key: (kind, text) shown after the refresh that follows a sync
+
+
 def _sync(path: Path, *, full: bool) -> None:
+    """Sync and retrain; the outcome is kept for the refreshed page, since the rerun clears this one."""
     if not full and _recently_synced(path):
-        st.info(f"Synced less than {RECENT_SYNC_MINUTES} minutes ago, so this click was skipped.")
+        st.session_state[SYNC_NOTE] = ("info", f"Synced less than {RECENT_SYNC_MINUTES} minutes ago, "
+                                               "so this click was skipped.")
         return
-    lines: list[str] = []
-    with st.status("Syncing YouTube...", expanded=True) as box:
+    with st.status("Syncing YouTube... (the page below shows the data from before this sync)",
+                   expanded=True) as box:
         try:
-            result = yt_store.sync(path, full=full, log=lambda m: (lines.append(m), box.write(m)))
+            result = yt_store.sync(path, full=full, log=box.write)
         except yt_store.SyncBusy as error:
             box.update(label="Already syncing", state="complete")
-            st.info(str(error).capitalize() + ".")
+            st.session_state[SYNC_NOTE] = ("info", str(error).capitalize() + ".")
             return
         except yt_client.NotSignedIn as error:
             box.update(label="Sign in again", state="error")
-            st.error(str(error))
+            st.session_state[SYNC_NOTE] = ("error", str(error))
             return
         except Exception as error:  # noqa: BLE001
             box.update(label="Sync failed", state="error")
-            st.error(f"{type(error).__name__}: {error}")
+            st.session_state[SYNC_NOTE] = ("error", f"Sync failed: {type(error).__name__}: {error}")
             return
         try:
             metrics = yt_taste.train(path, log=box.write)
-            box.write(f"Model trained on {metrics['positives']} liked videos.")
+            trained = f"model trained on {metrics['positives']} liked videos"
         except ValueError as reason:
-            box.write(f"Not trained yet: {reason}")
-        box.update(label=f"Synced: {result['new_likes']} new likes, {result['new_uploads']} new uploads",
-                   state="complete")
+            trained = f"not trained yet: {reason}"
+        label = f"Synced: {result['new_likes']} new likes, {result['new_uploads']} new uploads"
+        box.update(label=label, state="complete")
+    st.session_state[SYNC_NOTE] = ("success", f"{label}; {trained}.")
     _suggestions.clear()
 
 
-def status_section(path: Path) -> dict | None:
+def run_pending_sync(path: Path, slot) -> None:
+    """Run the sync a button asked for, after the rest of the page is drawn, so the old data stays in view."""
+    full = st.session_state.pop(PENDING_SYNC, None)
+    if full is None:
+        return
+    with slot:
+        _sync(path, full=full)
+    st.rerun()
+
+
+def status_section(path: Path) -> tuple[dict | None, object]:
+    """Counts, last sync and the sync buttons; returns the metrics and the slot the sync progress goes in."""
     counts = yt_taste.counts(path)
     metrics = yt_taste.load_metrics(path)
     cols = st.columns(5)
@@ -179,12 +197,13 @@ def status_section(path: Path) -> dict | None:
                    + (f" ({last['detail']})" if last.get("detail") else ""))
     a, b, _ = st.columns([1, 1, 3])
     if a.button("Sync now", type="primary", key="yt_sync"):
-        _sync(path, full=False)
-        st.rerun()
+        st.session_state[PENDING_SYNC] = False
     if b.button("Backfill likes", key="yt_full", help="Page through all your older likes (once is enough)."):
-        _sync(path, full=True)
-        st.rerun()
-    return metrics
+        st.session_state[PENDING_SYNC] = True
+    slot = st.container()
+    if note := st.session_state.pop(SYNC_NOTE, None):
+        getattr(slot, note[0])(note[1])
+    return metrics, slot
 
 
 ARROWS = {"bullish": "🔺", "bearish": "🔻", "neutral": "➖"}
@@ -260,12 +279,42 @@ def alignment_section(path: Path) -> None:
         return
     with st.expander(f"🤝 Channels in agreement (last {hours} hours): "
                      + ", ".join(f"{a['name']} {ARROWS[a['direction']]}" for a in found), expanded=True):
-        for item in found:
-            against = f", {len(item['against'])} disagree ({', '.join(item['against'])})" if item["against"] else ""
-            st.markdown(f"**{item['name']} {item['direction']} {ARROWS[item['direction']]}**: "
-                        f"{len(item['channels'])} channels{against}")
-            for video in item["videos"]:
-                st.markdown(f"- [{video['title']}]({video['url']}) · {video['channel']} · {_when(video['published_at'])}")
+        _agreement_list(found)
+
+
+def _agreement_list(found: list[dict]) -> None:
+    for item in found:
+        against = f", {len(item['against'])} disagree ({', '.join(item['against'])})" if item["against"] else ""
+        st.markdown(f"**{item['name']} {item['direction']} {ARROWS[item['direction']]}**: "
+                    f"{len(item['channels'])} channels{against}")
+        for video in item["videos"]:
+            st.markdown(f"- [{video['title']}]({video['url']}) · {video['channel']} · {_when(video['published_at'])}")
+
+
+def history_section(path: Path) -> None:
+    """Replay the agreement panel at a past moment, and list the alignment alerts sent so far."""
+    hours = int(settings.youtube()["align_hours"])
+    zone = analytics._zone(settings.display_timezone())
+    with st.expander("📜 Past agreements"):
+        left, right = st.columns(2)
+        day = left.date_input("As of date", value=datetime.now(zone).date() - timedelta(days=1), key="yt_hist_day")
+        clock = right.time_input("As of time", value=time(16, 0), key="yt_hist_time")
+        moment = datetime.combine(day, clock, tzinfo=zone)
+        found = yt_summary.alignment(path, now=moment)
+        st.caption(f"What the panel showed at {moment.strftime('%b %d %I:%M %p')}: "
+                   f"videos from the {hours} hours before then.")
+        if found:
+            _agreement_list(found)
+        else:
+            st.caption("No channels in agreement then.")
+        sent = yt_summary.alert_history(path)
+        st.markdown("**Alerts sent**")
+        if not sent:
+            st.caption("None yet.")
+        for alert in sent:
+            st.markdown(f"- {_when(alert['at'])} · **{alert['name']} {alert['direction']} "
+                        f"{ARROWS.get(alert['direction'], '')}** · {len(alert['channels'])} channels: "
+                        + ", ".join(alert["channels"]))
 
 
 def marked_card(path: Path, item: dict, verdict: str, summary: dict | None = None) -> None:
@@ -322,7 +371,13 @@ def main() -> None:
     path = settings.database_path()
     if not connection_section(path):
         return
-    metrics = status_section(path)
+    metrics, slot = status_section(path)
+    feed_section(path, metrics)
+    run_pending_sync(path, slot)
+
+
+def feed_section(path: Path, metrics: dict | None) -> None:
+    """The warning, tabs and video cards, drawn from the data as it stands (also while a sync runs)."""
     if metrics is None:
         st.info(f"No model yet. Click **Sync now**: it needs at least {settings.youtube()['min_likes']} liked "
                 "videos and some subscription uploads you haven't liked to compare them with.")
@@ -339,6 +394,7 @@ def main() -> None:
         picks = _suggestions(str(path), int(days), int(top), _version(path))
         if cfg["summaries"]:
             alignment_section(path)
+            history_section(path)
         if not picks:
             st.info("No new uploads in that window that you haven't liked or dismissed.")
         summaries = yt_summary.load(path, [p["video_id"] for p in picks]) if cfg["summaries"] else {}

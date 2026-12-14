@@ -1,4 +1,4 @@
-"""Signal lab: test which features actually predict forward returns instead of guessing."""
+"""Signal lab: test which features actually predict forward returns, and backtest a strategy built from them."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from trade_ideas.edge import evidence
 from trade_ideas.core import market_data
 from trade_ideas.edge import regime
 from trade_ideas.edge import scorecard
+from trade_ideas.edge import strategy
 from trade_ideas.core import settings
 from trade_ideas.pages.edge import _common
 
@@ -30,6 +31,12 @@ def _featured_outcomes(db_path: str, version: tuple, horizons: tuple[int, ...]) 
     bars = market_data.load_bars(path)
     outcomes = scorecard.compute_outcomes(calls, bars, list(horizons))
     return scorecard.add_features(outcomes, universe, scores, regime.table(bars))
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _benchmark_bars(db_path: str, version: tuple) -> pd.DataFrame:
+    del version
+    return market_data.load_bars(Path(db_path), [BENCHMARK])
 
 
 def main() -> None:
@@ -55,6 +62,14 @@ def main() -> None:
         st.rerun()
     _common.show_refresh_result("siglab")
 
+    signals, backtest = st.tabs(["📊 Signals", "📈 Strategy backtest"])
+    with signals:
+        signals_tab(featured, horizons)
+    with backtest:
+        strategy_tab(featured, _benchmark_bars(str(path), version), horizons)
+
+
+def signals_tab(featured: pd.DataFrame, horizons: tuple[int, ...]) -> None:
     c1, c2, c3 = st.columns(3)
     horizon = c1.selectbox(
         "Forward horizon (trading days)",
@@ -146,6 +161,126 @@ def main() -> None:
                                                         help="Added to an idea's evidence score."),
         },
     )
+
+
+
+MIN_TRUSTED_TRADES = 30
+MIN_TRUSTED_WEEKS = 12
+STRATEGY_FEATURES = ["source", "with_market", "vol_regime", "confluence", "sources", "velocity",
+                     "detail_score", "plan", "rr_bucket"]
+
+
+def strategy_tab(featured: pd.DataFrame, bars: pd.DataFrame, horizons: tuple[int, ...]) -> None:
+    st.caption(
+        "Trade a rule like a small account: which calls to take, how many positions at once, and how long to "
+        "hold. Entries use the first price someone could have traded, slippage is charged both ways, and an "
+        "author's record only counts calls that had already closed, so nothing here uses hindsight."
+    )
+    c1, c2, c3, c4 = st.columns(4)
+    default_h = int(CFG["scorecard_horizon"])
+    horizon = c1.selectbox("Hold (trading days)", horizons,
+                           index=horizons.index(default_h) if default_h in horizons else 0, key="strat_horizon")
+    direction = c2.selectbox("Direction", ["both", "long", "short"],
+                             format_func={"both": "Longs and shorts", "long": "Longs only",
+                                          "short": "Shorts only"}.get, key="strat_direction")
+    basis = c3.selectbox("P&L", ["raw", "excess"],
+                         format_func=lambda b: "Stock's own move" if b == "raw" else f"Hedged with {BENCHMARK}",
+                         key="strat_basis",
+                         help=f"Hedged: each trade earns its move minus {BENCHMARK}'s over the same days.")
+    slippage = c4.number_input("Slippage per side (bps)", 0.0, 100.0, float(CFG["slippage_bps"]), step=5.0,
+                               key="strat_slippage")
+    d1, d2, d3, d4 = st.columns(4)
+    max_positions = d1.number_input("Max open positions", 1, 50, 10, key="strat_positions",
+                                    help="Each new trade gets 1/this of the account at entry.")
+    max_new = d2.number_input("Max new trades a day", 1, 20, 5, key="strat_new",
+                              help="On busy days the calls whose authors have the best record so far go first.")
+    min_calls = d3.number_input("Author's closed calls at least", 0, 200, 0, key="strat_min_calls",
+                                help="Only calls from authors with this many calls already closed before entry.")
+    min_score = d4.number_input("Author's record so far at least (%)", -20.0, 20.0, 0.0, step=0.25,
+                                key="strat_min_score",
+                                help="Average return of the author's earlier closed calls, shrunk toward 0 when "
+                                     f"there are few (as if {int(CFG['shrinkage_calls'])} extra flat calls). "
+                                     "Only applies when the author's closed calls minimum is above 0.")
+    allowed: dict[str, list[str]] = {}
+    with st.expander("Only take calls where..."):
+        cols = st.columns(3)
+        for index, feature in enumerate(f for f in STRATEGY_FEATURES if f in featured):
+            buckets = sorted(featured[feature].dropna().astype(str).unique())
+            chosen = cols[index % 3].multiselect(scorecard.FEATURES[feature], buckets, default=buckets,
+                                                 key=f"strat_f_{feature}")
+            if set(chosen) != set(buckets):
+                allowed[feature] = chosen
+
+    rule = strategy.Rule(
+        horizon=int(horizon), basis=basis, direction=direction, allowed=allowed,
+        min_prior_calls=int(min_calls), min_prior_score=float(min_score) if min_calls > 0 else None,
+        max_positions=int(max_positions), max_new_per_day=int(max_new), slippage_bps=float(slippage),
+    )
+    if bars.empty:
+        st.warning(f"No {BENCHMARK} prices yet: click **🔄 Refresh price history** above.")
+        return
+    result = strategy.backtest(featured, bars, rule)
+    picks, curve, s = result["trades"], result["curve"], result["stats"]
+    if not s["trades"]:
+        st.info("No calls match this rule (or none have prices yet). Loosen the filters.")
+        return
+    if basis == "excess" and "raw" in result["basis"]:
+        st.info(f"No {BENCHMARK} prices for the hedge yet, so P&L uses the stock's own move.")
+    bench = strategy.curve_stats(result["bench"])
+    taken_days = pd.to_datetime(picks.loc[picks["taken"], "fill_date"])
+    weeks = taken_days.dt.strftime("%G-%V").nunique()
+    if s["trades"] < MIN_TRUSTED_TRADES or weeks < MIN_TRUSTED_WEEKS:
+        st.warning(f"Small sample: {s['trades']} trades, entered in {weeks} different weeks. Treat these numbers as "
+                   f"a rough sketch until there are at least {MIN_TRUSTED_TRADES} trades spread over "
+                   f"{MIN_TRUSTED_WEEKS} weeks (about 3 months); one lucky week can make a rule look great.")
+    m = st.columns(6)
+    m[0].metric("Total return", f"{s['total_pct']:+.1f}%",
+                delta=f"{s['total_pct'] - bench['total_pct']:+.1f} pp vs {BENCHMARK}" if bench["total_pct"] is not None else None)
+    m[1].metric("Annualized", f"{s['annual_pct']:+.1f}%")
+    m[2].metric("Sharpe", f"{s['sharpe']:.2f}" if s["sharpe"] is not None else "—",
+                help=f"Annualized, from daily account changes. {BENCHMARK} over the same days: "
+                     + (f"{bench['sharpe']:.2f}" if bench["sharpe"] is not None else "—"))
+    m[3].metric("Worst drawdown", f"{s['max_dd_pct']:.1f}%",
+                help="Measured on closed trades: swings while trades are open aren't seen, so the real figure is worse.")
+    m[4].metric("Trades", f"{s['trades']:,}", help=f"{len(picks):,} calls matched the rule; the rest didn't fit.")
+    m[5].metric("Win rate", f"{s['win_rate']:.0%}",
+                help=f"Average trade {s['avg_trade_pct']:+.2f}% (wins {s['avg_win_pct'] or 0:+.2f}%, "
+                     f"losses {s['avg_loss_pct'] or 0:+.2f}%), profit factor {s['profit_factor'] or '—'}, "
+                     f"{s['avg_open'] or 0:g} positions open on average.")
+
+    chart = pd.DataFrame({"Strategy": curve, BENCHMARK: result["bench"]})
+    chart.index = pd.to_datetime(chart.index)
+    st.line_chart(chart, color=["#338ced", "#e76624"], y_label="Account (start = 100)", x_label=None)
+
+    st.markdown("**Does it hold up on newer calls?**")
+    st.caption(f"The same rule run on its own over the older calls and the newest {float(CFG['oos_fraction']):.0%}. "
+               "If you keep adjusting the rule until the newer period looks good, the newer period stops being a "
+               "fair test.")
+    periods = result["periods"].assign(win_rate=lambda f: f["win_rate"].astype(float) * 100)
+    st.dataframe(periods, hide_index=True, width="stretch", column_config={
+        "win_rate": st.column_config.NumberColumn("win rate", format="%.0f%%"),
+        "avg_trade_pct": st.column_config.NumberColumn("avg trade", format="%+.2f%%"),
+        "total_pct": st.column_config.NumberColumn("total", format="%+.1f%%"),
+        "annual_pct": st.column_config.NumberColumn("annualized", format="%+.1f%%"),
+        "max_dd_pct": st.column_config.NumberColumn("worst drawdown", format="%.1f%%"),
+        "bench_total_pct": st.column_config.NumberColumn(f"{BENCHMARK} total", format="%+.1f%%"),
+        "bench_sharpe": st.column_config.NumberColumn(f"{BENCHMARK} Sharpe", format="%.2f"),
+    })
+
+    with st.expander(f"Trades ({s['trades']:,} taken, {len(picks) - s['trades']:,} skipped)"):
+        show_skipped = st.toggle("Show skipped calls too", key="strat_show_skipped")
+        log = picks if show_skipped else picks[picks["taken"]]
+        log = log.assign(side=log["direction"].map({1: "long", -1: "short"}))
+        columns = ["fill_date", "exit_date", "ticker", "side", "source", "author", "prior_calls", "prior_score",
+                   "pnl_pct", "skip", "url"]
+        st.dataframe(log[[c for c in columns if c in log]].sort_values("fill_date", ascending=False),
+                     hide_index=True, width="stretch", column_config={
+                         "fill_date": "entry", "exit_date": "exit",
+                         "prior_calls": st.column_config.NumberColumn("author's closed calls"),
+                         "prior_score": st.column_config.NumberColumn("author's record so far", format="%+.2f%%"),
+                         "pnl_pct": st.column_config.NumberColumn("P&L after costs", format="%+.2f%%"),
+                         "skip": "skipped because", "url": _common.POST_LINK,
+                     })
 
 
 main()

@@ -349,18 +349,21 @@ def summarize_picks(
 
 
 def alignment(path: Path, *, now: datetime | None = None, hours: float | None = None) -> list[dict[str, Any]]:
-    """Instruments where enough channels agree in the window, most channels first.
+    """Instruments where enough channels agree in the window ending at `now`, most channels first.
 
+    Pass a past `now` to replay what the panel showed then (videos published after it are left out).
     Each: symbol, name, direction, channels (agreeing), against (channels on the other side), videos."""
     cfg = settings.youtube()
     window = float(cfg["align_hours"] if hours is None else hours)
-    since = ((now or datetime.now(timezone.utc)) - timedelta(hours=window)).isoformat(timespec="seconds")
+    until = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    since = (until - timedelta(hours=window)).isoformat(timespec="seconds")
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         rows = db.execute(
             "SELECT w.symbol, w.direction, v.channel_id, v.channel_title, v.video_id, v.title, v.published_at "
-            "FROM yt_views w JOIN yt_videos v USING (video_id) WHERE v.published_at >= ? "
-            "ORDER BY v.published_at DESC", (since[:19],)).fetchall()
+            "FROM yt_views w JOIN yt_videos v USING (video_id) "
+            "WHERE v.published_at >= ? AND substr(v.published_at, 1, 19) <= ? "
+            "ORDER BY v.published_at DESC", (since[:19], until.isoformat(timespec="seconds")[:19])).fetchall()
     latest: dict[tuple[str, str], tuple] = {}
     for row in rows:  # newest first: each channel's latest view per symbol is its vote
         latest.setdefault((row[0], row[2]), row)
@@ -380,6 +383,16 @@ def alignment(path: Path, *, now: datetime | None = None, hours: float | None = 
                                 "url": f"https://www.youtube.com/watch?v={r[4]}"} for r in side],
                 })
     return sorted(out, key=lambda a: (-len(a["channels"]), a["symbol"]))
+
+
+def alert_history(path: Path, *, limit: int = 50) -> list[dict[str, Any]]:
+    """Alignment alerts sent so far, newest first: symbol, name, direction, channels, delivered, at."""
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        rows = db.execute("SELECT symbol, direction, channels, delivered, at FROM yt_align_alerts "
+                          "ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+    return [{"symbol": r[0], "name": NAMES.get(r[0], r[0]), "direction": r[1], "channels": json.loads(r[2]),
+             "delivered": r[3] or "", "at": r[4]} for r in rows]
 
 
 def alert_message(item: dict[str, Any]) -> str:

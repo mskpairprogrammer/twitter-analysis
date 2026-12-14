@@ -144,6 +144,9 @@ def stocktwits() -> dict[str, Any]:
         "auto_task_name": "StocktwitsAutoSync",
         "auto_interval_minutes": 30,
         "auto_review_days": 7,
+        "web_fallback": True,
+        "web_fallback_days": 30,
+        "web_fallback_pages": 3,
     }
     try:
         return {**defaults, **section("stocktwits")}

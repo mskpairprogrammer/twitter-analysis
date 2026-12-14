@@ -27,6 +27,7 @@ from trade_ideas.stocktwits import stocktwits_analysis
 from trade_ideas.stocktwits import stocktwits_client
 from trade_ideas.stocktwits import stocktwits_rankings
 from trade_ideas.stocktwits import stocktwits_store
+from trade_ideas.stocktwits import stocktwits_web
 
 LOG_PATH = settings.ROOT / "logs" / "stocktwits_auto.log"
 STATUS_PATH = settings.ROOT / "logs" / "stocktwits_auto_status.json"
@@ -103,7 +104,8 @@ def run_pipeline(
 
     if sync:
         try:
-            if not stocktwits_client.is_connected() and not stocktwits_client.can_auto_renew():
+            if (not stocktwits_client.is_connected() and not stocktwits_client.can_auto_renew()
+                    and not stocktwits_web.enabled()):
                 raise stocktwits_client.NotConnectedError(
                     "Stocktwits isn't signed in. Open Stocktwits > Connection and click Connect once."
                 )
