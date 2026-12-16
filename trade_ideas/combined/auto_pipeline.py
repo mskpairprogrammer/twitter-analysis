@@ -492,9 +492,12 @@ def run_taste_rerank(path: Path, *, rerank: Callable[..., dict[str, Any]] = tast
 
 
 def run_schwab(path: Path, *, now: datetime | None = None) -> str:
-    """Take today's gamma snapshot (once per trading day) and import new Schwab fills into the Trade journal."""
+    """Take today's gamma snapshot (once per trading day) and import new Schwab fills into the Trade journal.
+
+    The snapshot also covers the top consolidated ideas (`[schwab] vol_idea_symbols`), so Setups can show
+    their implied volatility, expected move and earnings move."""
     from trade_ideas.core import schwab_client
-    from trade_ideas.edge import flow_journal, gamma, schwab_import
+    from trade_ideas.edge import flow_journal, gamma, schwab_import, vol
 
     cfg = settings.schwab()
     if not cfg["enabled"]:
@@ -507,12 +510,20 @@ def run_schwab(path: Path, *, now: datetime | None = None) -> str:
     journal = flow_journal.trades(path)
     open_tickers = journal.loc[journal["status"] == "open", "ticker"].tolist() if not journal.empty else []
     notes = []
-    levels = gamma.snapshot(path, [*cfg["gex_symbols"], *open_tickers], now=now)
-    saved = [f"{s} {v['regime']} (flip {v['flip']})" for s, v in levels.items() if isinstance(v, dict)]
-    failed = [f"{s}: {v}" for s, v in levels.items() if isinstance(v, str)]
+    core = [s.upper() for s in [*cfg["gex_symbols"], *open_tickers] if s]
+    ideas = [s for s in vol.idea_symbols(path, int(cfg.get("vol_idea_symbols", 0) or 0)) if s not in core]
+    levels = gamma.snapshot(path, [*core, *ideas], now=now)
+    saved = [f"{s} {v['regime']} (flip {v['flip']})" for s, v in levels.items()
+             if isinstance(v, dict) and s in core]
+    failed = [f"{s}: {v}" for s, v in levels.items() if isinstance(v, str) and s in core]
     notes.append(("gamma " + ", ".join(saved)) if saved else "gamma already taken today")
     if failed:
         notes.append("gamma failed for " + "; ".join(failed))
+    if ideas:
+        done = sum(1 for s in ideas if isinstance(levels.get(s), dict))
+        missed = sum(1 for s in ideas if isinstance(levels.get(s), str))
+        if done or missed:
+            notes.append(f"options data for {done} idea tickers" + (f" ({missed} without a chain)" if missed else ""))
     counts = schwab_import.run(path, now=now)
     notes.append(f"trades: {counts['added']} added, {counts['matched']} matched, {counts['closed']} closed")
     return ", ".join(notes)

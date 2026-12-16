@@ -48,6 +48,16 @@ def market_flag(direction: Any, state: regime.Regime) -> str | None:
     return f"{AGAINST} ({side} in a {settings.regime()['index']} {state.trend} trend)"
 
 
+def earnings_flag(day: str, options: dict[str, Any] | None = None) -> str:
+    """``Earnings <day>``, plus the move the options price in when the snapshot priced that same report.
+
+    It keeps its ``Earnings`` start, so it still counts as a serious flag."""
+    move = (options or {}).get("earnings_move_pct")
+    if move and (options or {}).get("earnings_day") == day:
+        return f"Earnings {day}, options price ±{move:.1f}%"
+    return f"Earnings {day}"
+
+
 def liquidity_flags(liq: dict[str, Any], cfg: dict[str, Any] | None = None) -> list[str]:
     cfg = cfg or settings.safety()
     flags = []
@@ -147,6 +157,12 @@ def flag_frame(
     quotes = market_data.quotes(path, wanted) if quotes is None else quotes
     by_symbol = {s: g for s, g in bars.groupby("symbol")} if not bars.empty else {}
     upcoming = earnings.upcoming(path, wanted, today, int(cfg["earnings_lookahead_days"]))
+    try:  # what the options price in for the report, from the daily Schwab snapshot
+        from trade_ideas.edge import vol
+
+        moves = vol.latest(path, [s for s in wanted if s in upcoming], today=today.isoformat())
+    except Exception:  # noqa: BLE001 - a flag must never break a page
+        moves = {}
     if hype is None:
         try:
             hype = hype_tickers(path, today, cfg)
@@ -164,7 +180,7 @@ def flag_frame(
         if symbol:
             flags += liquidity_flags(market_data.liquidity(by_symbol.get(symbol)), cfg)
             if symbol in upcoming:
-                flags.append(f"Earnings {upcoming[symbol]}")
+                flags.append(earnings_flag(upcoming[symbol], moves.get(symbol)))
             if symbol in hype:
                 text = hype[symbol].flag(market_data.liquidity(by_symbol.get(symbol))["avg_dollar_volume"],
                                          int(cfg["hype_window_days"]))

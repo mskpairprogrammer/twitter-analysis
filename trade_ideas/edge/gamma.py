@@ -137,8 +137,12 @@ def market_day(moment: datetime | None = None) -> str:
 
 def snapshot(path: Path, symbols: list[str], *, chain: Callable[..., dict[str, Any]] | None = None,
              now: datetime | None = None, force: bool = False) -> dict[str, dict[str, Any] | str]:
-    """Save today's levels for symbols that don't have them yet; returns {symbol: levels or error text}."""
+    """Save today's levels for symbols that don't have them yet; returns {symbol: levels or error text}.
+
+    The same chain also gives the ticker's implied volatility, expected move and earnings move
+    (``vol.record``), so a symbol is fetched again only while either snapshot is missing today."""
     from trade_ideas.core import schwab_client
+    from trade_ideas.edge import vol
 
     cfg = settings.schwab()
     fetch = chain or (lambda s: schwab_client.option_chain(s, strike_count=int(cfg["gex_strikes"]),
@@ -148,12 +152,17 @@ def snapshot(path: Path, symbols: list[str], *, chain: Callable[..., dict[str, A
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         have = {r[0] for r in db.execute("SELECT symbol FROM gamma_levels WHERE day = ?", (day,))}
+    try:
+        have_vol = vol.days_saved(path, day)
+    except Exception:  # noqa: BLE001 - volatility is extra; never let it stop the gamma snapshot
+        have_vol = set(have)
     results: dict[str, dict[str, Any] | str] = {}
     for symbol in dict.fromkeys(s.upper() for s in symbols if s):
-        if symbol in have and not force:
+        if symbol in have and symbol in have_vol and not force:
             continue
         try:
-            found = levels(fetch(symbol))
+            data = fetch(symbol)
+            found = levels(data)
         except schwab_client.NotSignedIn:
             raise
         except Exception as error:  # noqa: BLE001 - one symbol's failure doesn't stop the others
@@ -167,6 +176,10 @@ def snapshot(path: Path, symbols: list[str], *, chain: Callable[..., dict[str, A
                        (day, symbol, moment.isoformat(timespec="seconds"), found["spot"], found["call_wall"],
                         found["put_wall"], found["flip"], found["regime"], found["net_gex"], found["contracts"]))
             db.commit()
+        try:
+            vol.record(path, symbol, data, now=moment)
+        except Exception:  # noqa: BLE001 - volatility is extra; the gamma levels are already saved
+            pass
         results[symbol] = found
     return results
 
