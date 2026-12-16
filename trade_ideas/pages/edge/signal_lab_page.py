@@ -131,17 +131,20 @@ def signals_tab(featured: pd.DataFrame, horizons: tuple[int, ...]) -> None:
     st.subheader("Does it hold up on newer calls?")
     st.caption(
         f"Each bucket's effect measured on older calls, then re-measured on the newest "
-        f"{float(CFG['oos_fraction']):.0%}. Only effects with the same sign in both halves, beyond noise, and "
+        f"{float(CFG['oos_fraction']):.0%}. Only effects with the same sign in both halves, at least "
+        f"{float(CFG['oos_min_se']):g} standard errors from zero, and "
         f"with at least {int(CFG['oos_min_calls'])} calls in each **hold** — and only those feed the "
-        "**evidence** score that ranks ideas. Single-call returns are capped at "
-        f"±{float(CFG['return_cap_pct']):g}%."
+        "**evidence** score that ranks ideas (all of them together add at most "
+        f"±{float(CFG['max_feature_boost_pct']):g}%; Source never adds, since the author record already "
+        f"reflects it). Single-call returns are capped at ±{float(CFG['return_cap_pct']):g}%."
     )
     column, _ = scorecard.pick_basis(featured, int(horizon), basis_choice)
     capped = featured.assign(**{column: featured[column].clip(-float(CFG["return_cap_pct"]), float(CFG["return_cap_pct"]))})
     oos = evidence.walk_forward(
         capped, column, oos_fraction=float(CFG["oos_fraction"]), min_calls=int(CFG["oos_min_calls"]),
-        k=float(CFG["shrinkage_calls"]),
+        k=float(CFG["shrinkage_calls"]), min_se=float(CFG["oos_min_se"]),
     )
+    oos.loc[oos["key"].isin(evidence.NOT_STACKED), "effect_pct"] = 0.0
     if oos.empty:
         st.info(f"Need at least {2 * int(CFG['oos_min_calls'])} scored calls for an out-of-sample check.")
         return

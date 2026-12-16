@@ -143,6 +143,37 @@ def fetch_bars(
         raise MarketDataError(f"invalid response: {error}") from error
 
 
+# Yahoo's daily bar for today keeps changing until the close; keep it out of the cache until then.
+_SESSION_DONE = (16, 30)  # New York time, with a margin for the closing print
+_RESCALE_TOLERANCE = 0.02  # a stored close this far from the new one means the history was re-scaled
+
+
+def drop_unfinished(bars: pd.DataFrame, now: float) -> pd.DataFrame:
+    """Bars without today's (New York) bar while the session is still running."""
+    if bars.empty:
+        return bars
+    local = datetime.fromtimestamp(now, tz=timezone.utc).astimezone(medallion.EXCHANGE_TZ)
+    if (local.hour, local.minute) >= _SESSION_DONE:
+        return bars
+    return bars[bars["bar_date"] < local.date().isoformat()].reset_index(drop=True)
+
+
+def rescaled(stored: dict[str, float], bars: pd.DataFrame) -> bool:
+    """True when stored closes disagree with the new download on days both have (a split or a
+    re-scaled history). The newest stored day is left out: it may be a bar saved before the close."""
+    if not stored or bars.empty:
+        return False
+    days = sorted(stored)[:-1]
+    fresh = dict(zip(bars["bar_date"], bars["close"]))
+    for day in days:
+        old, new = stored[day], fresh.get(day)
+        if old is None or new is None or pd.isna(old) or pd.isna(new) or not new:
+            continue
+        if abs(float(old) / float(new) - 1) > _RESCALE_TOLERANCE:
+            return True
+    return False
+
+
 def normalize_symbols(symbols) -> list[str]:
     seen: list[str] = []
     for raw in [] if symbols is None else symbols:
@@ -195,6 +226,17 @@ def refresh(
     if not batch:
         return summary
 
+    # Cached closes for the batch, to spot a split: Yahoo re-scales the whole history after one, so the
+    # new download disagrees with the stored bars and the stored history has to be replaced.
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        cached: dict[str, dict[str, float]] = {}
+        marks = ",".join("?" for _ in batch)
+        for sym, day, close in db.execute(
+            f"SELECT symbol, bar_date, close FROM price_bars WHERE symbol IN ({marks})", batch
+        ):
+            cached.setdefault(sym, {})[day] = close
+
     bars_range = str(cfg["bars_range"])
     req_timeout = float(cfg["request_timeout_s"])
     session = None
@@ -207,24 +249,34 @@ def refresh(
         session.mount("https://", adapter)
         session.mount("http://", adapter)
 
-    def _download_one(sym: str) -> tuple[str, pd.DataFrame | None, float | None, str | None]:
+    def _get(sym: str, range_: str) -> tuple[pd.DataFrame, float | None]:
+        if session is not None:
+            return fetch_bars(sym, range_, req_timeout, session=session)
+        return fetch(sym, range_, req_timeout)
+
+    def _download_one(sym: str) -> tuple[str, pd.DataFrame | None, float | None, str | None, bool]:
         try:
-            if session is not None:
-                bars, price = fetch_bars(sym, bars_range, req_timeout, session=session)
-            else:
-                bars, price = fetch(sym, bars_range, req_timeout)
-            return sym, bars, price, None
+            bars, price = _get(sym, bars_range)
+            bars = drop_unfinished(bars, now)
+            reset = rescaled(cached.get(sym, {}), bars)
+            if reset:
+                bars, price = _get(sym, "max")
+                bars = drop_unfinished(bars, now)
+            return sym, bars, price, None, reset
         except MarketDataError as error:
-            return sym, None, None, str(error)
+            return sym, None, None, str(error), False
 
     pending_bars: list[tuple] = []
     pending_fetches: list[tuple] = []
+    pending_resets: list[str] = []
 
     def _flush() -> None:
         if not pending_fetches:
             return
         with closing(medallion.connect(path)) as db:
             ensure_schema(db)
+            if pending_resets:
+                db.executemany("DELETE FROM price_bars WHERE symbol=?", [(sym,) for sym in pending_resets])
             if pending_bars:
                 db.executemany(
                     "INSERT OR REPLACE INTO price_bars (symbol,bar_date,open,high,low,close,volume) "
@@ -239,23 +291,31 @@ def refresh(
             db.commit()
         pending_bars.clear()
         pending_fetches.clear()
+        pending_resets.clear()
+
+    def _record(result: tuple[str, pd.DataFrame | None, float | None, str | None, bool]) -> str:
+        symbol, bars, price, err, reset = result
+        if err is not None:
+            summary["failed"][symbol] = err
+            pending_fetches.append((symbol, now, "error", None, err))
+        else:
+            assert bars is not None
+            if reset:
+                pending_resets.append(symbol)
+                summary.setdefault("reloaded", []).append(symbol)
+            pending_bars.extend(
+                (symbol, r.bar_date, r.open, r.high, r.low, r.close, r.volume)
+                for r in bars.itertuples(index=False)
+            )
+            pending_fetches.append((symbol, now, "ok", price, None))
+            summary["fetched"] += 1
+        return symbol
 
     total = len(batch)
     try:
         if pool_size == 1 or total == 1:
-            iterator = (_download_one(sym) for sym in batch)
-            for done, (symbol, bars, price, err) in enumerate(iterator, start=1):
-                if err is not None:
-                    summary["failed"][symbol] = err
-                    pending_fetches.append((symbol, now, "error", None, err))
-                else:
-                    assert bars is not None
-                    pending_bars.extend(
-                        (symbol, r.bar_date, r.open, r.high, r.low, r.close, r.volume)
-                        for r in bars.itertuples(index=False)
-                    )
-                    pending_fetches.append((symbol, now, "ok", price, None))
-                    summary["fetched"] += 1
+            for done, result in enumerate((_download_one(sym) for sym in batch), start=1):
+                symbol = _record(result)
                 if on_progress is not None:
                     on_progress(done, total, symbol)
                 if len(pending_fetches) >= 25:
@@ -264,18 +324,7 @@ def refresh(
             with ThreadPoolExecutor(max_workers=min(pool_size, total)) as executor:
                 futures = {executor.submit(_download_one, sym): sym for sym in batch}
                 for done, future in enumerate(as_completed(futures), start=1):
-                    symbol, bars, price, err = future.result()
-                    if err is not None:
-                        summary["failed"][symbol] = err
-                        pending_fetches.append((symbol, now, "error", None, err))
-                    else:
-                        assert bars is not None
-                        pending_bars.extend(
-                            (symbol, r.bar_date, r.open, r.high, r.low, r.close, r.volume)
-                            for r in bars.itertuples(index=False)
-                        )
-                        pending_fetches.append((symbol, now, "ok", price, None))
-                        summary["fetched"] += 1
+                    symbol = _record(future.result())
                     if on_progress is not None:
                         on_progress(done, total, symbol)
                     if len(pending_fetches) >= 25:
