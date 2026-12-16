@@ -13,3 +13,9 @@ requests>=2.31.0
 google-auth-oauthlib>=1.2
 truststore>=0.9
 youtube-transcript-api>=1.2
+# Local video summaries (summary_engine = "local"): audio download + speech-to-text on the GPU
+yt-dlp>=2026.12
+faster-whisper>=1.2
+av>=14,<17                      # faster-whisper 1.2 breaks with PyAV 17+
+nvidia-cublas-cu12>=12.4; sys_platform == "win32"
+nvidia-cudnn-cu12>=9,<10; sys_platform == "win32"

@@ -95,6 +95,8 @@ LABELS = {
     "youtube_rerank": "✨ Reranking YouTube with Gemini",
     "taste_rerank": "✨ Reranking For you with Gemini",
     "youtube_judge": "⚖️ AI Judge audit",
+    "youtube_people": "🎯 Favorite people videos",
+    "youtube_summary": "📝 Summarizing a video",
 }
 QUIET_WARN_S = 15 * 60  # no new step for this long: still alive (heartbeat), but say it's a long step
 

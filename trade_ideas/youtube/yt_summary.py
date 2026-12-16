@@ -5,7 +5,15 @@ instrument (its view, the reasoning, and the transcript time range it comes from
 videos with no market view are summarized the same way; they just don't vote on direction.
 
 Transcripts come from YouTube's player captions (youtube-transcript-api: no quota, no sign-in); the
-summary is written by Gemini (GEMINI_API_KEY in .env), so transcripts are sent to Google. Only videos
+summary is written by Gemini (GEMINI_API_KEY in .env), so transcripts are sent to Google. When YouTube
+blocks caption requests or a video has no English captions, Gemini watches the video from its link
+instead (`summary_from_video`): slower and more tokens (about 5,500 a minute of video), so the automatic
+run does at most `video_summaries_per_day` of those; the Summarize button always may.
+
+Local engine (`summary_engine = "local"`, free and private, slower and less exact): captions when YouTube
+allows, otherwise the audio is downloaded (yt-dlp) and transcribed on this PC (faster-whisper, GPU), and an
+Ollama model (`summary_local_model`) writes the summary. If that fails, Gemini does it
+(`summary_local_fallback`). The Summarize button uses `summary_button_engine`. Only videos
 the YouTube page shows are summarized, at most `[youtube] summaries_per_day`, and each only once.
 
 Alignment: for each instrument, every channel's latest bullish or bearish view in the last
@@ -99,15 +107,25 @@ Return JSON:
     weeks: "bullish" or "bearish". Use "neutral" when they see a range or are undecided, and "none"
     for lessons, news or anything that is not their call. A question in a title is not a call:
     use what the speaker concludes. A bounce expected inside a bigger decline is "bearish".
+    For US10Y the direction is the YIELD's: bullish on bonds (prices up) means yields down, so "bearish".
+  - speaker: the name of the person giving this view, if the video or its description says who
+    (e.g. "Felix Zulauf"); "" if unknown. With several guests, each takeaway is ONE person's view.
   - text: 1-2 sentences in plain words: the view and the main reason.
   - start_s, end_s: where in the transcript it is discussed, in whole seconds.
 """
+
+
+VIDEO_NOTE = """
+You are given the video itself instead of a transcript. start_s and end_s are whole SECONDS from the
+start of the video (12:30 into the video is 750, not 1230). Always write in English, whatever language
+the video is in."""
 
 
 class Takeaway(BaseModel):
     instrument: str
     symbol: str = ""
     direction: Literal["bullish", "bearish", "neutral", "none"] = "none"
+    speaker: str = ""
     text: str
     start_s: int = 0
     end_s: int = 0
@@ -190,10 +208,42 @@ def _gemini() -> Any:
     return _GEMINI_CLIENT[1]
 
 
+GEMINI_TRIES = 3
+GEMINI_RETRY_PAUSE_S = 10
+
+
+def _generate(**request: Any) -> Any:
+    """generate_content, retried when Gemini is busy (503 "high demand", 5xx) or rate-limited (429)."""
+    import time
+
+    from google.genai import errors
+
+    for attempt in range(GEMINI_TRIES):
+        try:
+            return _gemini().models.generate_content(**request)
+        except errors.APIError as error:
+            busy = isinstance(error, errors.ServerError) or getattr(error, "code", None) == 429
+            if not busy or attempt == GEMINI_TRIES - 1:
+                raise
+            time.sleep(GEMINI_RETRY_PAUSE_S * (attempt + 1))
+
+
+def friendly_error(error: str | None) -> str:
+    """A saved error in plain words."""
+    text = str(error or "unknown error")
+    if "503" in text or "UNAVAILABLE" in text or "high demand" in text:
+        return "Gemini is overloaded right now (503), even after retrying. Try again in a few minutes."
+    if "429" in text or "RESOURCE_EXHAUSTED" in text:
+        return "Gemini's rate limit or daily quota is used up (429)."
+    if "audio transcription" in text and "403" in text:
+        return "YouTube refused the audio download (403), even after retrying."
+    return text
+
+
 def ask_gemini(model: str, text: str) -> Summary:
     from google.genai import types
 
-    response = _gemini().models.generate_content(
+    response = _generate(
         model=model, contents=text,
         config=types.GenerateContentConfig(system_instruction=PROMPT, response_mime_type="application/json",
                                            response_schema=Summary, temperature=0.2),
@@ -203,6 +253,151 @@ def ask_gemini(model: str, text: str) -> Summary:
     return Summary.model_validate_json(response.text)
 
 
+VIDEO_TAG = " (video)"  # appended to the model name of summaries made from the video, not captions
+
+
+def ask_gemini_video(model: str, video_id: str, header: str) -> Summary:
+    """Gemini watches the public video from its YouTube link (low resolution: the talk matters, not the pixels)."""
+    from google.genai import types
+
+    response = _generate(
+        model=model,
+        contents=types.Content(parts=[
+            types.Part(file_data=types.FileData(file_uri=f"https://www.youtube.com/watch?v={video_id}")),
+            types.Part(text=header),
+        ]),
+        config=types.GenerateContentConfig(system_instruction=PROMPT + VIDEO_NOTE, response_mime_type="application/json",
+                                           response_schema=Summary, temperature=0.2,
+                                           media_resolution=types.MediaResolution.MEDIA_RESOLUTION_LOW),
+    )
+    if not response.text:
+        raise ValueError("Gemini returned no summary")
+    return Summary.model_validate_json(response.text)
+
+
+def fix_times(summary: Summary, duration_s: int | None) -> Summary:
+    """Times past the end of the video were written as minutes and seconds run together (2401 for 24:01)."""
+    if not duration_s:
+        return summary
+    for item in summary.takeaways:
+        for field in ("start_s", "end_s"):
+            value = getattr(item, field)
+            if value > duration_s and value % 100 < 60 and (value // 100) * 60 + value % 100 <= duration_s:
+                setattr(item, field, (value // 100) * 60 + value % 100)
+            elif value > duration_s:
+                setattr(item, field, 0)
+    return summary
+
+
+def video_summaries_today(path: Path, *, now: datetime | None = None) -> int:
+    since = ((now or datetime.now(timezone.utc)) - timedelta(days=1)).isoformat(timespec="seconds")
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        return db.execute("SELECT COUNT(*) FROM yt_summaries WHERE model LIKE ? AND at >= ?",
+                          (f"%{VIDEO_TAG}", since)).fetchone()[0]
+
+
+# ------------------------------------------------------------------ local: Whisper + Ollama
+
+LOCAL_TAG = " (local)"  # appended to the model name of summaries written on this PC
+
+
+def _cuda_libraries() -> None:
+    """Let faster-whisper find the CUDA DLLs installed by pip (nvidia-cublas-cu12, nvidia-cudnn-cu12)."""
+    import glob
+    import os
+    import site
+
+    for root in site.getsitepackages():
+        for folder in glob.glob(os.path.join(root, "nvidia", "*", "bin")):
+            if folder not in os.environ.get("PATH", ""):
+                os.add_dll_directory(folder)
+                os.environ["PATH"] = folder + os.pathsep + os.environ.get("PATH", "")
+
+
+AUDIO_TRIES = 3
+AUDIO_RETRY_PAUSE_S = 5
+
+
+def local_transcript(video_id: str) -> list[tuple[float, str]] | None:
+    """Download the audio track (no video) and transcribe it on this PC; any language. The audio is deleted after."""
+    import gc
+    import tempfile
+    import time
+
+    import yt_dlp
+
+    cfg = settings.youtube()
+    with tempfile.TemporaryDirectory(prefix="yt-audio-") as folder:
+        options = {"format": "bestaudio[ext=m4a]/bestaudio", "outtmpl": f"{folder}/%(id)s.%(ext)s",
+                   "quiet": True, "no_warnings": True, "noprogress": True}
+        for attempt in range(AUDIO_TRIES):
+            try:
+                with yt_dlp.YoutubeDL(options) as ydl:
+                    audio = ydl.prepare_filename(ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}",
+                                                                  download=True))
+                break
+            except yt_dlp.utils.DownloadError as error:
+                if "confirm you" in str(error).lower() or "429" in str(error):
+                    raise TranscriptBlocked("YouTube is blocking audio downloads from this PC for now") from error
+                if "403" not in str(error) or attempt == AUDIO_TRIES - 1:
+                    raise
+                time.sleep(AUDIO_RETRY_PAUSE_S * (attempt + 1))  # a refused download often works a moment later
+        _cuda_libraries()
+        import ctranslate2
+        from faster_whisper import WhisperModel
+
+        gpu = ctranslate2.get_cuda_device_count() > 0
+        model = WhisperModel(str(cfg.get("whisper_model") or "large-v3-turbo"), device="cuda" if gpu else "cpu",
+                             compute_type="float16" if gpu else "int8")
+        try:
+            segments, _info = model.transcribe(audio, vad_filter=True)
+            snippets = [(float(s.start), s.text) for s in segments]
+        finally:
+            del model  # free the GPU for the Ollama model that writes the summary
+            gc.collect()
+    return snippets or None
+
+
+def ask_ollama(model: str, text: str) -> Summary:
+    """The summary from a local Ollama model, in the same JSON shape as Gemini's."""
+    import os
+
+    import requests
+
+    base = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1").removesuffix("/").removesuffix("/v1")
+    context = min(32768, ((len(text.split()) * 3 // 2 + 3000) // 4096 + 1) * 4096)
+    response = requests.post(f"{base}/api/chat", timeout=900, json={
+        "model": model, "stream": False, "keep_alive": 0,  # unloaded at once: Whisper needs the GPU next
+        "format": Summary.model_json_schema(),
+        "options": {"temperature": 0.2, "num_ctx": context},
+        "messages": [{"role": "system", "content": PROMPT}, {"role": "user", "content": text}],
+    })
+    response.raise_for_status()
+    return Summary.model_validate_json(response.json()["message"]["content"])
+
+
+def _summarize_local(video_id: str, header: str, cfg: dict[str, Any], transcript: Callable, audio: Callable,
+                     ask_local: Callable[[str, str], Summary]) -> tuple[str, Summary | None, str | None, str]:
+    """(status, summary, problem, model) from captions or this PC's own transcription, and the local model."""
+    name = str(cfg.get("summary_local_model") or "qwen2.5:7b")
+    try:
+        snippets = transcript(video_id)
+    except Exception:  # noqa: BLE001 - blocked or a network problem: transcribing the audio is the way round it
+        snippets = None
+    if not snippets:
+        try:
+            snippets = audio(video_id)
+        except Exception as error:  # noqa: BLE001 - recorded; Gemini may still do it
+            return "error", None, f"audio transcription: {type(error).__name__}: {error}"[:300], name + LOCAL_TAG
+    if not snippets:
+        return "no_transcript", None, None, name + LOCAL_TAG
+    try:
+        return "ok", ask_local(name, f"{header}\n\n{transcript_text(snippets, max_words=20000)}"), None, name + LOCAL_TAG
+    except Exception as error:  # noqa: BLE001 - e.g. Ollama not running
+        return "error", None, f"{type(error).__name__}: {error}"[:300], name + LOCAL_TAG
+
+
 # ------------------------------------------------------------------ store
 
 
@@ -210,27 +405,57 @@ def summarize_video(
     path: Path, video_id: str, *,
     transcript: Callable[[str], list[tuple[float, str]] | None] = fetch_transcript,
     ask: Callable[[str, str], Summary] = ask_gemini,
+    ask_video: Callable[[str, str, str], Summary] = ask_gemini_video,
+    from_video: bool | None = None,
+    engine: str | None = None, fallback: bool = True,
+    audio: Callable[[str], list[tuple[float, str]] | None] = local_transcript,
+    ask_local: Callable[[str, str], Summary] = ask_ollama,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Summarize one video (transcript, then Gemini), save it, and return it as `load` would."""
-    model = settings.youtube()["summary_model"]
+    """Summarize one video (transcript, then Gemini), save it, and return it as `load` would.
+
+    Without usable captions (blocked, or none in English) Gemini watches the video instead when
+    `from_video` (default: the `summary_from_video` setting) and it isn't longer than
+    `summary_video_max_minutes`. Otherwise TranscriptBlocked propagates, so a batch stops."""
+    cfg = settings.youtube()
+    model = cfg["summary_model"]
+    if from_video is None:
+        from_video = bool(cfg.get("summary_from_video", True))
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
-        row = db.execute("SELECT title, channel_title FROM yt_videos WHERE video_id = ?", (video_id,)).fetchone()
-    title, channel = row or ("", "")
+        row = db.execute("SELECT title, channel_title, duration_s, description FROM yt_videos WHERE video_id = ?",
+                         (video_id,)).fetchone()
+    title, channel, duration, description = row or ("", "", None, "")
+    # The description usually names the guests, which a transcript alone doesn't.
+    header = f"Title: {title}\nChannel: {channel}" + (f"\nDescription: {description[:1500]}" if description else "")
+    if (engine or cfg.get("summary_engine", "gemini")) == "local":
+        status, summary, problem, local_model = _summarize_local(video_id, header, cfg, transcript, audio, ask_local)
+        if status == "ok" or not (fallback and cfg.get("summary_local_fallback", True)):
+            save(path, video_id, status, summary, model=local_model, error=problem, now=now)
+            return load(path, [video_id]).get(video_id, {"status": status, "error": problem})
+    watchable = from_video and (not duration or duration <= 60 * float(cfg.get("summary_video_max_minutes", 90)))
     status, summary, problem = "no_transcript", None, None
     try:
-        snippets = transcript(video_id)  # TranscriptBlocked propagates: the caller stops the run
+        snippets = transcript(video_id)
     except TranscriptBlocked:
-        raise
+        if not watchable:
+            raise  # the caller stops the run
+        snippets = None
     except Exception as error:  # noqa: BLE001 - transient transcript/network failure on one video
         snippets = None
         status, problem = "error", f"{type(error).__name__}: {error}"[:300]
     if snippets:
         try:
-            summary = ask(model, f"Title: {title}\nChannel: {channel}\n\n{transcript_text(snippets)}")
+            summary = ask(model, f"{header}\n\n{transcript_text(snippets)}")
             status = "ok"
         except Exception as error:  # noqa: BLE001 - recorded; one bad answer must not stop the rest
+            status, problem = "error", f"{type(error).__name__}: {error}"[:300]
+    elif watchable:
+        model += VIDEO_TAG
+        try:
+            summary = fix_times(ask_video(cfg["summary_model"], video_id, header), duration)
+            status, problem = "ok", None
+        except Exception as error:  # noqa: BLE001 - e.g. a private or age-restricted video Gemini can't open
             status, problem = "error", f"{type(error).__name__}: {error}"[:300]
     save(path, video_id, status, summary, model=model, error=problem, now=now)
     return load(path, [video_id]).get(video_id, {"status": status, "error": problem})
@@ -267,25 +492,25 @@ def load(path: Path, video_ids: list[str]) -> dict[str, dict[str, Any]]:
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         marks = ", ".join("?" * len(video_ids))
-        rows = db.execute(f"SELECT video_id, status, kind, overview, takeaways, promo, error, at FROM yt_summaries "
+        rows = db.execute(f"SELECT video_id, status, kind, overview, takeaways, promo, error, at, model FROM yt_summaries "
                           f"WHERE video_id IN ({marks})", video_ids).fetchall()
     out = {}
-    for vid, status, kind, overview, takeaways, promo, error, at in rows:
+    for vid, status, kind, overview, takeaways, promo, error, at, model in rows:
         items = json.loads(takeaways or "[]")
         for item in items:
             item["symbol"] = normalize_symbol(item.get("symbol", ""), item.get("instrument", ""))
         out[vid] = {"status": status, "kind": kind, "overview": overview, "takeaways": items,
-                    "promo": promo, "error": error, "at": at}
+                    "promo": promo, "error": error, "at": at, "model": model}
     return out
 
 
 def made_today(path: Path, *, now: datetime | None = None) -> int:
-    """Gemini summaries made in the last 24 hours (videos without captions cost nothing and don't count)."""
+    """Gemini summaries made in the last 24 hours (videos without captions and local summaries cost nothing)."""
     since = ((now or datetime.now(timezone.utc)) - timedelta(days=1)).isoformat(timespec="seconds")
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
-        return db.execute("SELECT COUNT(*) FROM yt_summaries WHERE status != 'no_transcript' AND at >= ?",
-                          (since,)).fetchone()[0]
+        return db.execute("SELECT COUNT(*) FROM yt_summaries WHERE status != 'no_transcript' AND at >= ? "
+                          "AND COALESCE(model, '') NOT LIKE ?", (since, f"%{LOCAL_TAG}")).fetchone()[0]
 
 
 def _parse_utc(stamp: str | None) -> datetime | None:
@@ -318,27 +543,43 @@ def _needs_summary(pick: dict[str, Any], existing: dict[str, Any] | None, moment
 def summarize_picks(
     path: Path, picks: list[dict[str, Any]], *, log: Callable[[str], None] = lambda _m: None,
     transcript: Callable[[str], list[tuple[float, str]] | None] = fetch_transcript,
-    ask: Callable[[str, str], Summary] = ask_gemini, now: datetime | None = None,
+    ask: Callable[[str, str], Summary] = ask_gemini,
+    ask_video: Callable[[str, str, str], Summary] = ask_gemini_video,
+    audio: Callable[[str], list[tuple[float, str]] | None] = local_transcript,
+    ask_local: Callable[[str, str], Summary] = ask_ollama, now: datetime | None = None,
 ) -> dict[str, int]:
-    """Summarize the picks that have no summary yet (in list order), within the daily cap."""
+    """Summarize the picks that have no summary yet (in list order), within the daily caps (Gemini) or the
+    per-run cap (local: each takes minutes, so one pipeline run does at most `local_summaries_per_run`)."""
     cfg = settings.youtube()
+    local = cfg.get("summary_engine", "gemini") == "local"
+    local_room = int(cfg.get("local_summaries_per_run", 10))
     moment = now or datetime.now(timezone.utc)
     room = max(0, int(cfg["summaries_per_day"]) - made_today(path, now=moment))
+    video_room = (max(0, int(cfg.get("video_summaries_per_day", 10)) - video_summaries_today(path, now=moment))
+                  if cfg.get("summary_from_video", True) else 0)
     done = load(path, [p["video_id"] for p in picks])
     todo = [p["video_id"] for p in picks if _needs_summary(p, done.get(p["video_id"]), moment)]
     counts = {"ok": 0, "no_transcript": 0, "error": 0, "left": 0}
     for index, video_id in enumerate(todo):
-        if room <= 0:
+        if (local_room if local else room) <= 0:
             counts["left"] = len(todo) - index
             break
         try:
-            result = summarize_video(path, video_id, transcript=transcript, ask=ask, now=moment)
+            result = summarize_video(path, video_id, transcript=transcript, ask=ask, ask_video=ask_video,
+                                     from_video=video_room > 0, engine="local" if local else "gemini",
+                                     fallback=room > 0, audio=audio, ask_local=ask_local, now=moment)
         except TranscriptBlocked as blocked:
-            log(str(blocked))
+            log(str(blocked) + ("; the daily video summaries are used up" if cfg.get("summary_from_video", True) else ""))
             counts["left"] = len(todo) - index
             break
         counts[result["status"]] += 1
-        room -= result["status"] != "no_transcript"
+        made_by = str(result.get("model") or "")
+        if made_by.endswith(LOCAL_TAG):
+            local_room -= 1
+        else:
+            local_room -= local  # a Gemini fallback also took this run's time
+            room -= result["status"] != "no_transcript"
+            video_room -= made_by.endswith(VIDEO_TAG)
     log(f"Summaries: {counts['ok']} made, {counts['no_transcript']} without captions"
         + (f", {counts['error']} failed" if counts["error"] else "")
         + (f", {counts['left']} left for later" if counts["left"] else ""))
@@ -437,6 +678,24 @@ def send_alerts(path: Path, *, channels: dict[str, Callable[[str, str], bool]] |
     return messages
 
 
+def job(path: Path, args: dict[str, Any], log: Callable[[str], None]) -> tuple[str, str]:
+    """📝 Summarize given videos as a background job (see trade_ideas.core.bg_jobs); args: video_ids, engine."""
+    ids = [str(v) for v in args.get("video_ids") or []]
+    engine = str(args.get("engine") or settings.youtube().get("summary_engine", "gemini"))
+    made = 0
+    for index, video_id in enumerate(ids, start=1):
+        log(f"{index}/{len(ids)}: summarizing {video_id} ({'on this PC' if engine == 'local' else 'with Gemini'})...")
+        try:
+            result = summarize_video(path, video_id, engine=engine, from_video=True)
+        except TranscriptBlocked as blocked:
+            log(str(blocked))
+            continue
+        made += result.get("status") == "ok"
+        if result.get("status") != "ok":
+            log(f"{video_id}: {friendly_error(result.get('error'))}")
+    return ("success" if made == len(ids) else "error"), f"{made} of {len(ids)} summarized."
+
+
 def run(path: Path, *, log: Callable[[str], None] = lambda _m: None) -> str:
     """Summarize the page's current picks, then alert on alignments; a one-line note for the pipeline."""
     from trade_ideas.youtube import yt_taste
@@ -444,7 +703,7 @@ def run(path: Path, *, log: Callable[[str], None] = lambda _m: None) -> str:
     cfg = settings.youtube()
     if not cfg["summaries"]:
         return ""
-    if extractors.missing_key("gemini"):
+    if cfg.get("summary_engine", "gemini") != "local" and extractors.missing_key("gemini"):
         return "summaries need GEMINI_API_KEY in .env"
     counts = summarize_picks(path, yt_taste.suggestions(path), log=log)
     sent = send_alerts(path)
