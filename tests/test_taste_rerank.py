@@ -197,3 +197,30 @@ class SharedRerankTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BusyGeminiTests(unittest.TestCase):
+    def test_a_busy_gemini_is_retried(self):
+        from unittest.mock import patch
+
+        from google import genai
+        from google.genai import errors
+
+        from trade_ideas.core import gemini_rerank
+
+        calls = []
+
+        class Models:
+            def generate_content(self, **request):
+                calls.append(request)
+                if len(calls) < 2:
+                    raise errors.ServerError(503, {"error": {"code": 503, "message": "high demand", "status": "UNAVAILABLE"}})
+                return type("R", (), {"text": '{"items": [{"index": 1, "score": 80, "keep": true, "reason": "ok"}]}'})()
+
+        class Client:
+            def __init__(self, **_kw):
+                self.models = Models()
+
+        with patch.object(genai, "Client", Client), patch.object(gemini_rerank, "RETRY_PAUSE_S", 0):
+            response = gemini_rerank.ask_gemini("m", "p", system_prompt="s")
+        self.assertEqual((len(calls), response.items[0].score), (2, 80))
