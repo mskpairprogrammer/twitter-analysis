@@ -180,14 +180,15 @@ missed_scan = 600               # "you'd like these": newest posts per source sc
 enabled = true                  # the pipeline syncs and retrains once you've signed in
 client_secret_file = "youtube_client_secret.json"   # OAuth "Desktop app" client from Google Cloud (git-ignored)
 token_dir = "youtube_tokens"                       # one sign-in per YouTube account, refreshed automatically (git-ignored)
-sync_interval_minutes = 360     # the pipeline syncs at most this often
-sync_window = ["01:00", "06:00"]  # ... and only in these local hours (display_timezone); [] = any time. Sync now works any time
+sync_interval_minutes = 240     # the pipeline syncs at most this often
+sync_window = []                # ... and only in these local hours, e.g. ["01:00", "06:00"] (display_timezone); [] = any time. Sync now works any time
 liked_max_pages = 20            # 50 likes per page (1 API quota unit each)
 min_duration_seconds = 180      # skip Shorts and clips shorter than this
 markets_only = true             # suggest only videos about trading, investing, markets or the economy
 lookback_days = 2               # suggest uploads this recent (page default)
 top_n = 50                      # videos shown (page default); favorite channels are pinned first
 per_channel = 3                 # most picks from one channel (the rest fill in only if the list is short)
+liked_in_good_picks_days = 30   # 👍 Good picks also lists videos you liked on YouTube, published this recently; 0 = none
 # Names or channel ids: their recent uploads are always shown first, and the markets-only filter is skipped.
 favorite_channels = [
     "Chariot Palmistry",
@@ -211,13 +212,19 @@ favorite_channels = [
     "Simpler Trading's Profit-Pilot",
     "StockCharts TV",
     "Nick Colas and Jessica Rabe of DataTrek Research",
-    "TheTechnicalTraders"
+    "TheTechnicalTraders",
+    "Fundstrat",
+    "Schwab Network",
+    "MarketBeat"
 ]
 max_negatives = 3000            # unliked subscription uploads sampled for training
 min_likes = 20                  # liked videos needed before training
 holdout_fraction = 0.25         # newest share kept back to measure the model honestly
 eval_top = 50                   # hit rate is measured on the model's top this-many held-back videos
 classify_per_run = 300         # uploads tagged markets / not by the local model per sync
+markets_channels_only = true    # with markets_only: check only channels that post about markets (and favorites, and ones not judged yet)
+recheck_other_days = 14         # ... other channels are still checked this often, in case they turn to markets
+channel_classify_per_run = 150  # channels judged markets / not by the local model per sync (from their recent titles)
 classify_days = 3               # ... only uploads this recent (never less than lookback_days); older ones are never shown
 feed_workers = 8                # channel feeds checked at once (public RSS, no quota)
 # Summaries: Overview + one takeaway per instrument, from the transcript, for the videos the page shows.

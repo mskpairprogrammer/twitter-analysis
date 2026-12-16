@@ -14,6 +14,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from trade_ideas.ui import bg_ui
 from trade_ideas.core import analytics
 from trade_ideas.core import chat_store
 from trade_ideas.combined import combined_rankings
@@ -554,6 +555,12 @@ def _market_badge(path: Path) -> None:
     st.info(f"**Market regime:** {state.summary()}.{note}", icon="🌡️")
 
 
+def _clear_caches() -> None:
+    _cached_ticker_options.clear()
+    _cached_scored_count.clear()
+    _cached_items_frame.clear()
+
+
 def main() -> None:
     if not st.session_state.get("_app_shell"):
         st.set_page_config(page_title="Combined trade ideas", page_icon="🧭", layout="wide")
@@ -640,31 +647,17 @@ def main() -> None:
         )
     if st.button(
         "Consolidate with Gemini",
-        disabled=bool(missing) or no_reviews or no_matching_ideas,
+        disabled=bool(missing) or no_reviews or no_matching_ideas or bg_ui.running(path, "consolidate"),
         key="combined_consolidate",
         # Highlight it when nothing has been ranked for the period being viewed.
         type="secondary" if for_window.job_id else "primary",
     ):
-        with st.spinner("Asking Gemini to consolidate the top ideas…"):
-            try:
-                combined_rankings.consolidate(
-                    path,
-                    x_limit=x_limit,
-                    st_limit=st_limit,
-                    combined_limit=combined_limit,
-                    x_start=x_start,
-                    x_end=x_end,
-                    st_start=st_start,
-                    st_end=st_end,
-                    tickers=active_tickers,
-                )
-            except (ValueError, RuntimeError) as error:
-                st.error(f"Consolidation failed: {error}")
-            else:
-                _cached_ticker_options.clear()
-                _cached_scored_count.clear()
-                _cached_items_frame.clear()
-                st.rerun()
+        bg_ui.start(path, "consolidate", {
+            "x_limit": x_limit, "st_limit": st_limit, "combined_limit": combined_limit,
+            "x_start": x_start, "x_end": x_end, "st_start": st_start, "st_end": st_end,
+            "tickers": list(active_tickers) if active_tickers else None,
+        })
+    bg_ui.show(path, "consolidate", "Asking Gemini to consolidate the top ideas…", on_done=_clear_caches)
 
     x_bounds = (x_start, x_end) if x_start and x_end else ("0001-01-01", "9999-12-31")
     st_bounds = (st_start, st_end) if st_start and st_end else ("0001-01-01", "9999-12-31")

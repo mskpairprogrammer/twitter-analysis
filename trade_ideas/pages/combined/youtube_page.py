@@ -20,6 +20,7 @@ from trade_ideas.youtube import yt_store
 from trade_ideas.youtube import yt_summary
 from trade_ideas.youtube import yt_taste
 from trade_ideas.taste import taste
+from trade_ideas.ui import bg_ui
 
 SETUP = """
 **One-time setup** (free, about 5 minutes; only you can do it, because it is your Google account):
@@ -130,51 +131,41 @@ def _recently_synced(path: Path) -> bool:
     return age < timedelta(minutes=RECENT_SYNC_MINUTES)
 
 
-PENDING_SYNC = "yt_pending_sync"   # session key: a sync the buttons asked for, run once the page is drawn
-SYNC_NOTE = "yt_sync_note"         # session key: (kind, text) shown after the refresh that follows a sync
-
-
-def _sync(path: Path, *, full: bool) -> None:
-    """Sync and retrain; the outcome is kept for the refreshed page, since the rerun clears this one."""
-    if not full and _recently_synced(path):
-        st.session_state[SYNC_NOTE] = ("info", f"Synced less than {RECENT_SYNC_MINUTES} minutes ago, "
-                                               "so this click was skipped.")
-        return
-    with st.status("Syncing YouTube... (the page below shows the data from before this sync)",
-                   expanded=True) as box:
-        try:
-            result = yt_store.sync(path, full=full, log=box.write)
-        except yt_store.SyncBusy as error:
-            box.update(label="Already syncing", state="complete")
-            st.session_state[SYNC_NOTE] = ("info", str(error).capitalize() + ".")
-            return
-        except yt_client.NotSignedIn as error:
-            box.update(label="Sign in again", state="error")
-            st.session_state[SYNC_NOTE] = ("error", str(error))
-            return
-        except Exception as error:  # noqa: BLE001
-            box.update(label="Sync failed", state="error")
-            st.session_state[SYNC_NOTE] = ("error", f"Sync failed: {type(error).__name__}: {error}")
-            return
-        try:
-            metrics = yt_taste.train(path, log=box.write)
-            trained = f"model trained on {metrics['positives']} liked videos"
-        except ValueError as reason:
-            trained = f"not trained yet: {reason}"
-        label = f"Synced: {result['new_likes']} new likes, {result['new_uploads']} new uploads"
-        box.update(label=label, state="complete")
-    st.session_state[SYNC_NOTE] = ("success", f"{label}; {trained}.")
-    _suggestions.clear()
+PENDING_SYNC = "yt_pending_sync"   # session key: a sync the buttons asked for, started once the page is drawn
+SYNC_JOB = "youtube_sync"          # the background job (trade_ideas.core.bg_jobs)
 
 
 def run_pending_sync(path: Path, slot) -> None:
-    """Run the sync a button asked for, after the rest of the page is drawn, so the old data stays in view."""
+    """Start the sync a button asked for, in the background, then show its progress (after the page is drawn,
+    so the old data stays in view; leaving the page doesn't stop it)."""
     full = st.session_state.pop(PENDING_SYNC, None)
-    if full is None:
-        return
-    with slot:
-        _sync(path, full=full)
-    st.rerun()
+    if full is not None:
+        if not full and _recently_synced(path):
+            slot.info(f"Synced less than {RECENT_SYNC_MINUTES} minutes ago, so this click was skipped.")
+        else:
+            bg_ui.start(path, SYNC_JOB, {"full": full})
+    bg_ui.show(path, SYNC_JOB, "Syncing YouTube…", on_done=_suggestions.clear, where=slot)
+    if not bg_ui.running(path, SYNC_JOB):
+        with slot:
+            _other_sync(path, _last_sync_id(path))
+
+
+
+def _last_sync_id(path: Path) -> int:
+    with closing(medallion.connect(path)) as db:
+        return yt_store.last_sync_id(db)
+
+
+@st.fragment(run_every=10)
+def _other_sync(path: Path, shown: int) -> None:
+    """A sync this page didn't start (the pipeline's, another window's): say so while it runs, and refresh the page
+    when it finishes. `shown` is the last finished sync when the page was drawn."""
+    if _last_sync_id(path) != shown:
+        _suggestions.clear()
+        st.rerun()
+    if yt_store.sync_running(path):
+        st.info("🔄 A YouTube sync is running in the background (the pipeline's or another window's); "
+                "this page refreshes when it finishes.")
 
 
 def status_section(path: Path) -> tuple[dict | None, object]:
@@ -200,10 +191,7 @@ def status_section(path: Path) -> tuple[dict | None, object]:
         st.session_state[PENDING_SYNC] = False
     if b.button("Backfill likes", key="yt_full", help="Page through all your older likes (once is enough)."):
         st.session_state[PENDING_SYNC] = True
-    slot = st.container()
-    if note := st.session_state.pop(SYNC_NOTE, None):
-        getattr(slot, note[0])(note[1])
-    return metrics, slot
+    return metrics, st.container()
 
 
 ARROWS = {"bullish": "🔺", "bearish": "🔻", "neutral": "➖"}
@@ -323,10 +311,15 @@ def marked_card(path: Path, item: dict, verdict: str, summary: dict | None = Non
         if item.get("thumbnail"):
             pic.image(item["thumbnail"], width="stretch")
         body.markdown(f"**[{item['title']}]({item['url']})**")
+        liked_only = item.get("youtube_like") and verdict == "liked" and not item.get("marked_here", True)
+        when = f"liked on YouTube, found {_when(item.get('marked_at'))}" if liked_only else f"marked {_when(item.get('marked_at'))}"
         body.caption(" · ".join(part for part in (
-            item["channel"], _duration(item.get("duration_s")), f"marked {_when(item.get('marked_at'))}") if part))
+            item["channel"], _when(item.get("published_at")) if liked_only else "", _duration(item.get("duration_s")),
+            when, "❤️ liked on YouTube" if item.get("youtube_like") and not liked_only else "") if part))
         if verdict == "liked" and settings.youtube()["summaries"]:
             summary_block(body, path, item, summary, f"good_{item['video_id']}")
+        if liked_only:
+            return  # read-only: unlike it on YouTube to drop it from here
         label = "Remove from good picks" if verdict == "liked" else "Undo: show it again"
         if body.button(label, key=f"yt_undo_{verdict}_{item['video_id']}"):
             yt_taste.unmark(path, item["video_id"])
@@ -385,7 +378,7 @@ def feed_section(path: Path, metrics: dict | None) -> None:
     if (lift := taste.top_summary(metrics)[2]) is not None and lift < 1.5:
         st.warning("On held-back videos the model barely beats chance, so treat these picks as a weak hint.")
     cfg = settings.youtube()
-    good, hidden = yt_taste.marked(path, "liked"), yt_taste.marked(path, "dismiss")
+    good, hidden = yt_taste.good_picks(path), yt_taste.marked(path, "dismiss")
     recommended, saved, dismissed = st.tabs(["Recommended", f"👍 Good picks ({len(good)})", f"👎 Hidden ({len(hidden)})"])
     with recommended:
         left, right = st.columns([3, 1])
@@ -401,7 +394,9 @@ def feed_section(path: Path, metrics: dict | None) -> None:
         for item in picks:
             video_card(path, item, summaries.get(item["video_id"]) if cfg["summaries"] else None)
     with saved:
-        st.caption("Videos you marked 👍 Good pick, newest first. They teach the model as likes.")
+        days = int(cfg["liked_in_good_picks_days"])
+        st.caption("Videos you marked 👍 Good pick" + (f", plus ❤️ videos you liked on YouTube from the last {days} days"
+                                                    if days > 0 else "") + ", newest first. They teach the model as likes.")
         if not good:
             st.info("Nothing here yet: 👍 a recommendation to keep it.")
         kept = yt_summary.load(path, [g["video_id"] for g in good]) if good and cfg["summaries"] else {}

@@ -245,6 +245,45 @@ def marked(path: Path, verdict: str) -> list[dict[str, Any]]:
             for vid, title, channel, published, duration, thumb, at in rows]
 
 
+def good_picks(path: Path, *, days: int | None = None, now: datetime | None = None) -> list[dict[str, Any]]:
+    """👍 Good picks: videos marked here, plus videos you liked on YouTube that were published in the last `days`
+    (config liked_in_good_picks_days; 0 = none), newest addition first. Likes carry youtube_like=True.
+
+    Likes follow the Recommended rules: no Shorts, and with markets_only only ones tagged about markets (or from a
+    favorite channel); an untagged like waits for the next sync to tag it."""
+    cfg = settings.youtube()
+    window = int(cfg["liked_in_good_picks_days"] if days is None else days)
+    picks = marked(path, "liked")
+    if window <= 0:
+        return picks
+    since = ((now or datetime.now(timezone.utc)) - timedelta(days=window)).isoformat(timespec="seconds")[:19]
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        favorites = sorted({str(n).strip().lower() for n in cfg.get("favorite_channels") or [] if str(n).strip()})
+        marks = ", ".join("?" * len(favorites)) or "NULL"
+        markets = (f"AND (m.is_markets = 1 OR lower(trim(v.channel_title)) IN ({marks}) "
+                   f"OR lower(v.channel_id) IN ({marks})) ") if cfg["markets_only"] else ""
+        rows = db.execute(
+            "SELECT v.video_id, v.title, v.channel_title, v.published_at, v.duration_s, v.thumbnail, "
+            "MIN(l.collected_at) FROM yt_likes l JOIN yt_videos v USING (video_id) "
+            "LEFT JOIN yt_markets m USING (video_id) "
+            "WHERE v.published_at >= ? AND COALESCE(v.duration_s, 0) >= ? "
+            f"AND v.video_id NOT IN (SELECT video_id FROM yt_feedback WHERE verdict = 'dismiss') {markets}"
+            "GROUP BY v.video_id",
+            (since, int(cfg["min_duration_seconds"]), *((*favorites, *favorites) if markets else ()))).fetchall()
+    seen = {p["video_id"]: p for p in picks}
+    for vid, title, channel, published, duration, thumb, at in rows:
+        if vid in seen:
+            seen[vid]["youtube_like"] = True
+            continue
+        picks.append({"video_id": vid, "title": title, "channel": channel, "published_at": published,
+                      "duration_s": duration, "thumbnail": thumb, "marked_at": at, "youtube_like": True, "marked_here": False,
+                      "url": f"https://www.youtube.com/watch?v={vid}"})
+    # Newest addition first; likes found by the same sync (the first backfill) newest upload first.
+    picks.sort(key=lambda p: (p.get("marked_at") or "", p.get("published_at") or ""), reverse=True)
+    return picks
+
+
 def unmark(path: Path, video_id: str) -> None:
     """Forget a 👍 / 👎: the video can be suggested again and stops teaching the model."""
     with closing(medallion.connect(path)) as db:

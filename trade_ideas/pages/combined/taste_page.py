@@ -6,9 +6,6 @@ also teach the model from its own guesses instead of from you.
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +18,7 @@ from trade_ideas.core import medallion
 from trade_ideas.core import settings
 from trade_ideas.taste import taste
 from trade_ideas.taste import taste_edge
+from trade_ideas.ui import bg_ui
 
 SOURCE_NAMES = {"x": "X", "stocktwits": "Stocktwits"}
 
@@ -67,18 +65,6 @@ def _save_hidden(path: Path) -> None:
     _suggestions.clear()
 
 
-def collect_x(path: Path) -> str:
-    """Run the X likes collector in its own process (it drives the saved browser profile)."""
-    result = subprocess.run(
-        [sys.executable, "-u", "-m", "trade_ideas.taste.likes", "--source", "x", "--headless"],
-        cwd=str(settings.ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=20 * 60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        env={**os.environ, "PYTHONUTF8": "1", "DB_PATH": str(path)},
-    )
-    lines = [line for line in (result.stdout + result.stderr).splitlines() if line.strip()]
-    return lines[-1] if lines else f"exit {result.returncode}"
-
-
 def status_section(path: Path) -> dict | None:
     info = taste.status(path)
     counts, metrics = info["likes"], info["metrics"]
@@ -105,23 +91,11 @@ def status_section(path: Path) -> dict | None:
 
 def actions(path: Path, metrics: dict | None) -> None:
     collect, retrain, _ = st.columns([1.3, 1.2, 4])
-    if collect.button("Collect my likes", key="taste_collect", type="primary",
+    if collect.button("Collect my likes", key="taste_collect", type="primary", disabled=bg_ui.running(path, "taste_likes"),
                       help="Stocktwits from your public liked stream; X from x.com/<you>/likes in the saved "
                            "X browser (hidden). Only new likes are read."):
-        with st.spinner("Reading your Stocktwits likes..."):
-            st_result = likes.collect(path, ["stocktwits"], log=lambda _m: None)["stocktwits"]
-        with st.spinner("Reading your X likes (about a minute)..."):
-            try:
-                x_note = collect_x(path)
-            except subprocess.TimeoutExpired:
-                x_note = "X: timed out"
-        st.session_state["taste_note"] = (
-            (f"Stocktwits: {st_result['new']} new" if st_result["status"] == "ok"
-             else f"Stocktwits: {st_result['detail']}") + f" · {x_note}"
-        )
-        if taste.needs_training(path):
-            _train(path)
-        st.rerun()
+        bg_ui.start(path, "taste_likes")
+    bg_ui.show(path, "taste_likes", "Collecting your likes…", on_done=_suggestions.clear)
     if retrain.button("Retrain now", key="taste_train", disabled=False):
         _train(path)
         st.rerun()
@@ -230,9 +204,10 @@ def money_section(path: Path) -> None:
         "in the Combined ranking (and can trigger alerts if `[alerts] taste_min` is set)."
     )
     edge = taste_edge.result(path)
-    if st.button("Test my taste", key="taste_money", help="Takes a minute or two; downloads missing prices."):
-        with st.spinner("Pricing every call..."):
-            edge = taste_edge.evaluate(path, fetch_prices=True)
+    if st.button("Test my taste", key="taste_money", help="Takes a minute or two; downloads missing prices.",
+                 disabled=bg_ui.running(path, "taste_edge")):
+        bg_ui.start(path, "taste_edge")
+    bg_ui.show(path, "taste_edge", "Testing your taste…")
     if not edge:
         st.info("Not tested yet. The pipeline tests it after each retrain, or click **Test my taste**.")
         return

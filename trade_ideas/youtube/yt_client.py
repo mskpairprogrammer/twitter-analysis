@@ -160,19 +160,59 @@ def _credentials(account: str):
     if not credentials.valid:
         if not credentials.refresh_token:
             raise NotSignedIn(f"YouTube sign-in for {account} expired; sign in again")
+        from google.auth.exceptions import TransportError
+
         try:
-            credentials.refresh(Request())
+            _retrying(lambda: credentials.refresh(Request()), transient=(TransportError,))
+        except TransportError:
+            raise  # the network dropped, the sign-in is fine
         except Exception as error:  # noqa: BLE001 - revoked or expired refresh token
             raise NotSignedIn(f"YouTube sign-in for {account} no longer works ({error}); sign in again") from error
         path.write_text(credentials.to_json(), encoding="utf-8")
     return credentials
 
 
+_RETRY_STATUS = {500, 502, 503, 504}
+API_TRIES = 4
+
+
+class _ServerBusy(Exception):
+    """A 5xx from YouTube: worth another try."""
+
+
+def _retrying(call: Callable[[], Any], *, tries: int | None = None, transient: tuple[type[BaseException], ...] = (),
+              pause: Callable[[float], None] | None = None) -> Any:
+    """Run `call`, retrying dropped connections (antivirus or Wi-Fi resetting HTTPS), timeouts and 5xx answers
+    with a growing pause: one blip must not fail a whole sync."""
+    import time
+
+    tries = tries or API_TRIES
+    errors = (requests.ConnectionError, requests.Timeout, _ServerBusy, *transient)
+    for attempt in range(tries):
+        try:
+            return call()
+        except errors:
+            if attempt == tries - 1:
+                raise
+            (pause or time.sleep)(2.0 * (attempt + 1))
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 def api_get(endpoint: str, params: dict[str, Any], *, account: str) -> dict[str, Any]:
     """One authorized GET to the YouTube Data API as one of your accounts."""
     credentials = _credentials(account)
-    response = requests.get(f"{API}/{endpoint}", params=params, timeout=30,
-                            headers={"Authorization": f"Bearer {credentials.token}"})
+
+    def once() -> requests.Response:
+        answer = requests.get(f"{API}/{endpoint}", params=params, timeout=30,
+                              headers={"Authorization": f"Bearer {credentials.token}"})
+        if answer.status_code in _RETRY_STATUS:
+            raise _ServerBusy(f"YouTube API {endpoint}: {answer.status_code}")
+        return answer
+
+    try:
+        response = _retrying(once)
+    except _ServerBusy as error:
+        raise RuntimeError(str(error)) from None
     if response.status_code == 401:
         raise NotSignedIn(f"YouTube rejected the sign-in for {account}; sign in again")
     if response.status_code >= 400:
