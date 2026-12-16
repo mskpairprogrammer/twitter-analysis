@@ -183,6 +183,10 @@ agree_threshold = 0.8           # taste at or above this: the ⭐🎯 badge (wit
 tie_tier_pct = 0.5              # once taste is proven: ideas whose evidence is within the same 0.5% tier are ordered by taste
 edge_min_calls = 30             # priced calls needed before taste can be proven to make money
 missed_scan = 600               # "you'd like these": newest posts per source scanned for each ranking
+# Stage-2 Gemini reranker, as on YouTube for you: scores the top Stage-1 posts in one LLM call to demote hype/promo.
+rerank = true                   # blend cached Gemini rerank scores into For you suggestions (and rerank in the pipeline)
+rerank_model = ""               # Gemini model; "" = the YouTube reranker's model ([youtube] rerank_model, then summary_model)
+rerank_pool = 50                # Stage-1 posts sent to the reranker per run
 
 # YouTube for you: your liked videos teach a model that ranks new uploads from your subscriptions.
 # Setup: Combined > YouTube for you (a free Google Cloud OAuth client, read-only access).

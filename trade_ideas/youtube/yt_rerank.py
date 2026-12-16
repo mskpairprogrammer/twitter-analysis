@@ -21,9 +21,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from pydantic import BaseModel, Field
-
 from trade_ideas.core import extractors
+from trade_ideas.core import gemini_rerank
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
 from trade_ideas.youtube import yt_summary
@@ -62,16 +61,8 @@ For EVERY candidate 1..N, return:
 """
 
 
-class RerankItem(BaseModel):
-    index: int
-    score: int = Field(ge=0, le=100)
-    keep: bool = True
-    reason: str
-    flags: list[str] = Field(default_factory=list)
-
-
-class RerankResponse(BaseModel):
-    items: list[RerankItem] = Field(default_factory=list)
+RerankItem = gemini_rerank.RerankItem  # shared with For you (taste_rerank)
+RerankResponse = gemini_rerank.RerankResponse
 
 
 def ensure_schema(db) -> None:
@@ -159,23 +150,7 @@ def _build_prompt(profile: dict[str, Any], candidates: list[dict[str, Any]]) -> 
 
 
 def ask_gemini(model: str, prompt: str) -> RerankResponse:
-    from google import genai
-    from google.genai import types
-
-    client = genai.Client(http_options=types.HttpOptions(timeout=180_000))
-    response = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=_SYSTEM_PROMPT,
-            response_mime_type="application/json",
-            response_schema=RerankResponse,
-            temperature=0.1,
-        ),
-    )
-    if not response.text:
-        raise RuntimeError(f"gemini:{model}: returned no rerank scores")
-    return RerankResponse.model_validate_json(response.text)
+    return gemini_rerank.ask_gemini(model, prompt, system_prompt=_SYSTEM_PROMPT)
 
 
 def rerank(
@@ -240,10 +215,7 @@ def rerank(
         "one call, usually under a minute…")
     response = ask(resolved_model, _build_prompt(profile, enriched))
     log("Saving the scores…")
-    by_index: dict[int, RerankItem] = {}
-    for entry in response.items:
-        if 1 <= entry.index <= len(enriched) and entry.index not in by_index:
-            by_index[entry.index] = entry
+    by_index = gemini_rerank.by_index(response, len(enriched))
 
     stamp = (now or datetime.now(timezone.utc)).isoformat(timespec="seconds")
     rows_to_save: list[tuple] = []
@@ -252,7 +224,7 @@ def rerank(
         entry = by_index.get(pos)
         if entry is None:
             continue
-        norm_score = max(0.01, min(0.99, entry.score / 100.0))
+        norm_score = gemini_rerank.unit_score(entry)
         if not entry.keep:
             filtered += 1
         rows_to_save.append((
@@ -260,7 +232,7 @@ def rerank(
             norm_score,
             int(bool(entry.keep)),
             entry.reason.strip()[:160],
-            json.dumps([f.strip() for f in entry.flags if f and f.strip()]),
+            json.dumps(gemini_rerank.clean_flags(entry)),
             resolved_model,
             stamp,
         ))
