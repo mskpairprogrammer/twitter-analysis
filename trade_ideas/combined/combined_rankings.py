@@ -151,7 +151,8 @@ def _render(ideas: list[dict], label: str) -> str:
 
 
 class GeminiConsolidator:
-    def __init__(self, model: str, client: Any = None, timeout: float = 60.0) -> None:
+    # Stronger models take longer on 60 ideas (gemini-3.8-flash ~35 s, neon ~60 s): don't give up at a minute.
+    def __init__(self, model: str, client: Any = None, timeout: float = 180.0) -> None:
         if client is None:
             from google import genai
             from google.genai import types

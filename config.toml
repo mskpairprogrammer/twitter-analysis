@@ -15,8 +15,7 @@ chrome_profile = "last_used"
 # Provider used when --provider / LLM_PROVIDER isn't given: ollama | openai | anthropic | gemini
 provider = "ollama"
 # Ollama model that labels each X / Stocktwits post (trade idea or not, bullish / bearish). llama3.2 (3B) called
-# vague posts bullish and missed bearish ones ("Bulls hanging by a thread"); qwen2.5:7b is ~4x slower (~4 s a post).
-# "" = the ollama model below. Reviews and YouTube tagging keep using that one.
+# vague posts bullish and missed bearish ones ("Bulls hanging by a thread"). "" = the ollama model below.
 classify_model = "qwen2.5:7b"
 # Gemini models offered in the Combined page's scenario chat (live models from your API key are
 # also discovered automatically when available).
@@ -34,8 +33,8 @@ gemini_chat_models = [
 [llm.models]
 openai = "gpt-4o-mini"
 anthropic = "claude-sonnet-5-5"
-gemini = "gemini-3.5-flash-lite"
-ollama = "llama3.2:latest"
+gemini = "gemini-3.8-flash"     # the Gemini ranking of trade ideas: in a test it kept evidence order and no duplicates (flash-lite broke both)
+ollama = "qwen2.5:7b"           # trade-idea reviews + YouTube markets tagging: llama3.2 scored non-setups and hid 12 of 100 trading videos
 
 [scraper]
 target_url = "https://x.com/home"  # override: TARGET_URL or --target-url
@@ -173,7 +172,7 @@ collect_interval_minutes = 360  # the pipeline collects likes at most this often
 embed_model = "nomic-embed-text"  # Ollama embedding model: matches posts by meaning, not just words
 use_embeddings = true
 auto_pull_embed_model = true     # the pipeline downloads embed_model (~270 MB) if it is missing
-vision_model = "qwen2.5vl:3b"   # Ollama vision model that describes post images (charts) in words; "" = off
+vision_model = "qwen2.5vl:7b"   # Ollama vision model that describes post images (charts) in words; "" = off. 3b invented tickers
 use_images = true               # read image descriptions and alt text alongside a post's text
 max_images_per_run = 150        # new images described per pipeline run (liked posts first)
 max_negatives = 6000            # unliked feed posts sampled for training
