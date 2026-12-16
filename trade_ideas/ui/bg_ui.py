@@ -11,6 +11,8 @@ back while it runs shows its progress again.
 
 from __future__ import annotations
 
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -66,9 +68,11 @@ def _progress(path: Path, name: str, title: str, on_done: Callable[[], None] | N
     current = bg_jobs.status(path, name)
     watched = st.session_state.get(_watch_key(name))
     if current["state"] == "running":
-        with st.status(f"{title} (running in the background: you can leave this page)", expanded=True):
-            for line in current.get("lines") or []:
-                st.write(line)
+        # Not used as a `with` block: leaving one marks the box complete (a ✓) though the job still runs.
+        box = st.status(f"{title} (running in the background: you can leave this page)", expanded=True,
+                        state="running")
+        for line in current.get("lines") or []:
+            box.write(line)
         return
     if watched is None or watched != current.get("job"):
         return
@@ -80,3 +84,95 @@ def _progress(path: Path, name: str, title: str, on_done: Callable[[], None] | N
     if on_done is not None:
         on_done()
     st.rerun()
+
+
+LABELS = {
+    "youtube_sync": "📺 YouTube sync",
+    "taste_likes": "❤️ Collecting your likes",
+    "taste_edge": "💰 Testing your taste",
+    "market_brief": "🗞️ Writing the market brief",
+    "consolidate": "🧭 Consolidating with Gemini",
+    "youtube_rerank": "✨ Reranking YouTube with Gemini",
+    "youtube_judge": "⚖️ AI Judge audit",
+}
+QUIET_WARN_S = 15 * 60  # no new step for this long: still alive (heartbeat), but say it's a long step
+
+
+def _ago(seconds: float) -> str:
+    seconds = max(int(seconds), 0)
+    if seconds < 60:
+        return f"{seconds} s"
+    if seconds < 3600:
+        return f"{seconds // 60} min"
+    return f"{seconds // 3600} h {seconds % 3600 // 60} min"
+
+
+def job_rows(path: Path, *, now: float | None = None) -> list[dict[str, Any]]:
+    """Running app jobs: label, elapsed, current step, how long since the last step and the last heartbeat."""
+    now = now or time.time()
+    rows = []
+    for name, label in LABELS.items():
+        current = bg_jobs.status(path, name)
+        if current["state"] != "running":
+            continue
+        lines = current.get("lines") or []
+        rows.append({"label": label, "elapsed": now - float(current.get("started") or now),
+                     "step": lines[-1] if lines else "Starting…",
+                     "step_age": now - float(current.get("line_at") or current.get("started") or now),
+                     "alive_age": now - float(current.get("heartbeat") or now)})
+    return rows
+
+
+def pipeline_row(log_path: Path, *, now: datetime | None = None) -> dict[str, Any] | None:
+    """The scheduled pipeline, when its log shows a run that started and hasn't finished: elapsed, the last step it
+    finished and how long since it last logged. (Read from the log, so the app needn't import the pipeline.)"""
+    try:
+        with open(log_path, "rb") as handle:
+            handle.seek(0, 2)
+            handle.seek(max(handle.tell() - 20000, 0))
+            tail = handle.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    started = None
+    for index in range(len(tail) - 1, -1, -1):
+        if "Pipeline run finished" in tail[index]:
+            return None
+        if "Pipeline run started" in tail[index]:
+            started = index
+            break
+    if started is None:
+        return None
+    stamp = lambda line: datetime.fromisoformat(line[:19]).astimezone()  # noqa: E731 - local time, as logged
+    now = now or datetime.now().astimezone()
+    try:
+        begun, last = stamp(tail[started]), stamp(tail[-1])
+    except ValueError:
+        return None
+    done = [line[20:].split("]")[0].lstrip("[") for line in tail[started + 1:] if line[20:21] == "["]
+    return {"label": "⚙️ Pipeline run", "elapsed": (now - begun).total_seconds(),
+            "step": f"finished {len(done)} steps, last: {done[-1]}" if done else "starting…",
+            "step_age": (now - last).total_seconds(), "alive_age": None}
+
+
+@st.fragment(run_every=5)
+def activity(path: Path) -> None:
+    """The sidebar's 'Background jobs' panel, the same on every page: what's running, for how long, the step it's
+    on and when it last moved, so a long job is visibly alive."""
+    from trade_ideas.core import settings
+
+    rows = job_rows(path)
+    if (pipeline := pipeline_row(settings.ROOT / "logs" / "pipeline.log")):
+        rows.append(pipeline)
+    st.caption("**Background jobs**")
+    if not rows:
+        st.caption("Nothing running.")
+        return
+    for row in rows:
+        alive = row["alive_age"]
+        if alive is not None and alive > bg_jobs.STALE_S:
+            health = "⚠️ not responding"
+        elif row["step_age"] > QUIET_WARN_S:
+            health = f"🟡 long step ({_ago(row['step_age'])} on it)"
+        else:
+            health = f"🟢 last update {_ago(row['step_age'])} ago"
+        st.caption(f"{row['label']} · {_ago(row['elapsed'])}  \n{row['step']}  \n{health}")

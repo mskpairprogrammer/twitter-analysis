@@ -32,6 +32,8 @@ JOBS: dict[str, str] = {
     "taste_edge": "trade_ideas.taste.taste_jobs:test_taste",
     "market_brief": "trade_ideas.combined.market_brief:job",
     "consolidate": "trade_ideas.combined.combined_rankings:job",
+    "youtube_rerank": "trade_ideas.youtube.yt_rerank:job",
+    "youtube_judge": "trade_ideas.youtube.yt_judge:job",
 }
 
 Job = Callable[[Path, dict[str, Any], Callable[[str], None]], tuple[str, str]]
@@ -125,6 +127,7 @@ def run(path: Path, name: str, job: str, *, fn: Job | None = None) -> dict[str, 
     def log(line: str) -> None:
         with lock:
             state["lines"] = (state["lines"] + [str(line)])[-30:]
+            state["line_at"] = time.time()
         save()
 
     stop = threading.Event()

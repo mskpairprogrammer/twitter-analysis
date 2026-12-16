@@ -4,6 +4,8 @@ import tempfile
 import threading
 import time
 import unittest
+
+import numpy as np
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,6 +18,8 @@ from trade_ideas.core import medallion
 from trade_ideas.core import settings
 from trade_ideas.taste import taste
 from trade_ideas.youtube import yt_client
+from trade_ideas.youtube import yt_judge
+from trade_ideas.youtube import yt_rerank
 from trade_ideas.youtube import yt_store
 from trade_ideas.youtube import yt_summary
 from trade_ideas.youtube import yt_taste
@@ -386,6 +390,25 @@ class SyncAndModelTests(YouTubeDb):
         self.assertEqual([p["video_id"] for p in picks[3:]], ["t-new", "macro-new"])
         self.assertFalse(picks[3]["favorite"])
 
+    def test_favorites_are_capped_per_channel_and_at_half_the_list(self):
+        rows, scores = [], []
+        # (video_id, channel, ..., favorite at index 8): 5 Schwab uploads (favorite), 3 from Chart Guy, 1 from Macro.
+        def row(vid, channel, favorite, score):
+            rows.append((vid, channel, "", "", "", "", 0, "", favorite))
+            scores.append(score)
+
+        for n, score in enumerate((0.3, 0.25, 0.2, 0.15, 0.9)):
+            row(f"s{n}", "Schwab Network", True, score)
+        for n, score in enumerate((0.8, 0.7, 0.6)):
+            row(f"c{n}", "Chart Guy", False, score)
+        row("m0", "Macro", False, 0.46)
+        pick = lambda top, per, share: [rows[i][0] for i in yt_taste._pick(rows, np.array(scores), top, per, share)]  # noqa: E731
+        # 3 Schwab pinned (best first), then the best of the rest; Schwab's other 2 hit the channel cap.
+        self.assertEqual(pick(8, 3, 0.5), ["s4", "s0", "s1", "c0", "c1", "c2", "m0", "s2"])
+        # At most half the list pinned: 2 of 4, then the best others (a 46% video beats the 20% favorites).
+        self.assertEqual(pick(4, 3, 0.5), ["s4", "s0", "c0", "c1"])
+        self.assertEqual(pick(6, 1, 0.5), ["s4", "c0", "m0", "c1", "c2", "s0"])  # short list: topped up past the cap, best first
+
     def test_training_needs_enough_likes(self):
         self.overrides = {"min_likes": 50}
         get, feed, ask = self.world()
@@ -400,7 +423,10 @@ class SyncAndModelTests(YouTubeDb):
         get, feed, ask = self.world()
         with patch.object(yt_client, "signed_in", return_value=True):
             detail = auto_pipeline.run_youtube(
-                self.path, sync=lambda p: yt_store.sync(p, getters={"main": get}, feed=feed, ask=ask))
+                self.path,
+                sync=lambda p: yt_store.sync(p, getters={"main": get}, feed=feed, ask=ask),
+                summarize=lambda _p: "",
+            )
             self.assertTrue(detail.startswith("8 new likes, 14 new uploads, model retrained on 8 liked videos"), detail)
             with self.assertRaisesRegex(auto_pipeline.Skipped, "synced under"):
                 auto_pipeline.run_youtube(self.path)
@@ -597,6 +623,148 @@ class SummaryTests(YouTubeDb):
                          [("S&P 500", "bearish", ["Macro Mike", "Trader Joe"])])
 
 
+class JudgeTests(YouTubeDb):
+    def setUp(self):
+        super().setUp()
+        self.overrides = {"top_n": 1, "lookback_days": 5, "markets_only": False, "judge_selected": 1, "judge_skipped": 2}
+        get, feed, ask = self.world()
+        yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
+        yt_taste.train(self.path)
+
+    def test_blind_prompt_hides_selection_bucket_and_scores(self):
+        profile, candidates, trained_at = yt_judge.gather_candidates(self.path, days=5, n_selected=1, n_skipped=2)
+        self.assertIsNotNone(trained_at)
+        buckets = {c["bucket"] for c in candidates}
+        self.assertEqual(buckets, {"selected", "skipped"})
+        self.assertTrue(profile["recent_likes"])
+        prompt = yt_judge.build_prompt(profile, candidates)
+        self.assertIn("USER TASTE PROFILE", prompt)
+        self.assertNotIn("bucket", prompt.lower())
+        self.assertNotIn("model_score", prompt.lower())
+        self.assertNotIn("selected", prompt.lower())
+
+    def test_evaluate_computes_metrics_persists_history_and_loads_latest(self):
+        captured_prompts: list[str] = []
+
+        def fake_ask(model, prompt):
+            captured_prompts.append(prompt)
+            # Score the SPX options video 5/5 (selected) and other videos 2/5 (skipped) blindly by content.
+            items = []
+            for line in prompt.splitlines():
+                if not line or not line[0].isdigit() or ". [" not in line:
+                    continue
+                idx = int(line.split(".", 1)[0])
+                is_good = "SPX options" in line
+                items.append(
+                    yt_judge.JudgeItem(
+                        index=idx,
+                        overall=5 if is_good else 2,
+                        taste_fit=5 if is_good else 2,
+                        signal_quality=5 if is_good else 2,
+                        non_promo=5 if is_good else 3,
+                        verdict="great" if is_good else "miss",
+                        reason="Strong options flow match." if is_good else "Weak fit for trading taste.",
+                    )
+                )
+            return yt_judge.JudgeReport(
+                items=items,
+                diagnosis="Selection model cleanly separates SPX options content from off-topic uploads.",
+                recommendations=["Keep markets_only = true", "Consider adding Trader Joe to favorite_channels"],
+            )
+
+        t1 = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+        res1 = yt_judge.evaluate(self.path, days=5, n_selected=1, n_skipped=2, model="gemini-test",
+                                 ask=fake_ask, seed=42, now=t1)
+        self.assertEqual(res1["selected_count"], 1)
+        self.assertGreaterEqual(res1["skipped_count"], 1)
+        self.assertEqual(res1["selected_avg"], 5.0)
+        self.assertEqual(res1["skipped_avg"], 2.0)
+        self.assertEqual(res1["lift"], 3.0)
+        self.assertEqual(res1["precision_good"], 1.0)
+        self.assertEqual(res1["false_positive_rate"], 0.0)
+        self.assertEqual(res1["missed_gem_rate"], 0.0)
+
+        loaded = yt_judge.load_run(self.path)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["run_id"], res1["run_id"])
+        self.assertEqual(len(loaded["items"]), res1["selected_count"] + res1["skipped_count"])
+        self.assertEqual(len(loaded["recommendations"]), 2)
+
+        # Second run appears newest first in history.
+        res2 = yt_judge.evaluate(self.path, days=5, n_selected=1, n_skipped=2, model="gemini-test",
+                                 ask=fake_ask, seed=7, now=t1 + timedelta(hours=1))
+        history = yt_judge.recent_runs(self.path)
+        self.assertEqual([h["run_id"] for h in history], [res2["run_id"], res1["run_id"]])
+
+    def test_compute_metrics_spearman_and_missed_gem_detection(self):
+        items = [
+            {"bucket": "selected", "model_score": 0.9, "judge_score": 2},  # false positive
+            {"bucket": "selected", "model_score": 0.8, "judge_score": 5},
+            {"bucket": "skipped", "model_score": 0.3, "judge_score": 4},   # missed gem
+            {"bucket": "skipped", "model_score": 0.1, "judge_score": 1},
+        ]
+        m = yt_judge.compute_metrics(items)
+        self.assertEqual(m["selected_avg"], 3.5)
+        self.assertEqual(m["skipped_avg"], 2.5)
+        self.assertEqual(m["lift"], 1.0)
+        self.assertEqual(m["precision_good"], 0.5)
+        self.assertEqual(m["false_positive_rate"], 0.5)
+        self.assertEqual(m["missed_gem_rate"], 0.5)
+        self.assertIsNotNone(m["rank_corr"])
+
+    def test_reranker_blends_scores_caches_and_prefix_matches_favorites(self):
+        # Prefix favorite match: "Trader" should NOT match "Trader Joe" without separator,
+        # while "Macro Mike" matches "Macro Mike - Macro Desk".
+        clause, params = yt_taste._favorite_clause(["access a trader"])
+        self.assertIn("LIKE ?", clause)
+        self.assertIn("access a trader -%", params)
+
+        # Summary promo demotes vs. outlook boost.
+        yt_summary.save(self.path, "t-new", "ok",
+                        yt_summary.Summary(overview="promo pitch", kind="other", promo="buy my course"), model="m")
+        yt_summary.save(self.path, "macro-new", "ok", outlook(("SPX", "bullish")), model="m")
+        before = {p["video_id"]: p for p in yt_taste.suggestions(self.path, days=5, top=5, apply_rerank=False)}
+        self.assertIn("promo penalty", before["t-new"]["reasons"])
+        self.assertIn("market outlook", before["macro-new"]["reasons"])
+
+        calls = []
+
+        def fake_rerank_ask(model, prompt):
+            calls.append(prompt)
+            items = []
+            for line in prompt.splitlines():
+                if not line or not line[0].isdigit() or ". [" not in line:
+                    continue
+                idx = int(line.split(".", 1)[0])
+                is_macro = "Macro Mike" in line
+                items.append(
+                    yt_rerank.RerankItem(
+                        index=idx,
+                        score=92 if is_macro else 25,
+                        keep=is_macro,
+                        reason="Actionable Fed outlook" if is_macro else "Promo fluff",
+                        flags=["actionable"] if is_macro else ["promo"],
+                    )
+                )
+            return yt_rerank.RerankResponse(items=items)
+
+        res1 = yt_rerank.rerank(self.path, days=5, pool=5, model="gemini-test", ask=fake_rerank_ask)
+        self.assertGreaterEqual(res1["scored"], 2)
+        self.assertGreaterEqual(res1["filtered"], 1)
+        self.assertEqual(len(calls), 1)
+
+        # Second call without force uses yt_rerank_cache (0 LLM calls).
+        res2 = yt_rerank.rerank(self.path, days=5, pool=5, model="gemini-test", ask=fake_rerank_ask)
+        self.assertEqual(res2["scored"], 0)
+        self.assertEqual(len(calls), 1)
+
+        # Suggestions now reflect blended rerank scores, with Macro Mike ahead of the demoted promo video.
+        after = yt_taste.suggestions(self.path, days=5, top=5)
+        self.assertEqual(after[0]["video_id"], "macro-new")
+        self.assertTrue(after[0].get("reranked"))
+        self.assertEqual(after[0].get("rerank_reason"), "Actionable Fed outlook")
+
+
 class PageTests(YouTubeDb):
     def test_page_shows_setup_then_suggestions(self):
         secret = Path(self.tmp.name) / "secret.json"
@@ -650,7 +818,8 @@ class PageTests(YouTubeDb):
 
             with patch.object(yt_store, "sync", side_effect=fake_sync), \
                     patch.object(yt_taste, "marked", side_effect=marked), \
-                    patch.object(bg_jobs, "_spawn", side_effect=spawn):
+                    patch.object(bg_jobs, "_spawn", side_effect=spawn), \
+                    patch("trade_ideas.youtube.yt_rerank.run", return_value=""):
                 at.button(key="yt_sync").click().run(timeout=30)
             self.assertEqual(len(at.exception), 0, at.exception)
             self.assertEqual(order.count("sync"), 1)
@@ -668,6 +837,64 @@ class PageTests(YouTubeDb):
             at.run(timeout=30)
             self.assertTrue(any("pipeline" in c.value for c in at.caption))  # the new "Last sync" line
             self.assertFalse(any("A YouTube sync is running" in m.value for m in at.info))
+
+    def test_ai_judge_tab_runs_and_marks_feedback(self):
+        secret = Path(self.tmp.name) / "secret.json"
+        tokens = Path(self.tmp.name) / "tokens"
+        secret.write_text("{}", encoding="utf-8")
+        tokens.mkdir()
+        (tokens / "Trading_Channel.json").write_text("{}", encoding="utf-8")
+        self.overrides = {"client_secret_file": str(secret), "token_dir": str(tokens),
+                          "top_n": 5, "lookback_days": 5, "markets_only": False}
+        get, feed, ask = self.world()
+        yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
+        yt_taste.train(self.path)
+        page = str(ROOT / "trade_ideas" / "pages" / "combined" / "youtube_page.py")
+
+        def fake_judge_ask(model, prompt):
+            items = []
+            for line in prompt.splitlines():
+                if not line or not line[0].isdigit() or ". [" not in line:
+                    continue
+                idx = int(line.split(".", 1)[0])
+                # Force a false positive on SPX options and a missed gem on Macro Mike so both action buttons render.
+                is_spx = "SPX options" in line
+                items.append(
+                    yt_judge.JudgeItem(
+                        index=idx,
+                        overall=2 if is_spx else 5,
+                        taste_fit=2 if is_spx else 5,
+                        signal_quality=2 if is_spx else 5,
+                        non_promo=3 if is_spx else 5,
+                        verdict="miss" if is_spx else "great",
+                        reason="Over-ranked promo" if is_spx else "Strong macro analysis",
+                    )
+                )
+            return yt_judge.JudgeReport(
+                items=items,
+                diagnosis="Model missed a strong macro upload.",
+                recommendations=["Lower favorites_share slightly."],
+            )
+
+        with patch.dict(os.environ, {"DB_PATH": str(self.path), "GEMINI_API_KEY": "test-key"}), \
+                patch.object(yt_judge, "ask_gemini", side_effect=fake_judge_ask), \
+                patch.object(bg_jobs, "_spawn", side_effect=lambda path, name, job: bg_jobs.run(path, name, job)):
+            at = AppTest.from_file(page, default_timeout=30).run(timeout=30)
+            self.assertEqual(len(at.exception), 0, at.exception)
+            self.assertIn("AI Judge", at.tabs[3].label)
+            at.button(key="yt_judge_run").click().run(timeout=30)  # runs as a background job (here: in place)
+            self.assertEqual(len(at.exception), 0, at.exception)
+            if not any("AI Judge audit finished" in m.value for m in at.success):
+                at.run(timeout=30)  # the progress box sees the job end and reloads the page
+            self.assertTrue(any("AI Judge audit finished" in m.value for m in at.success))
+            judge_md = " ".join(m.value for m in at.tabs[3].markdown)
+            self.assertIn("Model missed a strong macro upload.", judge_md)
+            self.assertIn("False positives", judge_md)
+            self.assertIn("Missed gems", judge_md)
+            # One-click feedback straight from the AI Judge tab marks the false positive as dismissed.
+            at.button(key="yt_j_fp_t-new").click().run(timeout=30)
+            self.assertEqual(len(at.exception), 0, at.exception)
+            self.assertEqual([m["video_id"] for m in yt_taste.marked(self.path, "dismiss")], ["t-new"])
 
 
 if __name__ == "__main__":

@@ -7,7 +7,10 @@ from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 
+from datetime import datetime
+
 from trade_ideas.core import bg_jobs
+from trade_ideas.ui import bg_ui
 from trade_ideas.taste import taste_jobs
 from trade_ideas.youtube import yt_store, yt_worker
 
@@ -99,8 +102,18 @@ class JobRunnerTests(unittest.TestCase):
         logs = []
         kind, message = yt_worker.job(self.path, {"full": True}, logs.append,
                                       sync=lambda p, full, log: {"new_likes": 2, "new_uploads": 5, "full": full},
-                                      train=lambda p, log: {"positives": 9})
-        self.assertEqual((kind, message), ("success", "Synced: 2 new likes, 5 new uploads; model trained on 9 liked videos."))
+                                      train=lambda p, log: {"positives": 9}, rerank=lambda p, log: "12 reranked")
+        self.assertEqual((kind, message), ("success", "Synced: 2 new likes, 5 new uploads; model trained on 9 liked "
+                                                      "videos; 12 reranked."))
+
+        def broken_rerank(path, log):
+            raise RuntimeError("gemini down")
+
+        kind, message = yt_worker.job(self.path, {}, logs.append,
+                                      sync=lambda p, full, log: {"new_likes": 0, "new_uploads": 0},
+                                      train=lambda p, log: {"positives": 9}, rerank=broken_rerank)
+        self.assertEqual(kind, "success")  # the rerank is extra: it never fails the sync
+        self.assertIn("rerank failed (RuntimeError)", message)
 
         def busy(path, *, full, log):
             raise yt_store.SyncBusy("a YouTube sync is already running")
@@ -118,6 +131,24 @@ class JobRunnerTests(unittest.TestCase):
         with yt_store.sync_lock(self.path):
             self.assertTrue(yt_store.sync_running(self.path))
         self.assertFalse(yt_store.sync_running(self.path))
+
+    def test_rerank_and_judge_jobs(self):
+        from trade_ideas.youtube import yt_judge, yt_rerank
+
+        with patch.object(yt_rerank, "rerank", return_value={"scored": 30, "filtered": 4, "model": "m"}) as rerank:
+            self.assertEqual(yt_rerank.job(self.path, {"force": True}, lambda _l: None),
+                             ("success", "Reranked 30 videos (4 demoted) with m."))
+        self.assertEqual((rerank.call_args.args, rerank.call_args.kwargs["force"]), ((self.path,), True))
+        self.assertTrue(callable(rerank.call_args.kwargs["log"]))  # its steps reach the progress box
+        with patch.object(yt_judge, "evaluate") as evaluate:
+            kind, _ = yt_judge.job(self.path, {"days": 2, "n_selected": 10, "n_skipped": 5, "model": "g"},
+                                   lambda _l: None)
+        self.assertEqual(kind, "success")
+        kwargs = dict(evaluate.call_args.kwargs)
+        self.assertTrue(callable(kwargs.pop("log")))
+        self.assertEqual(kwargs, {"days": 2, "n_selected": 10, "n_skipped": 5, "model": "g"})
+        with patch.object(yt_judge, "evaluate", side_effect=ValueError("no candidates")):
+            self.assertEqual(yt_judge.job(self.path, {}, lambda _l: None), ("error", "AI Judge failed: no candidates"))
 
     def test_collect_likes_job(self):
         logs = []
@@ -165,6 +196,70 @@ class PageTests(unittest.TestCase):
                 at.run()
                 self.assertFalse(at.success)  # shown once
                 self.assertFalse(at.status)
+
+
+class ActivityPanelTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "y.db"
+
+    def test_running_jobs_show_elapsed_step_and_liveness(self):
+        now = time.time()
+        bg_jobs.write(self.path, "youtube_sync", {"state": "running", "job": "a", "started": now - 480,
+                                                  "heartbeat": now - 2, "line_at": now - 30,
+                                                  "lines": ["22 new uploads", "Training on everything..."]})
+        bg_jobs.write(self.path, "market_brief", {"state": "done", "job": "b", "heartbeat": now})
+        rows = bg_ui.job_rows(self.path, now=now)
+        self.assertEqual(len(rows), 1)  # finished jobs aren't listed
+        self.assertEqual((rows[0]["label"], round(rows[0]["elapsed"]), rows[0]["step"], round(rows[0]["step_age"])),
+                         ("📺 YouTube sync", 480, "Training on everything...", 30))
+        self.assertEqual(bg_ui._ago(30), "30 s")
+        self.assertEqual(bg_ui._ago(480), "8 min")
+        self.assertEqual(bg_ui._ago(3900), "1 h 5 min")
+
+    def test_pipeline_run_is_read_from_its_log(self):
+        log = Path(self.tmp.name) / "pipeline.log"
+        log.write_text("2026-12-15T18:00:00 Pipeline run started\n2026-12-15T18:05:00 Pipeline run finished (ok)\n"
+                       "2026-12-15T19:32:21 Pipeline run started\n"
+                       "2026-12-15T19:32:23 [ollama] ok: already running\n"
+                       "2026-12-15T19:34:35 [st_sync] ok: 55 new messages\n", encoding="utf-8")
+        now = datetime.fromisoformat("2026-12-15T19:40:35").astimezone()
+        row = bg_ui.pipeline_row(log, now=now)
+        self.assertEqual((round(row["elapsed"]), row["step"], round(row["step_age"])),
+                         (494, "finished 2 steps, last: st_sync", 360))
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write("2026-12-15T19:57:49 Pipeline run finished (ok)\n")
+        self.assertIsNone(bg_ui.pipeline_row(log, now=now))  # nothing running
+        self.assertIsNone(bg_ui.pipeline_row(Path(self.tmp.name) / "missing.log"))
+
+    def test_rerank_and_judge_show_in_the_panel(self):
+        now = time.time()
+        bg_jobs.write(self.path, "youtube_rerank", {"state": "running", "job": "r", "started": now - 40,
+                                                    "heartbeat": now, "line_at": now - 5,
+                                                    "lines": ["Stage 2: asking gemini about 30 videos"]})
+        bg_jobs.write(self.path, "youtube_judge", {"state": "running", "job": "j", "started": now - 90,
+                                                   "heartbeat": now, "line_at": now - 10,
+                                                   "lines": ["Asking gemini to grade 15 videos blind"]})
+        labels = {row["label"]: row["step"] for row in bg_ui.job_rows(self.path, now=now)}
+        self.assertEqual(labels, {"✨ Reranking YouTube with Gemini": "Stage 2: asking gemini about 30 videos",
+                                  "⚖️ AI Judge audit": "Asking gemini to grade 15 videos blind"})
+        self.assertEqual(set(bg_ui.LABELS), set(bg_jobs.JOBS))  # every job has a name in the panel
+
+    def test_the_panel_draws(self):
+        bg_jobs.write(self.path, "consolidate", {"state": "running", "job": "c", "started": time.time() - 70,
+                                                 "heartbeat": time.time(), "lines": ["Asking Gemini…"]})
+        at = AppTest.from_string(
+            "import streamlit as st\nfrom pathlib import Path\nfrom trade_ideas.ui import bg_ui\n"
+            "with st.sidebar:\n    bg_ui.activity(Path(st.session_state['db']))\n", default_timeout=30)
+        at.session_state["db"] = str(self.path)
+        with patch.object(bg_ui, "pipeline_row", return_value=None):
+            at.run()
+        text = " ".join(c.value for c in at.sidebar.caption)
+        self.assertIn("Background jobs", text)
+        self.assertIn("🧭 Consolidating with Gemini · 1 min", text)
+        self.assertIn("Asking Gemini…", text)
+        self.assertIn("🟢 last update", text)
 
 
 if __name__ == "__main__":
