@@ -316,6 +316,34 @@ def latest_of_series(rows: Sequence[Sequence[Any]]) -> list[Sequence[Any]]:
     return [row for row in rows if (key := series_key(row[1], row[2])) is None or newest[key][1] == row[0]]
 
 
+def match_scores(path: Path, video_ids: list[str]) -> dict[str, float]:
+    """How much each video looks like the ones you like (0-1, 0.5 neutral), as on Recommended: the taste model,
+    blended with Gemini's rerank score where one is cached. {} without a trained model."""
+    if not video_ids:
+        return {}
+    cfg = settings.youtube()
+    with closing(medallion.connect(path)) as db:
+        loaded = load(db)
+        if loaded is None:
+            return {}
+        _metrics, params = loaded
+        marks = ", ".join("?" * len(video_ids))
+        posts = [_post(row) for row in db.execute(_SELECT + f"WHERE v.video_id IN ({marks})", video_ids)]
+        if not posts:
+            return {}
+        scores = _score(db, params, posts).astype(float)
+        _meta, _views, reranked = _summary_and_rerank_signals(db, [p.post_id for p in posts],
+                                                              apply_rerank=bool(cfg.get("rerank", True)))
+    out = {}
+    for post, score in zip(posts, scores):
+        s = float(np.clip(score, 0.01, 0.99))
+        if post.post_id in reranked:
+            llm_score, _reason, keep = reranked[post.post_id]
+            s = gemini_rerank.blend(s, llm_score, keep)
+        out[post.post_id] = s
+    return out
+
+
 def suggestions(path: Path, *, days: int | None = None, top: int | None = None,
                 now: datetime | None = None, apply_rerank: bool = True) -> list[dict[str, Any]]:
     """Recent subscription uploads you haven't liked or dismissed, best match first."""

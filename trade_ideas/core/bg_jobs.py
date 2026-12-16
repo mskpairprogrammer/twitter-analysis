@@ -37,6 +37,8 @@ JOBS: dict[str, str] = {
     "youtube_rerank": "trade_ideas.youtube.yt_rerank:job",
     "taste_rerank": "trade_ideas.taste.taste_rerank:job",
     "youtube_judge": "trade_ideas.youtube.yt_judge:job",
+    "youtube_people": "trade_ideas.youtube.yt_people:job",
+    "youtube_summary": "trade_ideas.youtube.yt_summary:job",
 }
 
 Job = Callable[[Path, dict[str, Any], Callable[[str], None]], tuple[str, str]]

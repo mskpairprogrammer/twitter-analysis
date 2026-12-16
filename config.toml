@@ -257,6 +257,15 @@ feed_workers = 8                # channel feeds checked at once (public RSS, no 
 summaries = true
 summary_model = "gemini-3.5-flash-lite"
 summaries_per_day = 100         # Gemini summaries at most per 24 hours (videos without captions don't count)
+summary_engine = "local"        # automatic + People summaries: "local" (Whisper + Ollama on this PC, free) or "gemini"
+summary_button_engine = "gemini"  # the 📝 Summarize button: "gemini" (fast, better) or "local" (a few minutes)
+summary_local_model = "qwen2.5:7b"  # Ollama model for local summaries
+whisper_model = "large-v3-turbo"   # speech-to-text for videos without captions (runs on the GPU)
+summary_local_fallback = true   # a local summary that fails goes to Gemini instead (within the daily caps)
+local_summaries_per_run = 10    # local summaries take minutes each: at most this many per pipeline run
+summary_from_video = true       # no captions (YouTube blocking, or not in English): Gemini watches the video instead
+video_summaries_per_day = 10    # ... at most this many a day in the automatic run (~5,500 tokens per minute of video); the button always may
+summary_video_max_minutes = 90  # ... and only for videos up to this long
 # Alert when channels agree on an instrument's direction (each channel's latest view is one vote).
 align_alerts = true             # delivered like [alerts]: Windows toast, plus email / ntfy if set in .env
 align_hours = 48                # views from videos published this recently

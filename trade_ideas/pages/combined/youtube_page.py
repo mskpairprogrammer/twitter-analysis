@@ -19,6 +19,7 @@ from trade_ideas.core import medallion
 from trade_ideas.core import settings
 from trade_ideas.youtube import yt_client
 from trade_ideas.youtube import yt_judge
+from trade_ideas.youtube import yt_people
 from trade_ideas.youtube import yt_rerank
 from trade_ideas.youtube import yt_store
 from trade_ideas.youtube import yt_summary
@@ -253,17 +254,28 @@ def summary_block(container, path: Path, item: dict, summary: dict | None, key: 
         container.caption("No captions found yet.")
         button_label = "🔄 Retry captions"
     elif summary and summary["status"] == "error":
-        container.caption(f"Summary failed: {summary.get('error') or 'unknown error'}")
+        container.caption(f"Summary failed: {yt_summary.friendly_error(summary.get('error'))}")
         button_label = "📝 Retry summary"
     else:
         button_label = "📝 Summarize"
+    if summary and summary["status"] in ("error", "no_transcript") and container.button(
+            "🖥️ Summarize on this PC", key=f"yt_sum_local_{key}",
+            help="In the background: captions or the audio transcribed here, then the local model writes the "
+                 "summary (a few minutes, free; less exact than Gemini). Progress is in Background jobs."):
+        bg_ui.start(path, "youtube_summary", {"video_ids": [item["video_id"]], "engine": "local"})
+        st.rerun()  # the progress box sits at the top of the page
     if container.button(button_label, key=f"yt_sum_{key}",
-                        help="Read the captions and summarize them with Gemini (the transcript is sent to Google)."):
-        with st.spinner("Reading the transcript and summarizing..."):
+                        help="Read the captions and summarize them with Gemini (the transcript is sent to Google). "
+                             "Without captions, Gemini watches the video instead (about 20-60 seconds)."):
+        with st.spinner("Summarizing (if YouTube blocks the captions, Gemini watches the video; up to a minute)..."):
             try:
-                yt_summary.summarize_video(path, item["video_id"])
+                yt_summary.summarize_video(path, item["video_id"],
+                                           engine=settings.youtube().get("summary_button_engine", "gemini"))
             except yt_summary.TranscriptBlocked as blocked:
-                st.warning(str(blocked).capitalize() + ". Try again later.")
+                st.warning(str(blocked).capitalize() + " and the video is too long for Gemini to watch "
+                           "(summary_video_max_minutes). Try again later."
+                           if settings.youtube().get("summary_from_video", True) else
+                           str(blocked).capitalize() + ". Try again later.")
                 return
             except Exception as error:  # noqa: BLE001 - show any API/network problem cleanly on the page
                 st.error(f"Could not summarize video: {error}")
@@ -383,6 +395,7 @@ def main() -> None:
     if not connection_section(path):
         return
     metrics, slot = status_section(path)
+    bg_ui.show(path, "youtube_summary", "📝 Summarizing")
     feed_section(path, metrics)
     run_pending_sync(path, slot)
 
@@ -540,8 +553,10 @@ def feed_section(path: Path, metrics: dict | None) -> None:
         st.warning("On held-back videos the model barely beats chance, so treat these picks as a weak hint.")
     cfg = settings.youtube()
     good, hidden = yt_taste.good_picks(path), yt_taste.marked(path, "dismiss")
-    recommended, saved, dismissed, judge = st.tabs(
+    names = yt_people.people()
+    recommended, saved, dismissed, judge, *who = st.tabs(
         ["Recommended", f"👍 Good picks ({len(good)})", f"👎 Hidden ({len(hidden)})", "⚖️ AI Judge"]
+        + (["🎯 People"] if names else [])
     )
     with recommended:
         left, right = st.columns([3, 1])
@@ -573,6 +588,107 @@ def feed_section(path: Path, metrics: dict | None) -> None:
             marked_card(path, item, "dismiss")
     with judge:
         judge_tab(path, cfg)
+    if who:
+        with who[0]:
+            people_tab(path, names)
+
+
+@st.cache_data(show_spinner=False)
+def _match_scores(db_path: str, video_ids: tuple[str, ...], version: tuple) -> dict:
+    return yt_taste.match_scores(Path(db_path), list(video_ids))
+
+
+PEOPLE_RANGES = {"30 days": 30, "90 days": 90, "1 year": 365, "2 years": 730, "All": None}
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner="Loading prices for the calls...")
+def _call_prices(symbols: tuple[str, ...]) -> dict:
+    return yt_people.price_history(list(symbols))
+
+
+def people_tab(path: Path, names: list[str]) -> None:
+    """A favorite person's videos over any date range, their summaries, and their calls against prices."""
+    cfg = settings.youtube()
+    top = st.columns([2, 2, 2, 1, 2], vertical_alignment="bottom")
+    name = top[0].selectbox("Person", names, key="yt_person") if len(names) > 1 else names[0]
+    span = top[1].selectbox("Uploaded in the last", list(PEOPLE_RANGES), index=2, key="yt_person_range")
+    order = top[2].selectbox("Sort by", ["Best match", "Newest"], key="yt_person_sort",
+                             help="Best match: highest % first, as on Recommended.")
+    shorts = top[3].toggle("Shorts", key="yt_person_shorts", help="Also show clips under 3 minutes.")
+    top[4].link_button(f"🔎 {name} on YouTube", yt_people.search_url(name), width="stretch",
+                       help="YouTube's own search for the name, newest first.")
+    items = yt_people.videos(path, name, days=PEOPLE_RANGES[span], shorts=shorts)
+    match = _match_scores(str(path), tuple(i["video_id"] for i in items), _version(path))
+    if order == "Best match":
+        items = sorted(items, key=lambda i: match.get(i["video_id"], 0.0), reverse=True)
+    st.caption(f"Videos naming {name} in the title or description, from any channel (liked ones "
+               "included). Each sync looks for new ones; older ones come from **Find older videos**.")
+
+    done = yt_people.backfilled(path, name)
+    summaries = yt_summary.load(path, [i["video_id"] for i in items]) if items else {}
+    missing = [i for i in items if (summaries.get(i["video_id"]) or {}).get("status") != "ok"]
+    left, right = st.columns(2)
+    if left.button("🕰️ Find older videos (2 years)" if done is None else "🕰️ Search again (2 years)",
+                   key="yt_person_backfill", width="stretch",
+                   help="Searches YouTube month by month: about 2,400 of your 10,000 daily quota units. "
+                        + (f"Last done {_when(done['at'])}: {done['found']} found." if done else "")):
+        bg_ui.start(path, "youtube_people", {"name": name, "backfill": True, "months": 24})
+    if right.button(f"📝 Summarize {len(missing)} not summarized yet", key="yt_person_summarize",
+                    width="stretch", disabled=not missing,
+                    help=("On this PC: captions when YouTube allows, otherwise the audio is transcribed here, and "
+                          f"{cfg.get('summary_local_model')} writes the summary (a few minutes per video, free)."
+                          if cfg.get("summary_engine") == "local" else
+                          "Captions when YouTube allows, otherwise Gemini watches the video "
+                          "(about 5,500 tokens per minute of video).")):
+        bg_ui.start(path, "youtube_people", {"name": name, "summarize": True, "days": PEOPLE_RANGES[span]})
+    bg_ui.show(path, "youtube_people", "🎯 Favorite people", on_done=lambda: _call_prices.clear())
+
+    found = yt_people.calls(path, items)
+    st.subheader(f"{name}'s calls")
+    if not found:
+        st.caption("No bullish or bearish calls yet: they come from the summaries of videos with the name in the "
+                   "title (a description mention is often someone else quoting them).")
+    else:
+        record = yt_people.track_record(found, _call_prices(tuple(sorted({c["symbol"] for c in found}))))
+        scored = [r for r in record if r["right"] is not None]
+        if scored:
+            hits = sum(r["right"] for r in scored)
+            st.markdown(f"**{hits} of {len(scored)}** calls have gone the called way so far "
+                        f"(from the close on the video's day to the latest close).")
+        table = pd.DataFrame([{
+            "Date": (r["published_at"] or "")[:10], "Instrument": r["name"],
+            "Call": ARROWS.get(r["direction"], "") + " " + r["direction"],
+            "1 month": r["month_pct"], "Since": r["now_pct"],
+            "So far": "—" if r["right"] is None else ("✅" if r["right"] else "❌"),
+            "What was said": r["text"], "Video": f"{r['url']}&t={r['start_s']}s",
+        } for r in record])
+        st.dataframe(table, hide_index=True, width="stretch", column_config={
+            "1 month": st.column_config.NumberColumn(format="%+.1f%%"),
+            "Since": st.column_config.NumberColumn(format="%+.1f%%"),
+            "Video": st.column_config.LinkColumn(display_text="▶ watch"),
+        })
+        st.caption("A call is right so far when the price moved its way from the close on the video's day; long "
+                   "calls (\"a crash next spring\") can look wrong for months before they play out.")
+
+    st.subheader(f"Videos ({len(items)})")
+    if not items:
+        st.info(f"No stored videos naming {name} in that range. Try a longer range or **Find older videos**.")
+    for item in items:
+        with st.container(border=True):
+            pic, body = st.columns([1, 4])
+            if item.get("thumbnail"):
+                pic.image(item["thumbnail"], width="stretch")
+            head, score = body.columns([5, 1.3], vertical_alignment="center")
+            head.markdown(f"**[{item['title']}]({item['url']})**")
+            if item["video_id"] in match:
+                score.markdown(f"### {match[item['video_id']]:.0%}",
+                               help="How much this looks like the videos you like (50% is neutral), as on Recommended.")
+            body.caption(" · ".join(part for part in (
+                item["channel"], _when(item.get("published_at")), _duration(item.get("duration_s")),
+                "❤️ liked on YouTube" if item["youtube_like"] else "",
+                "" if item["in_title"] else "mentioned in the description") if part))
+            if cfg["summaries"]:
+                summary_block(body, path, item, summaries.get(item["video_id"]), f"person_{item['video_id']}")
 
 
 main()

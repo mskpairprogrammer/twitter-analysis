@@ -19,6 +19,7 @@ from trade_ideas.core import settings
 from trade_ideas.taste import taste
 from trade_ideas.youtube import yt_client
 from trade_ideas.youtube import yt_judge
+from trade_ideas.youtube import yt_people
 from trade_ideas.youtube import yt_rerank
 from trade_ideas.youtube import yt_store
 from trade_ideas.youtube import yt_summary
@@ -114,7 +115,9 @@ class YouTubeDb(unittest.TestCase):
         self.overrides = {}
         for target, defaults in ((settings, "youtube"), (settings, "taste")):
             base = dict(settings.YOUTUBE_DEFAULTS if defaults == "youtube" else settings.TASTE_DEFAULTS)
-            extra = {"min_likes": 3, "lookback_days": 7, "summaries": False} if defaults == "youtube" else {"use_embeddings": False, "vision_model": ""}
+            # summary_from_video off: no test may reach the real Gemini by watching a video unless it turns it on.
+            extra = {"min_likes": 3, "lookback_days": 7, "summaries": False, "summary_from_video": False,
+                     "summary_engine": "gemini"} if defaults == "youtube" else {"use_embeddings": False, "vision_model": ""}
             patcher = patch.object(target, defaults, side_effect=lambda b=base, e=extra, d=defaults: {
                 **b, **e, **(self.overrides if d == "youtube" else {})})
             patcher.start()
@@ -638,6 +641,173 @@ class SummaryTests(YouTubeDb):
                                             transcript=blocked, ask=lambda m, t: outlook())
         self.assertEqual(counts["left"], 2)
         self.assertEqual(yt_summary.load(self.path, ["t-new"]), {})
+
+    def test_without_captions_gemini_watches_the_video_within_the_daily_cap(self):
+        def blocked(_video_id):
+            raise yt_summary.TranscriptBlocked("limited")
+
+        watched = []
+
+        def ask_video(model, video_id, header):
+            watched.append(video_id)
+            summary = outlook(("SPY", "bearish"))
+            summary.takeaways[0].start_s = 2401  # 24:01 run together; past the end of a 30-minute video
+            return summary
+
+        self.overrides = {"summary_from_video": True}
+        with closing(medallion.connect(self.path)) as db:
+            db.execute("UPDATE yt_videos SET duration_s = 1800 WHERE video_id = 't-new'")
+            db.commit()
+        result = yt_summary.summarize_video(self.path, "t-new", transcript=blocked, ask_video=ask_video)
+        self.assertEqual((result["status"], result["model"]), ("ok", yt_summary.settings.youtube()["summary_model"] + " (video)"))
+        self.assertEqual(result["takeaways"][0]["start_s"], 24 * 60 + 1)
+        # No English captions at all: same.
+        yt_summary.summarize_video(self.path, "macro-new", transcript=lambda _v: None, ask_video=ask_video)
+        self.assertEqual(watched, ["t-new", "macro-new"])
+        # Captions work: the transcript is used, the video isn't watched.
+        yt_summary.summarize_video(self.path, "cook-new", transcript=lambda _v: [(0.0, "captions")],
+                                   ask=lambda m, t: outlook(), ask_video=ask_video)
+        self.assertEqual(len(watched), 2)
+        # The automatic run stops at the daily video cap and leaves the rest for later.
+        self.overrides = {"summary_from_video": True, "video_summaries_per_day": 2}
+        counts = yt_summary.summarize_picks(self.path, [{"video_id": "t-new2"}, {"video_id": "macro-new2"}],
+                                            transcript=blocked, ask=lambda m, t: outlook(), ask_video=ask_video)
+        self.assertEqual(counts["left"], 2)
+        # Off, or too long: blocked still stops, as before.
+        self.overrides = {"summary_from_video": False}
+        with self.assertRaises(yt_summary.TranscriptBlocked):
+            yt_summary.summarize_video(self.path, "t-new", transcript=blocked, ask_video=ask_video)
+        self.overrides = {"summary_from_video": True, "summary_video_max_minutes": 10}
+        with self.assertRaises(yt_summary.TranscriptBlocked):
+            yt_summary.summarize_video(self.path, "t-new", transcript=blocked, ask_video=ask_video)
+        self.assertEqual(len(watched), 2)
+
+    def test_local_engine_transcribes_the_audio_and_falls_back_to_gemini(self):
+        def blocked(_video_id):
+            raise yt_summary.TranscriptBlocked("limited")
+
+        heard, local_asked, gemini_asked = [], [], []
+
+        def audio(video_id):
+            heard.append(video_id)
+            return [(0.0, "the market will fall"), (30.0, "sell the rally")]
+
+        def ask_local(model, text):
+            local_asked.append((model, text))
+            return outlook(("SPY", "bearish"))
+
+        self.overrides = {"summary_engine": "local", "summary_local_model": "qwen-test"}
+        result = yt_summary.summarize_video(self.path, "t-new", transcript=blocked, audio=audio, ask_local=ask_local)
+        self.assertEqual((result["status"], result["model"]), ("ok", "qwen-test (local)"))
+        self.assertEqual(heard, ["t-new"])
+        self.assertIn("Description: SPX options order flow today explained", local_asked[0][1])  # names the guests
+        self.assertIn("[0] the market will fall", local_asked[0][1])
+        # Captions available: no audio download.
+        yt_summary.summarize_video(self.path, "macro-new", transcript=lambda _v: [(0.0, "captions")],
+                                   audio=audio, ask_local=ask_local)
+        self.assertEqual(heard, ["t-new"])
+        # Local summaries don't use up the Gemini daily cap.
+        self.assertEqual(yt_summary.made_today(self.path), 0)
+        # Ollama down: Gemini writes it from the captions instead, unless the fallback is off.
+        def broken(model, text):
+            raise ConnectionError("ollama is not running")
+
+        def ask(model, text):
+            gemini_asked.append(text)
+            return outlook(("SPY", "bearish"))
+
+        result = yt_summary.summarize_video(self.path, "cook-new", transcript=lambda _v: [(0.0, "captions")],
+                                            ask=ask, ask_local=broken)
+        self.assertEqual((result["status"], len(gemini_asked)), ("ok", 1))
+        self.assertFalse(result["model"].endswith("(local)"))
+        self.overrides = {"summary_engine": "local", "summary_local_fallback": False}
+        result = yt_summary.summarize_video(self.path, "cook-new", transcript=lambda _v: [(0.0, "captions")],
+                                            ask=ask, ask_local=broken)
+        self.assertEqual((result["status"], len(gemini_asked)), ("error", 1))
+        self.assertIn("ollama is not running", result["error"])
+        # The automatic run does at most local_summaries_per_run.
+        self.overrides = {"summary_engine": "local", "local_summaries_per_run": 1}
+        counts = yt_summary.summarize_picks(self.path, [{"video_id": "x1"}, {"video_id": "x2"}],
+                                            transcript=blocked, audio=audio, ask_local=ask_local)
+        self.assertEqual((counts["ok"], counts["left"]), (1, 1))
+
+    def test_a_busy_gemini_is_retried_and_explained(self):
+        from google.genai import errors
+
+        calls = []
+
+        class Models:
+            def generate_content(self, **request):
+                calls.append(request)
+                if len(calls) < 3:
+                    raise errors.ServerError(503, {"error": {"code": 503, "message": "high demand", "status": "UNAVAILABLE"}})
+                return "answer"
+
+        class Client:
+            models = Models()
+
+        with patch.object(yt_summary, "_gemini", return_value=Client()), patch.object(yt_summary, "GEMINI_RETRY_PAUSE_S", 0):
+            self.assertEqual(yt_summary._generate(model="m", contents="x"), "answer")
+            self.assertEqual(len(calls), 3)
+            calls.clear()
+            Models.generate_content = lambda self, **r: (_ for _ in ()).throw(
+                errors.ClientError(400, {"error": {"code": 400, "message": "bad request", "status": "INVALID_ARGUMENT"}}))
+            with self.assertRaises(errors.ClientError):
+                yt_summary._generate(model="m", contents="x")  # not retried: it won't get better
+        self.assertIn("overloaded", yt_summary.friendly_error("ServerError: 503 UNAVAILABLE. high demand"))
+
+    def test_people_backfill_videos_and_track_record(self):
+        import pandas as pd
+
+        guest = item("fz-old", "Felix Zulauf: crash next spring", "Interview Show", days=200)
+        quoted = item("fz-quote", "Weekly market update", "Some Trader", days=100)
+        quoted["snippet"]["description"] = "Based on Felix Zulauf's view"
+        clip = item("fz-clip", "Felix Zulauf in 30 seconds", "Clips", days=50, duration="PT30S")
+        noise = item("noise", "Unrelated", "Noise", days=20)
+        extra = {v["id"]: v for v in (guest, quoted, clip, noise)}
+        searches = []
+
+        def get(endpoint, params):
+            if endpoint == "search":
+                searches.append(params)
+                return {"items": [{"id": {"videoId": v}} for v in extra]} if len(searches) == 1 else {"items": []}
+            return {"items": [extra[v] for v in params["id"].split(",")]}
+
+        self.assertEqual(yt_people.backfill(self.path, "Felix Zulauf", months=3, get=get), 3)
+        self.assertEqual(len(searches), 3)  # one search per month, 100 quota units each
+        self.assertTrue(all(p["q"] == '"Felix Zulauf"' and "publishedBefore" in p for p in searches))
+        self.assertEqual(yt_people.backfilled(self.path, "Felix Zulauf")["found"], 3)
+        listed = yt_people.videos(self.path, "felix zulauf")
+        self.assertEqual([v["video_id"] for v in listed], ["fz-quote", "fz-old"])  # newest first, no Shorts
+        self.assertEqual([v["in_title"] for v in listed], [False, True])
+        self.assertEqual([v["video_id"] for v in yt_people.videos(self.path, "Felix Zulauf", days=150)], ["fz-quote"])
+        self.assertIn("fz-clip", [v["video_id"] for v in yt_people.videos(self.path, "Felix Zulauf", shorts=True)])
+        # Only the video with the name in the title counts toward the record.
+        yt_summary.save(self.path, "fz-old", "ok", outlook(("SPY", "bearish"), ("GOLD", "bullish"), ("NVDA", "neutral")), model="m")
+        yt_summary.save(self.path, "fz-quote", "ok", outlook(("SPY", "bullish")), model="m")
+        found = yt_people.calls(self.path, listed)
+        self.assertEqual([(c["symbol"], c["direction"]) for c in found], [("SPX", "bearish"), ("GOLD", "bullish")])
+        day = medallion.market_date(found[0]["published_at"], found[0]["published_at"])
+        dates = sorted({day, "2099-01-01", "2099-02-01"} | {f"2099-01-{d:02d}" for d in range(2, 30)})
+        bars = {"SPX": pd.DataFrame({"bar_date": dates, "close": [100.0] + [99.0] * (len(dates) - 2) + [90.0]}),
+                "GOLD": pd.DataFrame({"bar_date": dates, "close": [100.0] * (len(dates) - 1) + [95.0]})}
+        record = yt_people.track_record(found, bars)
+        self.assertAlmostEqual(record[0]["now_pct"], -10.0)
+        self.assertTrue(record[0]["right"])  # bearish, down 10%
+        self.assertFalse(record[1]["right"])  # bullish, down 5%
+        self.assertAlmostEqual(record[0]["month_pct"], -1.0)
+        self.assertIn("sp=CAI%253D", yt_people.search_url("Felix Zulauf"))
+        yt_taste.train(self.path)
+        scores = yt_taste.match_scores(self.path, ["fz-old", "fz-quote", "missing"])
+        self.assertEqual(set(scores), {"fz-old", "fz-quote"})
+        self.assertTrue(all(0 < v < 1 for v in scores.values()))
+        # Several guests: only his own views count once the summary says who spoke.
+        two = outlook(("SPY", "bearish"), ("GOLD", "bullish"))
+        two.takeaways[0].speaker, two.takeaways[1].speaker = "Jeffrey Gundlach", "Felix Zulauf"
+        yt_summary.save(self.path, "fz-old", "ok", two, model="m")
+        self.assertEqual([(c["symbol"], c["direction"]) for c in yt_people.calls(self.path, listed)], [("GOLD", "bullish")])
+        self.assertTrue(yt_people._in_title("felix zulauf", "Gundlach vs. Zulauf: Will the Fed Crash Stocks?"))
+        self.assertFalse(yt_people._in_title("felix zulauf", "Weekly market update"))
 
     def test_two_channels_on_one_side_alert_once_until_the_direction_changes(self):
         yt_summary.save(self.path, "t-new", "ok", outlook(("SPY", "bearish"), ("NVDA", "bullish")), model="m")
