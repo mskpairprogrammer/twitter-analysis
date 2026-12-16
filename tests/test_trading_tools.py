@@ -214,7 +214,9 @@ class TrackerTests(TempDb):
             {"source": "x", "message_id": "3", "ticker": "NVDA", "direction": "long", "entry": "120c", "thesis": "buy calls",
              "score": 90, "created_at": "2026-12-01T13:00:00Z", "market_date": "2026-12-01"},
         ]
-        idea_tracker.record_job(self.path, "job1", pool, sent={("x", "1"), ("x", "2")}, ranks={("x", "1"): 1})
+        # Ranked half an hour after the posts (the track record scores from the later of the two).
+        idea_tracker.record_job(self.path, "job1", pool, sent={("x", "1"), ("x", "2")}, ranks={("x", "1"): 1},
+                                recorded_at="2026-12-01T13:30:00+00:00")
         evaluated = idea_tracker.evaluate(self.path, horizons=[1, 5])
         by_id = evaluated.set_index("message_id")
         self.assertEqual(by_id.loc["1", "group"], "Top 3")

@@ -107,7 +107,9 @@ def candidates(path: Path, *, ev: evidence.Evidence | None = None) -> pd.DataFra
         for source, author in zip(frame["source"], frame["author"]):
             key = (source, edge_store.author_key(author))
             shrunk, n, _ = ev.authors.get(key, (0.0, 0, 0.0))
-            good.append(ev.verdicts.get(key) == "Follow" or (n > 0 and shrunk > 0))
+            # Shrinkage pulls a thin record toward the average call, so "above zero" would pass a
+            # one-call author with a loss whenever the average is positive. Require beating the average.
+            good.append(ev.verdicts.get(key) == "Follow" or (n > 0 and shrunk > ev.global_mean))
         good = [g or t for g, t in zip(good, _taste_ok(path, frame, cfg))]
         frame = frame[good].reset_index(drop=True)
     if frame.empty:
