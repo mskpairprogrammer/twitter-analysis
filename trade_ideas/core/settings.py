@@ -329,6 +329,9 @@ TASTE_DEFAULTS: dict[str, Any] = {
     "tie_tier_pct": 0.5,
     "edge_min_calls": 30,
     "missed_scan": 600,
+    "rerank": True,
+    "rerank_model": "",
+    "rerank_pool": 50,
 }
 REGIME_DEFAULTS: dict[str, Any] = {
     "index": "SPY",

@@ -37,6 +37,7 @@ from typing import Any, Callable, Iterable, Sequence
 
 import numpy as np
 
+from trade_ideas.core import gemini_rerank
 from trade_ideas.taste import images
 from trade_ideas.taste import likes
 from trade_ideas.core import medallion
@@ -884,17 +885,41 @@ def window_tickers(
     return sorted(counts, key=lambda t: (-counts[t], t))
 
 
+def cached_rerank(db, posts: Sequence[Post]) -> dict[str, tuple[float, str, bool]]:
+    """Gemini's cached Stage-2 verdicts (`taste_rerank`) for these posts: key -> (score, reason, keep). Best-effort."""
+    found: dict[str, tuple[float, str, bool]] = {}
+    by_source: dict[str, list[str]] = {}
+    for post in posts:
+        by_source.setdefault(post.source, []).append(post.post_id)
+    try:
+        for source, ids in by_source.items():
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                for post_id, score, reason, keep in db.execute(
+                        f"SELECT post_id, score, reason, keep FROM taste_rerank_cache "
+                        f"WHERE source = ? AND post_id IN ({','.join('?' * len(chunk))})", (source, *chunk)):
+                    found[f"{source}:{post_id}"] = (float(score), str(reason or ""), bool(keep))
+    except Exception:  # noqa: BLE001 - no cache table yet (never reranked) or a busy database: words alone count
+        return {}
+    return found
+
+
 def suggestions(
     path: Path, *, source: str | None = None, days: int | None = None, top: int | None = None,
     only: Iterable[str] | None = None,
     embed: Callable[[str, list[str]], list[list[float]]] | None = None, now: datetime | None = None,
+    apply_rerank: bool = True,
 ) -> list[dict[str, Any]]:
     """Recent feed posts you haven't liked or dismissed, best match first, with the reasons.
 
     `only` keeps posts that mention at least one of those tickers. Like hidden tickers, it is applied
     before the best `top` are picked, so the list stays full.
+
+    With `apply_rerank` (and `[taste] rerank` on), posts Gemini already scored (`taste_rerank`) get the
+    blended score, like YouTube for you, before the per-author cap picks the list.
     """
     cfg = settings.taste()
+    use_rerank = apply_rerank and bool(cfg.get("rerank", True))
     wanted_tickers = {t for t in map(_clean_ticker, only or ()) if t}
     with closing(medallion.connect(path)) as db:
         loaded = load(db)
@@ -908,6 +933,13 @@ def suggestions(
         if not candidates:
             return []
         scores, params = _score(db, params, candidates, embed)
+        reranked = cached_rerank(db, candidates) if use_rerank else {}
+        if reranked:
+            scores = scores.astype(float).copy()
+            for i, post in enumerate(candidates):
+                if post.key in reranked:
+                    llm_score, _reason, keep = reranked[post.key]
+                    scores[i] = gemini_rerank.blend(float(scores[i]), llm_score, keep)
         order = _diverse(candidates, np.argsort(-scores, kind="mergesort"), int(top or cfg["top_n"]),
                          per_author=int(cfg["per_author"]))
         for post in liked_posts:
@@ -926,6 +958,9 @@ def suggestions(
                 "because": None if similar is None else {
                     "author": similar.author, "text": similar.text, "url": similar.url, "source": similar.source},
             })
+            if post.key in reranked:
+                out[-1]["reranked"] = True
+                out[-1]["rerank_reason"] = reranked[post.key][1]
         return out
 
 

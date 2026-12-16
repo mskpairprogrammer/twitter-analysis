@@ -35,6 +35,7 @@ JOBS: dict[str, str] = {
     "market_brief": "trade_ideas.combined.market_brief:job",
     "consolidate": "trade_ideas.combined.combined_rankings:job",
     "youtube_rerank": "trade_ideas.youtube.yt_rerank:job",
+    "taste_rerank": "trade_ideas.taste.taste_rerank:job",
     "youtube_judge": "trade_ideas.youtube.yt_judge:job",
 }
 

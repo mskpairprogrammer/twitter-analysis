@@ -13,11 +13,13 @@ from pathlib import Path
 import streamlit as st
 
 from trade_ideas.core import analytics
+from trade_ideas.core import extractors
 from trade_ideas.taste import likes
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
 from trade_ideas.taste import taste
 from trade_ideas.taste import taste_edge
+from trade_ideas.taste import taste_rerank
 from trade_ideas.ui import bg_ui
 
 SOURCE_NAMES = {"x": "X", "stocktwits": "Stocktwits"}
@@ -49,7 +51,7 @@ def _window_tickers(db_path: str, source: str | None, days: int, version: tuple)
 
 def _version(path: Path) -> tuple:
     with closing(medallion.connect(path)) as db:
-        taste.ensure_schema(db)
+        taste_rerank.ensure_schema(db)
         return (
             db.execute("SELECT COALESCE(MAX(trained_at), '') FROM taste_models").fetchone()[0],
             db.execute("SELECT COUNT(*) FROM liked_posts").fetchone()[0],
@@ -57,6 +59,7 @@ def _version(path: Path) -> tuple:
             db.execute("SELECT COALESCE(MAX(created_at), '') FROM st_messages").fetchone()[0]
             if db.execute("SELECT name FROM sqlite_master WHERE name = 'st_messages'").fetchone() else "",
             db.execute("SELECT COALESCE(MAX(scraped_at), '') FROM bronze_tweets").fetchone()[0],
+            db.execute("SELECT COALESCE(MAX(at), '') FROM taste_rerank_cache").fetchone()[0],
         )
 
 
@@ -90,7 +93,7 @@ def status_section(path: Path) -> dict | None:
 
 
 def actions(path: Path, metrics: dict | None) -> None:
-    collect, retrain, _ = st.columns([1.3, 1.2, 4])
+    collect, retrain, rerank, _ = st.columns([1.3, 1.2, 1.6, 2.4])
     if collect.button("Collect my likes", key="taste_collect", type="primary", disabled=bg_ui.running(path, "taste_likes"),
                       help="Stocktwits from your public liked stream; X from x.com/<you>/likes in the saved "
                            "X browser (hidden). Only new likes are read."):
@@ -99,6 +102,16 @@ def actions(path: Path, metrics: dict | None) -> None:
     if retrain.button("Retrain now", key="taste_train", disabled=False):
         _train(path)
         st.rerun()
+    missing_gemini = extractors.missing_key("gemini")
+    if rerank.button(
+        "✨ Rerank with Gemini",
+        key="taste_rerank",
+        disabled=bool(missing_gemini) or not metrics or bg_ui.running(path, "taste_rerank"),
+        help="Stage-2 Gemini reranker, as on YouTube for you: scores the top posts in one call to demote "
+             "hype and promo." + (f" Needs {missing_gemini} in .env." if missing_gemini else ""),
+    ):
+        bg_ui.start(path, "taste_rerank", {"force": True})
+    bg_ui.show(path, "taste_rerank", "Reranking the top For you posts with Gemini…", on_done=_suggestions.clear)
     if note := st.session_state.pop("taste_note", None):
         st.info(note)
     if metrics:
@@ -152,8 +165,12 @@ def suggestion_card(path: Path, item: dict, index: int) -> None:
         head, score = st.columns([5, 1])
         who = f"@{item['author']}" if item["source"] == "x" else item["author"]
         head.markdown(f"**{who}** · {SOURCE_NAMES[item['source']]} · {_when(item['posted_at'])}")
-        score.markdown(f"### {item['score']:.0%}", help="How much this looks like what you like (50% is neutral).")
+        score.markdown(f"### {item['score']:.0%}",
+                       help="How much this looks like what you like (50% is neutral)."
+                            + (" Blended with Gemini's score (75% Gemini)." if item.get("reranked") else ""))
         st.markdown(_plain(item["text"]))
+        if item.get("rerank_reason"):
+            st.caption(_plain(f"✨ Gemini: {item['rerank_reason']}"))
         if item["reasons"]:
             st.caption(_plain("Why: " + " · ".join(item["reasons"])))
         if item["because"]:
