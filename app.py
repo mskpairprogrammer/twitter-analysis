@@ -10,6 +10,8 @@ from pathlib import Path
 import streamlit as st
 from streamlit.runtime.scriptrunner_utils.exceptions import StopException
 
+from trade_ideas.core import settings
+from trade_ideas.ui import bg_ui
 from trade_ideas.ui import page_assistant
 
 SOURCES: dict[str, list[st.Page]] = {
@@ -89,6 +91,8 @@ def main() -> None:
     st.session_state["_app_shell"] = True
     current = st.navigation([page for pages in SOURCES.values() for page in pages], position="hidden")
     slot = render_switcher(current)
+    with st.sidebar:
+        bg_ui.activity(settings.database_path())
     page_assistant.install()
     page_assistant.start()
     script = getattr(current, "_page", None)

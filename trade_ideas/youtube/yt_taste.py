@@ -69,20 +69,64 @@ def _posts(db, where: str, args: Sequence[Any] = ()) -> list[taste.Post]:
     return [_post(row) for row in db.execute(_SELECT + where, args)]
 
 
+def _favorite_clause(favorites: list[str]) -> tuple[str, list[str]]:
+    """SQL boolean expression + params matching favorite channels by id, exact name, or title prefix."""
+    if not favorites:
+        return "0", []
+    parts: list[str] = []
+    params: list[str] = []
+    for fav in favorites:
+        parts.append(
+            "(lower(trim(v.channel_title)) = ? OR lower(v.channel_id) = ? "
+            "OR lower(trim(v.channel_title)) LIKE ? OR lower(trim(v.channel_title)) LIKE ? "
+            "OR lower(trim(v.channel_title)) LIKE ?)"
+        )
+        params.extend([fav, fav, f"{fav} -%", f"{fav} |%", f"{fav}:%"])
+    return "(" + " OR ".join(parts) + ")", params
+
+
 def training_set(db, max_negatives: int, *, now: datetime | None = None) -> tuple[list[taste.Post], np.ndarray, np.ndarray]:
     cutoff = ((now or datetime.now(timezone.utc)) - timedelta(days=_GRACE_DAYS)).isoformat(timespec="seconds")
-    positives = _posts(db, "WHERE v.video_id IN (SELECT video_id FROM yt_likes) "
-                           "OR v.video_id IN (SELECT video_id FROM yt_feedback WHERE verdict = 'liked')")
+    markets_only = bool(settings.youtube().get("markets_only", True))
+    exclude_non_markets = (
+        " AND v.video_id NOT IN (SELECT video_id FROM yt_markets WHERE is_markets = 0)"
+        if markets_only
+        else ""
+    )
+    positives = _posts(
+        db,
+        "WHERE (v.video_id IN (SELECT video_id FROM yt_likes) "
+        "OR v.video_id IN (SELECT video_id FROM yt_feedback WHERE verdict = 'liked'))"
+        + exclude_non_markets,
+    )
     liked = {p.post_id for p in positives}
+    explicit_likes = {
+        r[0] for r in db.execute("SELECT video_id FROM yt_feedback WHERE verdict = 'liked'")
+    }
+    sub_channels = {
+        str(r[0] or "").strip().lower()
+        for r in db.execute("SELECT DISTINCT title FROM yt_channels WHERE subscribed = 1 AND title IS NOT NULL")
+    }
+    liked_channels = {p.author.strip().lower() for p in positives if p.author}
+
     dismissed = _posts(db, "WHERE v.video_id IN (SELECT video_id FROM yt_feedback WHERE verdict = 'dismiss')")
     dismissed = [p for p in dismissed if p.post_id not in liked]
     skip = liked | {p.post_id for p in dismissed}
     others = [p for p in _posts(db, "JOIN yt_feed f USING (video_id) WHERE v.published_at < ? "
                                     "ORDER BY v.published_at DESC LIMIT ?", (cutoff[:19], max_negatives + len(skip)))
               if p.post_id not in skip][:max_negatives]
+
+    pos_weights = [
+        2.0 if (p.post_id in explicit_likes or p.author.strip().lower() in sub_channels) else 0.5
+        for p in positives
+    ]
+    other_weights = [
+        0.35 if p.author.strip().lower() in liked_channels else 1.0
+        for p in others
+    ]
     posts = positives + dismissed + others
     y = np.array([1] * len(positives) + [0] * (len(dismissed) + len(others)))
-    weights = np.array([1.0] * len(positives) + [3.0] * len(dismissed) + [1.0] * len(others))
+    weights = np.array(pos_weights + [3.0] * len(dismissed) + other_weights, dtype=float)
     return posts, y, weights
 
 
@@ -181,20 +225,84 @@ def _score(db, params: dict[str, Any], posts: Sequence[taste.Post]) -> np.ndarra
     return taste.predict(params, taste.Sparse([taste._row(p.tokens) for p in posts]), dense)
 
 
+def _active_buzz_tickers(db, *, now: datetime | None = None) -> set[str]:
+    """Recent tickers discussed on X / Stocktwits (last 3 days); best-effort, never raises."""
+    since_day = ((now or datetime.now(timezone.utc)) - timedelta(days=3)).date().isoformat()
+    found: set[str] = set()
+    try:
+        for (ticker,) in db.execute(
+            "SELECT DISTINCT UPPER(LTRIM(TRIM(ticker), '$')) FROM silver_tips "
+            "WHERE is_trading_tip = 1 AND ticker IS NOT NULL AND market_date >= ?",
+            (since_day,),
+        ):
+            if ticker:
+                found.add(str(ticker))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        for (raw,) in db.execute(
+            "SELECT symbols FROM st_messages WHERE symbols != '[]' AND market_date >= ?",
+            (since_day,),
+        ):
+            for sym in json.loads(raw or "[]"):
+                clean = str(sym or "").strip().lstrip("$").upper()
+                if clean:
+                    found.add(clean)
+    except Exception:  # noqa: BLE001
+        pass
+    return found
+
+
+def _summary_and_rerank_signals(
+    db, video_ids: list[str], *, apply_rerank: bool
+) -> tuple[dict[str, tuple[str, str]], dict[str, set[str]], dict[str, tuple[float, str, bool]]]:
+    """Return `(summaries_meta, view_symbols, cached_rerank)` for `video_ids` (best-effort)."""
+    if not video_ids:
+        return {}, {}, {}
+    marks = ", ".join("?" * len(video_ids))
+    summaries_meta: dict[str, tuple[str, str]] = {}
+    view_symbols: dict[str, set[str]] = {}
+    reranked: dict[str, tuple[float, str, bool]] = {}
+    try:
+        for vid, kind, promo in db.execute(
+            f"SELECT video_id, kind, promo FROM yt_summaries WHERE status = 'ok' AND video_id IN ({marks})",
+            video_ids,
+        ):
+            summaries_meta[vid] = (str(kind or ""), str(promo or ""))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        for vid, sym in db.execute(f"SELECT video_id, symbol FROM yt_views WHERE video_id IN ({marks})", video_ids):
+            view_symbols.setdefault(vid, set()).add(str(sym or "").upper())
+    except Exception:  # noqa: BLE001
+        pass
+    if apply_rerank:
+        try:
+            for vid, score, reason, keep in db.execute(
+                f"SELECT video_id, score, reason, keep FROM yt_rerank_cache WHERE video_id IN ({marks})",
+                video_ids,
+            ):
+                reranked[vid] = (float(score), str(reason or ""), bool(keep))
+        except Exception:  # noqa: BLE001
+            pass
+    return summaries_meta, view_symbols, reranked
+
+
 def suggestions(path: Path, *, days: int | None = None, top: int | None = None,
-                now: datetime | None = None) -> list[dict[str, Any]]:
+                now: datetime | None = None, apply_rerank: bool = True) -> list[dict[str, Any]]:
     """Recent subscription uploads you haven't liked or dismissed, best match first."""
     cfg = settings.youtube()
     window = int(days or cfg["lookback_days"])
     since = ((now or datetime.now(timezone.utc)) - timedelta(days=window)).isoformat(timespec="seconds")
+    use_rerank = apply_rerank and bool(cfg.get("rerank", True))
+    fav_boost = float(cfg.get("favorite_boost", 0.10))
     with closing(medallion.connect(path)) as db:
         loaded = load(db)
         if loaded is None:
             return []
         _metrics, params = loaded
         favorites = sorted({str(name).strip().lower() for name in cfg.get("favorite_channels") or [] if str(name).strip()})
-        marks = ", ".join("?" * len(favorites)) or "NULL"
-        is_favorite = f"(lower(trim(v.channel_title)) IN ({marks}) OR lower(v.channel_id) IN ({marks}))"
+        is_favorite, fav_params = _favorite_clause(favorites)
         markets = f"AND (m.is_markets = 1 OR {is_favorite}) " if cfg["markets_only"] else ""
         rows = db.execute(
             _SELECT.replace(" FROM", f", {is_favorite} FROM") + "JOIN yt_feed f USING (video_id) "
@@ -202,25 +310,97 @@ def suggestions(path: Path, *, days: int | None = None, top: int | None = None,
             "WHERE v.published_at >= ? AND COALESCE(v.duration_s, 0) >= ? AND v.live = 'none' "
             "AND v.video_id NOT IN (SELECT video_id FROM yt_likes) "
             f"AND v.video_id NOT IN (SELECT video_id FROM yt_feedback) {markets}",
-            (*favorites, *favorites, since[:19], int(cfg["min_duration_seconds"]),
-             *((*favorites, *favorites) if markets else ()))).fetchall()
+            (*fav_params, since[:19], int(cfg["min_duration_seconds"]),
+             *(fav_params if markets else ())),
+        ).fetchall()
         if not rows:
             return []
         posts = [_post(row) for row in rows]
-        scores = _score(db, params, posts)
-    ranked = np.argsort(-scores, kind="mergesort")
-    pinned = [int(i) for i in ranked if rows[int(i)][8]]  # favorite channels first, best match first
-    rest = taste._diverse(posts, np.array([int(i) for i in ranked if not rows[int(i)][8]], dtype=int),
-                          max(int(top or cfg["top_n"]) - len(pinned), 0), per_author=int(cfg["per_channel"]))
-    order = pinned[: int(top or cfg["top_n"])] + rest
+        scores = _score(db, params, posts).astype(float).copy()
+        vids = [p.post_id for p in posts]
+        summaries_meta, view_symbols, reranked = _summary_and_rerank_signals(db, vids, apply_rerank=use_rerank)
+        buzz = _active_buzz_tickers(db, now=now) if view_symbols else set()
+
+    extra_reasons: dict[str, list[str]] = {}
+    for idx, (row, post) in enumerate(zip(rows, posts)):
+        vid = post.post_id
+        s = float(scores[idx])
+        notes: list[str] = []
+        if row[8] and fav_boost:
+            s += fav_boost
+        if vid in summaries_meta:
+            kind, promo = summaries_meta[vid]
+            if kind == "outlook":
+                s += 0.06
+                notes.append("market outlook")
+            elif kind == "other":
+                s -= 0.10
+            if promo:
+                s -= 0.12
+                notes.append("promo penalty")
+        if buzz and (view_symbols.get(vid, set()) & buzz):
+            s += 0.06
+            notes.append("matches active ticker")
+        s = float(np.clip(s, 0.01, 0.99))
+        if vid in reranked:
+            llm_score, _reason, keep = reranked[vid]
+            blended = 0.75 * llm_score + 0.25 * s
+            if not keep:
+                blended = min(blended, 0.35)
+            s = float(np.clip(blended, 0.01, 0.99))
+        scores[idx] = s
+        if notes:
+            extra_reasons[vid] = notes
+
+    order = _pick(rows, scores, int(top or cfg["top_n"]), int(cfg["per_channel"]), float(cfg["favorites_share"]))
     out = []
     for i in order:
         row, post = rows[int(i)], posts[int(i)]
-        out.append({"video_id": post.post_id, "title": row[2], "channel": row[1], "url": post.url,
-                    "published_at": row[5], "duration_s": row[6], "thumbnail": row[7],
-                    "score": float(scores[int(i)]), "reasons": taste._reasons(post, params),
-                    "favorite": bool(row[8])})
+        vid = post.post_id
+        reasons = taste._reasons(post, params) + extra_reasons.get(vid, [])
+        entry = {
+            "video_id": vid, "title": row[2], "channel": row[1], "url": post.url,
+            "published_at": row[5], "duration_s": row[6], "thumbnail": row[7],
+            "score": float(scores[int(i)]), "reasons": reasons,
+            "favorite": bool(row[8]),
+        }
+        if vid in reranked:
+            entry["reranked"] = True
+            entry["rerank_reason"] = reranked[vid][1]
+        out.append(entry)
     return out
+
+
+def _pick(rows: list, scores: np.ndarray, top: int, per_channel: int, favorites_share: float) -> list[int]:
+    """Row indexes to show, in order: favorite channels' best videos pinned first (at most `per_channel` each and
+    `favorites_share` of the list), then the best of everything else, favorites' other videos included, with at most
+    `per_channel` from one channel overall (topped up past that only if the list is short)."""
+    ranked = [int(i) for i in np.argsort(-scores, kind="mergesort")]
+    channel = lambda i: str(rows[i][1] or "").strip().lower()  # noqa: E731
+    pin_cap = max(int(top * favorites_share), 0)
+    taken: dict[str, int] = {}
+    pinned: list[int] = []
+    for i in ranked:
+        if len(pinned) >= pin_cap:
+            break
+        if rows[i][8] and taken.get(channel(i), 0) < per_channel:
+            taken[channel(i)] = taken.get(channel(i), 0) + 1
+            pinned.append(i)
+    chosen = set(pinned)
+    rest: list[int] = []
+    overflow: list[int] = []
+    for i in ranked:
+        if len(pinned) + len(rest) >= top:
+            break
+        if i in chosen:
+            continue
+        if taken.get(channel(i), 0) < per_channel:
+            taken[channel(i)] = taken.get(channel(i), 0) + 1
+            rest.append(i)
+        else:
+            overflow.append(i)
+    rest += overflow[: max(top - len(pinned) - len(rest), 0)]
+    return pinned + rest
 
 
 def mark(path: Path, video_id: str, verdict: str) -> None:
@@ -260,9 +440,8 @@ def good_picks(path: Path, *, days: int | None = None, now: datetime | None = No
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         favorites = sorted({str(n).strip().lower() for n in cfg.get("favorite_channels") or [] if str(n).strip()})
-        marks = ", ".join("?" * len(favorites)) or "NULL"
-        markets = (f"AND (m.is_markets = 1 OR lower(trim(v.channel_title)) IN ({marks}) "
-                   f"OR lower(v.channel_id) IN ({marks})) ") if cfg["markets_only"] else ""
+        is_favorite, fav_params = _favorite_clause(favorites)
+        markets = f"AND (m.is_markets = 1 OR {is_favorite}) " if cfg["markets_only"] else ""
         rows = db.execute(
             "SELECT v.video_id, v.title, v.channel_title, v.published_at, v.duration_s, v.thumbnail, "
             "MIN(l.collected_at) FROM yt_likes l JOIN yt_videos v USING (video_id) "
@@ -270,7 +449,7 @@ def good_picks(path: Path, *, days: int | None = None, now: datetime | None = No
             "WHERE v.published_at >= ? AND COALESCE(v.duration_s, 0) >= ? "
             f"AND v.video_id NOT IN (SELECT video_id FROM yt_feedback WHERE verdict = 'dismiss') {markets}"
             "GROUP BY v.video_id",
-            (since, int(cfg["min_duration_seconds"]), *((*favorites, *favorites) if markets else ()))).fetchall()
+            (since, int(cfg["min_duration_seconds"]), *(fav_params if markets else ()))).fetchall()
     seen = {p["video_id"]: p for p in picks}
     for vid, title, channel, published, duration, thumb, at in rows:
         if vid in seen:

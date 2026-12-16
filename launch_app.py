@@ -209,6 +209,68 @@ def maximize_window_of(pid: int, timeout_s: float = 20.0) -> bool:
     return False
 
 
+def browser_profile(browser: Path, choice: str | None = None) -> str | None:
+    """The browser profile folder the app window opens in, or None for the app's own separate profile.
+
+    `choice` ([app_window] chrome_profile): "last_used" reads the browser's Local State; "separate" gives None;
+    anything else is taken as a profile folder name. Unknown browser or unreadable state: None."""
+    choice = (choice if choice is not None else str(settings.app_window()["chrome_profile"])).strip()
+    if not choice or choice.lower() == "separate":
+        return None
+    name = browser.name.lower()
+    vendor = ("Google", "Chrome") if "chrome" in name else ("Microsoft", "Edge") if "edge" in name else None
+    if vendor is None:
+        return None
+    data = Path(os.environ.get("LOCALAPPDATA", "")) / vendor[0] / vendor[1] / "User Data"
+    try:
+        profiles = json.loads((data / "Local State").read_text(encoding="utf-8")).get("profile") or {}
+    except (OSError, ValueError):
+        return None
+    known = profiles.get("info_cache") or {}
+    if choice.lower() == "last_used":
+        last = profiles.get("last_used") or "Default"
+        return last if last in known or not known else None
+    return choice if choice in known else None
+
+
+def maximize_window_titled(markers: tuple[str, ...], timeout_s: float = 20.0, settle_s: float = 4.0) -> bool:
+    """Windows only: maximize the first visible window whose title contains one of `markers` (the app window
+    inside your running browser belongs to that browser's process, so it can't be found by the launched pid).
+
+    After maximizing it keeps watching for `settle_s`: the browser may restore the window's saved size just after
+    it appears, so it's maximized again if that happens."""
+    if os.name != "nt":
+        return False
+    user32 = ctypes.windll.user32
+    found: list[int] = []
+    callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def check(hwnd, _param):
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length and user32.IsWindowVisible(hwnd):
+            buffer = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buffer, length + 1)
+            if any(marker in buffer.value for marker in markers):
+                found.append(hwnd)
+                return False
+        return True
+
+    callback = callback_type(check)
+    deadline = time.monotonic() + timeout_s
+    settled_at = None
+    while time.monotonic() < deadline:
+        found.clear()
+        user32.EnumWindows(callback, 0)
+        if found:
+            if not user32.IsZoomed(found[0]):
+                user32.ShowWindow(found[0], 3)  # SW_MAXIMIZE
+            settled_at = settled_at or time.monotonic()
+            if time.monotonic() - settled_at >= settle_s:
+                return True
+        time.sleep(0.25)
+    return settled_at is not None
+
+
 def launch(
     *,
     host: str = DEFAULT_HOST,
@@ -232,11 +294,16 @@ def launch(
         webbrowser.open(url)
         return 0
 
-    # Dedicated profile dir (never x_browser_profile!) ensures Chrome/Edge runs as an
-    # independent app window that exits cleanly when closed instead of handing off to an
-    # already-open browser session.
-    APP_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    prefer_maximized()
+    # In your own signed-in profile the window joins your running browser, so links open as tabs there, signed in.
+    # Otherwise a dedicated profile dir (never x_browser_profile!) runs the app as an independent window that
+    # exits cleanly when closed.
+    profile = browser_profile(browser)
+    if profile is None:
+        APP_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        prefer_maximized()
+        where = [f"--user-data-dir={APP_PROFILE_DIR}", "--new-window"]
+    else:
+        where = [f"--profile-directory={profile}"]  # your own Preferences are never edited
     popen_kwargs: dict[str, object] = {
         "cwd": PROJECT_DIR,
         "stdin": subprocess.DEVNULL,
@@ -254,8 +321,7 @@ def launch(
         [
             str(browser),
             f"--app={url}",
-            f"--user-data-dir={APP_PROFILE_DIR}",
-            "--new-window",
+            *where,
             "--start-maximized",
             "--no-first-run",
             "--no-default-browser-check",
@@ -263,7 +329,12 @@ def launch(
         **popen_kwargs,
     )
     # Belt and braces: if the browser still restores a smaller saved size, maximize the window it opens.
-    threading.Thread(target=maximize_window_of, args=(app_proc.pid,), daemon=True).start()
+    if profile is None:
+        threading.Thread(target=maximize_window_of, args=(app_proc.pid,), daemon=True).start()
+    else:
+        # Not a background thread: the browser hands the window to your running session and this launcher exits
+        # within a second, which would kill a daemon thread before the window even appears.
+        maximize_window_titled(("Trading Tips", f"{host}:{port}"))
     if server is not None and not keep_running:
         handed_off = False
         try:

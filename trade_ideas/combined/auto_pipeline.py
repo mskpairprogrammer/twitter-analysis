@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo
 
 from trade_ideas.combined import alerts
 from trade_ideas.youtube import yt_client
+from trade_ideas.youtube import yt_rerank
 from trade_ideas.youtube import yt_store
 from trade_ideas.youtube import yt_summary
 from trade_ideas.youtube import yt_taste
@@ -64,7 +65,7 @@ STATUS_PATH = PROJECT_DIR / "logs" / "pipeline_status.json"
 LOCK_PATH = PROJECT_DIR / "logs" / "pipeline.lock"
 SCRAPE_LOG = PROJECT_DIR / "logs" / "scrape.log"
 STEPS = ("ollama", "x_scrape", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini", "likes", "youtube",
-         "schwab", "brief", "alerts")
+         "yt_rerank", "schwab", "brief", "alerts")
 STEP_LABELS = {
     "ollama": "Ollama",
     "x_scrape": "X scrape + classify",
@@ -76,6 +77,7 @@ STEP_LABELS = {
     "gemini": "Gemini ranking",
     "likes": "Likes + For you model",
     "youtube": "YouTube likes + recommendations",
+    "yt_rerank": "YouTube rerank with Gemini",
     "schwab": "Schwab gamma + trade import",
     "brief": "Market brief",
     "alerts": "Alerts",
@@ -449,6 +451,26 @@ def run_youtube(
     return ", ".join(notes + ([yt_store.summarize(result["problems"])] if result["problems"] else []))
 
 
+def run_yt_rerank(path: Path, *, rerank: Callable[..., dict[str, Any]] = yt_rerank.rerank) -> str:
+    """Stage-2 Gemini rerank of the current YouTube picks, every run (not only after a sync). Scores are cached per
+    video, so a run sends Gemini only uploads it hasn't scored yet, and skips when there are none."""
+    cfg = settings.youtube()
+    if not cfg["enabled"]:
+        raise Skipped("YouTube is turned off in config.toml")
+    if not cfg.get("rerank", True):
+        raise Skipped("turned off ([youtube] rerank)")
+    if (missing := extractors.missing_key("gemini")):
+        raise Skipped(f"needs {missing} in .env")
+    if yt_taste.load_metrics(path) is None:
+        raise Skipped("no YouTube model yet (sync first)")
+    counts = rerank(path)
+    if not counts["scored"]:
+        raise Skipped(f"no new picks to rerank ({counts['cached']} already scored)")
+    return (f"{counts['scored']} reranked with {counts['model']}"
+            + (f", {counts['filtered']} demoted" if counts["filtered"] else "")
+            + (f", {counts['cached']} already scored" if counts["cached"] else ""))
+
+
 def run_schwab(path: Path, *, now: datetime | None = None) -> str:
     """Take today's gamma snapshot (once per trading day) and import new Schwab fills into the Trade journal."""
     from trade_ideas.core import schwab_client
@@ -589,6 +611,7 @@ def run_pipeline(
     attempt("gemini", lambda: run_gemini(path, cfg, first, last, fresh=fresh, force=force_gemini))
     attempt("likes", lambda: run_likes(path, cfg))
     attempt("youtube", lambda: run_youtube(path))
+    attempt("yt_rerank", lambda: run_yt_rerank(path))
     attempt("schwab", lambda: run_schwab(path))
     attempt("brief", lambda: run_brief(path))
     attempt("alerts", lambda: run_alerts(path))

@@ -4,6 +4,13 @@
 # API keys and ADMIN_PASSWORD are secrets: keep them in .env, never here.
 # Relative paths are resolved from the project folder.
 
+[app_window]
+# The app opens as a Chrome/Edge app window. In your own signed-in profile, links you click (YouTube, X,
+# Stocktwits) open as new tabs in your existing browser session, already signed in.
+# "last_used" = the profile you used last; or a profile folder such as "Default" or "Profile 5"
+# (chrome://version shows it as "Profile Path"); "separate" = the app's own empty profile (signed out).
+chrome_profile = "last_used"
+
 [llm]
 # Provider used when --provider / LLM_PROVIDER isn't given: ollama | openai | anthropic | gemini
 provider = "ollama"
@@ -187,7 +194,13 @@ min_duration_seconds = 180      # skip Shorts and clips shorter than this
 markets_only = true             # suggest only videos about trading, investing, markets or the economy
 lookback_days = 2               # suggest uploads this recent (page default)
 top_n = 50                      # videos shown (page default); favorite channels are pinned first
-per_channel = 3                 # most picks from one channel (the rest fill in only if the list is short)
+per_channel = 3                 # most picks from one channel, favorites included (the rest fill in only if the list is short)
+favorites_share = 0.5           # favorite channels' best videos are pinned first, in at most this share of the list
+favorite_boost = 0.10           # score bonus for favorite channels (matches name prefix or channel id)
+# Stage-2 Gemini reranker: scores the top Stage-1 candidates in one LLM call to filter clickbait/promo.
+rerank = true                   # blend cached Gemini rerank scores into YouTube suggestions
+rerank_model = ""               # Gemini model; "" = summary_model
+rerank_pool = 50                # Stage-1 candidates sent to the reranker per run
 liked_in_good_picks_days = 30   # 👍 Good picks also lists videos you liked on YouTube, published this recently; 0 = none
 # Names or channel ids: their recent uploads are always shown first, and the markets-only filter is skipped.
 favorite_channels = [
@@ -237,6 +250,12 @@ align_alerts = true             # delivered like [alerts]: Windows toast, plus e
 align_hours = 48                # views from videos published this recently
 align_min_channels = 2          # channels on one side needed
 align_agreement = 0.66          # ... and their share of all the votes (2 vs 1 qualifies, 2 vs 2 doesn't)
+# AI Judge: blind LLM evaluation of how well the YouTube selection model ranks picks vs. skipped uploads.
+judge_model = ""                # Gemini model; "" = [llm] gemini_chat_default
+judge_selected = 15             # top model-selected uploads to evaluate per run
+judge_skipped = 10              # lower-ranked / skipped uploads to sample for missed-gem detection
+judge_profile_likes = 25        # recent liked videos shown to the judge to define your taste profile
+judge_profile_dismissed = 15    # recent dismissed videos shown to the judge to define what you dislike
 
 # Market brief (the app's main page): ideas from your Stocktwits watchlist and trending list, checked
 # against your own X / Stocktwits / YouTube calls, prices and earnings dates, written by Gemini.

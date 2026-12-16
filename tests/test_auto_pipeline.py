@@ -78,6 +78,7 @@ class PipelineTests(TempDb):
         ), patch.object(auto_pipeline, "run_alerts", return_value="0 new alerts"), patch.object(
             auto_pipeline, "run_likes", return_value="Stocktwits +0"
         ), patch.object(auto_pipeline, "run_youtube", return_value="0 new likes, 0 new uploads"), patch.object(
+            auto_pipeline, "run_yt_rerank", return_value="3 reranked with m"), patch.object(
             auto_pipeline, "run_brief", return_value="5 ideas"
         ), patch.object(auto_pipeline, "run_schwab", return_value="gamma NVDA positive"):
             result = auto_pipeline.run_pipeline(self.path, sleep=lambda _s: None, log=logs.append, **kwargs)
@@ -108,6 +109,33 @@ class PipelineTests(TempDb):
         self.assertEqual(result["steps"]["st_sync"]["status"], "error")
         self.assertEqual(result["steps"]["gemini"]["status"], "ok")
         self.assertEqual(gemini_calls, [2])
+
+    def test_youtube_rerank_step_scores_only_new_picks(self):
+        from trade_ideas.youtube import yt_taste
+
+        cfg = {**auto_pipeline.settings.YOUTUBE_DEFAULTS, "enabled": True, "rerank": True}
+        with patch.object(auto_pipeline.settings, "youtube", return_value=cfg), \
+                patch.object(auto_pipeline.extractors, "missing_key", return_value=None), \
+                patch.object(yt_taste, "load_metrics", return_value={"positives": 9}):
+            detail = auto_pipeline.run_yt_rerank(
+                self.path, rerank=lambda p: {"scored": 12, "filtered": 3, "cached": 38, "model": "gemini-x"})
+            self.assertEqual(detail, "12 reranked with gemini-x, 3 demoted, 38 already scored")
+            with self.assertRaisesRegex(auto_pipeline.Skipped, "no new picks to rerank \\(50 already scored\\)"):
+                auto_pipeline.run_yt_rerank(
+                    self.path, rerank=lambda p: {"scored": 0, "filtered": 0, "cached": 50, "model": "gemini-x"})
+        never = lambda p: self.fail("Gemini must not be called")  # noqa: E731
+        with patch.object(auto_pipeline.settings, "youtube", return_value={**cfg, "rerank": False}):
+            with self.assertRaisesRegex(auto_pipeline.Skipped, "turned off"):
+                auto_pipeline.run_yt_rerank(self.path, rerank=never)
+        with patch.object(auto_pipeline.settings, "youtube", return_value=cfg), \
+                patch.object(auto_pipeline.extractors, "missing_key", return_value="GEMINI_API_KEY"):
+            with self.assertRaisesRegex(auto_pipeline.Skipped, "needs GEMINI_API_KEY"):
+                auto_pipeline.run_yt_rerank(self.path, rerank=never)
+        with patch.object(auto_pipeline.settings, "youtube", return_value=cfg), \
+                patch.object(auto_pipeline.extractors, "missing_key", return_value=None), \
+                patch.object(yt_taste, "load_metrics", return_value=None):
+            with self.assertRaisesRegex(auto_pipeline.Skipped, "no YouTube model yet"):
+                auto_pipeline.run_yt_rerank(self.path, rerank=never)
 
     def test_skipped_steps_are_not_failures(self):
         result, *_ = self.run_pipeline(

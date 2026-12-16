@@ -8,6 +8,8 @@ import launch_app
 
 
 class LauncherTests(unittest.TestCase):
+    _real_browser_profile = staticmethod(launch_app.browser_profile)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         root = Path(self.directory.name)
@@ -16,6 +18,8 @@ class LauncherTests(unittest.TestCase):
             patch.object(launch_app, "DASHBOARD_LOG", root / "logs" / "dashboard.log"),
             patch.object(launch_app, "APP_PROFILE_DIR", root / "logs" / "app_window_profile"),
             patch.object(launch_app, "maximize_window_of"),
+            patch.object(launch_app, "maximize_window_titled"),
+            patch.object(launch_app, "browser_profile", return_value=None),  # the separate profile, unless a test says
         ]
         for item in patches:
             item.start()
@@ -59,6 +63,38 @@ class LauncherTests(unittest.TestCase):
                 break
             launch_app.time.sleep(0.01)
         launch_app.maximize_window_of.assert_called_once_with(222)
+
+    def test_launch_in_your_own_profile_joins_your_browser(self):
+        browser_proc = Mock(pid=333)
+        launch_app.browser_profile.return_value = "Default"
+        with patch.object(launch_app, "server_healthy", return_value=True), \
+                patch.object(launch_app, "prefer_maximized") as prefer, \
+                patch.object(launch_app.subprocess, "Popen", return_value=browser_proc) as popen:
+            launch_app.launch(browser_path=Path("chrome.exe"))
+        cmd = popen.call_args.args[0]
+        self.assertIn("--profile-directory=Default", cmd)
+        self.assertFalse(any(part.startswith("--user-data-dir") for part in cmd))
+        prefer.assert_not_called()  # your own Preferences are left alone
+        # Done before launch() returns: the launcher exits right after a hand-off, killing any background thread.
+        launch_app.maximize_window_titled.assert_called_once_with(("Trading Tips", "127.0.0.1:8501"))
+        launch_app.maximize_window_of.assert_not_called()
+
+    def test_browser_profile_reads_the_last_used_profile(self):
+        root = Path(self.directory.name)
+        data = root / "Google" / "Chrome" / "User Data"
+        data.mkdir(parents=True)
+        (data / "Local State").write_text(json.dumps({"profile": {
+            "last_used": "Profile 5", "info_cache": {"Default": {}, "Profile 5": {}}}}), encoding="utf-8")
+        chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        func = type(self)._real_browser_profile  # the real function, not setUp's patch
+        with patch.dict(launch_app.os.environ, {"LOCALAPPDATA": str(root)}):
+            self.assertEqual(func(chrome, "last_used"), "Profile 5")
+            self.assertEqual(func(chrome, "Default"), "Default")
+            self.assertIsNone(func(chrome, "Profile 9"))  # not a real profile: the separate one
+            self.assertIsNone(func(chrome, "separate"))
+            self.assertIsNone(func(Path("firefox.exe"), "last_used"))
+        with patch.dict(launch_app.os.environ, {"LOCALAPPDATA": str(root / "nowhere")}):
+            self.assertIsNone(func(chrome, "last_used"))
 
     def test_prefer_maximized_flips_the_saved_window_placement(self):
         prefs = launch_app.APP_PROFILE_DIR / "Default" / "Preferences"

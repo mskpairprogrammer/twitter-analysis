@@ -10,12 +10,16 @@ from contextlib import closing
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
+import pandas as pd
 import streamlit as st
 
 from trade_ideas.core import analytics
+from trade_ideas.core import extractors
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
 from trade_ideas.youtube import yt_client
+from trade_ideas.youtube import yt_judge
+from trade_ideas.youtube import yt_rerank
 from trade_ideas.youtube import yt_store
 from trade_ideas.youtube import yt_summary
 from trade_ideas.youtube import yt_taste
@@ -60,11 +64,13 @@ def _duration(seconds: int | None) -> str:
 def _version(path: Path) -> tuple:
     with closing(medallion.connect(path)) as db:
         yt_taste.ensure_schema(db)
+        yt_rerank.ensure_schema(db)
         return tuple(db.execute(sql).fetchone()[0] for sql in (
             "SELECT COALESCE(MAX(trained_at), '') FROM yt_models",
             "SELECT COUNT(*) FROM yt_feedback",
             "SELECT COUNT(*) FROM yt_feed",
             "SELECT COUNT(*) FROM yt_markets",
+            "SELECT COALESCE(MAX(at), '') FROM yt_rerank_cache",
         ))
 
 
@@ -186,11 +192,20 @@ def status_section(path: Path) -> tuple[dict | None, object]:
     if last:
         st.caption(f"Last sync {_when(last['at'])}: {last['status']}"
                    + (f" ({last['detail']})" if last.get("detail") else ""))
-    a, b, _ = st.columns([1, 1, 3])
+    a, b, c, _ = st.columns([1, 1, 1.3, 2])
     if a.button("Sync now", type="primary", key="yt_sync"):
         st.session_state[PENDING_SYNC] = False
     if b.button("Backfill likes", key="yt_full", help="Page through all your older likes (once is enough)."):
         st.session_state[PENDING_SYNC] = True
+    missing_gemini = extractors.missing_key("gemini")
+    if c.button(
+        "✨ Rerank with Gemini",
+        key="yt_rerank",
+        disabled=bool(missing_gemini) or metrics is None or bg_ui.running(path, "youtube_rerank"),
+        help="Stage-2 Gemini reranker: scores top candidates in one call to demote clickbait/promo.",
+    ):
+        bg_ui.start(path, "youtube_rerank", {"force": True})
+    bg_ui.show(path, "youtube_rerank", "Reranking top YouTube candidates with Gemini…", on_done=_suggestions.clear)
     return metrics, st.container()
 
 
@@ -340,6 +355,8 @@ def video_card(path: Path, item: dict, summary: dict | None = None) -> None:
         body.caption(" · ".join(part for part in (
             item["channel"], _when(item.get("published_at")), _duration(item.get("duration_s")),
             "⭐ favorite channel" if item.get("favorite") else "") if part))
+        if item.get("rerank_reason"):
+            body.caption(f"✨ Gemini: {item['rerank_reason']}")
         if item.get("reasons"):
             body.caption("Because: " + ", ".join(item["reasons"]))
         if settings.youtube()["summaries"]:
@@ -369,6 +386,149 @@ def main() -> None:
     run_pending_sync(path, slot)
 
 
+def _fmt_pct(value: float | None) -> str:
+    return f"{value:.0%}" if value is not None else "—"
+
+
+def judge_tab(path: Path, cfg: dict) -> None:
+    st.caption(
+        "Blind LLM-as-a-Judge audit of the YouTube selection model: shuffles top model-selected uploads with "
+        "skipped uploads from the same window, hides the model's scores, and grades each video (1–5) against "
+        "your likes, favorites, and dismissals to measure precision, lift, false positives, and missed gems."
+    )
+    missing = extractors.missing_key("gemini")
+    default_model = yt_judge.resolve_judge_model()
+    model_options = list(dict.fromkeys([default_model, *settings.gemini_chat_models()]))
+
+    c1, c2, c3, c4, c5 = st.columns([1.2, 1, 1, 1.8, 1.3], vertical_alignment="bottom")
+    days = c1.number_input("Lookback (days)", 1, 30, int(cfg["lookback_days"]), key="yt_judge_days")
+    n_selected = c2.number_input("Top picks", 3, 30, int(cfg["judge_selected"]), key="yt_judge_selected")
+    n_skipped = c3.number_input("Skipped sample", 0, 20, int(cfg["judge_skipped"]), key="yt_judge_skipped")
+    chosen_model = c4.selectbox("Judge model", model_options, index=0, key="yt_judge_model")
+    if c5.button("⚖️ Run AI Judge", type="primary", key="yt_judge_run", width="stretch",
+                 disabled=bool(missing) or bg_ui.running(path, "youtube_judge")):
+        bg_ui.start(path, "youtube_judge", {"days": int(days), "n_selected": int(n_selected),
+                                            "n_skipped": int(n_skipped), "model": chosen_model})
+    bg_ui.show(path, "youtube_judge", f"Judging {int(n_selected)} selected + {int(n_skipped)} skipped videos…")
+    if missing:
+        st.warning(f"Set `{missing}` in `.env` to run the AI Judge.")
+
+    latest = yt_judge.load_run(path)
+    if latest is None:
+        st.info("No AI Judge evaluation run yet. Click **⚖️ Run AI Judge** above to audit the current model.")
+        return
+
+    corr_text = f" · Rank correlation: **{latest['rank_corr']:+.2f}**" if latest["rank_corr"] is not None else ""
+    st.caption(
+        f"Latest audit: **{_when(latest['created_at'])}** · Judge: `{latest['model']}` · "
+        f"Window: {latest['lookback_days']}d · {latest['selected_count']} selected vs. {latest['skipped_count']} skipped"
+        f"{corr_text}"
+    )
+
+    k1, k2, k3, k4, k5, k6 = st.columns(6)
+    k1.metric("Selected avg", f"{latest['selected_avg']:.2f} / 5" if latest["selected_avg"] is not None else "—")
+    k2.metric("Skipped avg", f"{latest['skipped_avg']:.2f} / 5" if latest["skipped_avg"] is not None else "—")
+    k3.metric(
+        "Selection lift",
+        f"{latest['lift']:+.2f}" if latest["lift"] is not None else "—",
+        help="Selected avg minus Skipped avg (> 0 means the model beats random selection).",
+    )
+    k4.metric("Precision (≥4/5)", _fmt_pct(latest["precision_good"]))
+    k5.metric("False positives (≤2/5)", _fmt_pct(latest["false_positive_rate"]))
+    k6.metric("Missed gems (≥4/5)", _fmt_pct(latest["missed_gem_rate"]))
+
+    if latest["diagnosis"] or latest["recommendations"]:
+        with st.container(border=True):
+            if latest["diagnosis"]:
+                st.markdown(f"**Model diagnosis:** {latest['diagnosis']}")
+            if latest["recommendations"]:
+                st.markdown("**Suggested improvements:**")
+                for rec in latest["recommendations"]:
+                    st.markdown(f"- {rec}")
+
+    items = latest["items"]
+    false_positives = [i for i in items if i["bucket"] == "selected" and i["judge_score"] <= 2]
+    missed_gems = [i for i in items if i["bucket"] == "skipped" and i["judge_score"] >= 4]
+
+    left_col, right_col = st.columns(2)
+    with left_col:
+        st.markdown(f"#### ⚠️ False positives ({len(false_positives)})")
+        if not false_positives:
+            st.caption("None — no model-selected videos were rated ≤ 2/5.")
+        for item in false_positives:
+            with st.container(border=True):
+                st.markdown(
+                    f"**[{item['title']}]({item['url']})** · {item['channel']} "
+                    f"(model #{item['model_rank']} `{item['model_score']:.0%}`, judge **{item['judge_score']}/5**)"
+                )
+                st.caption(item["reason"])
+                if st.button("👎 Mark Not for me", key=f"yt_j_fp_{item['video_id']}"):
+                    yt_taste.mark(path, item["video_id"], "dismiss")
+                    _suggestions.clear()
+                    st.rerun()
+
+    with right_col:
+        st.markdown(f"#### 💎 Missed gems ({len(missed_gems)})")
+        if not missed_gems:
+            st.caption("None — no skipped videos were rated ≥ 4/5.")
+        for item in missed_gems:
+            with st.container(border=True):
+                st.markdown(
+                    f"**[{item['title']}]({item['url']})** · {item['channel']} "
+                    f"(model #{item['model_rank']} `{item['model_score']:.0%}`, judge **{item['judge_score']}/5**)"
+                )
+                st.caption(item["reason"])
+                if st.button("👍 Mark Good pick", key=f"yt_j_mg_{item['video_id']}"):
+                    yt_taste.mark(path, item["video_id"], "liked")
+                    _suggestions.clear()
+                    st.rerun()
+
+    if items:
+        with st.expander(f"All judged videos ({len(items)})", expanded=False):
+            frame = pd.DataFrame(items)[
+                [
+                    "bucket", "model_rank", "model_score", "judge_score", "taste_fit",
+                    "signal_quality", "non_promo", "verdict", "channel", "title", "reason", "url",
+                ]
+            ].assign(model_score=lambda f: f["model_score"].astype(float) * 100)
+            st.dataframe(
+                frame,
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "model_score": st.column_config.NumberColumn("model %", format="%.0f%%"),
+                    "judge_score": st.column_config.NumberColumn("judge /5", format="%d"),
+                    "url": st.column_config.LinkColumn("watch", display_text="open"),
+                },
+            )
+
+    history = yt_judge.recent_runs(path)
+    if len(history) > 1:
+        with st.expander(f"Past AI Judge runs ({len(history)})", expanded=False):
+            hframe = pd.DataFrame(history).assign(
+                created_at=lambda f: f["created_at"].map(_when),
+                precision_good=lambda f: f["precision_good"].map(lambda v: v * 100 if pd.notna(v) else None),
+                false_positive_rate=lambda f: f["false_positive_rate"].map(lambda v: v * 100 if pd.notna(v) else None),
+                missed_gem_rate=lambda f: f["missed_gem_rate"].map(lambda v: v * 100 if pd.notna(v) else None),
+            )[
+                [
+                    "created_at", "model", "lookback_days", "selected_count", "skipped_count",
+                    "selected_avg", "skipped_avg", "lift", "precision_good",
+                    "false_positive_rate", "missed_gem_rate", "rank_corr",
+                ]
+            ]
+            st.dataframe(
+                hframe,
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "precision_good": st.column_config.NumberColumn("precision %", format="%.0f%%"),
+                    "false_positive_rate": st.column_config.NumberColumn("false pos %", format="%.0f%%"),
+                    "missed_gem_rate": st.column_config.NumberColumn("missed gems %", format="%.0f%%"),
+                },
+            )
+
+
 def feed_section(path: Path, metrics: dict | None) -> None:
     """The warning, tabs and video cards, drawn from the data as it stands (also while a sync runs)."""
     if metrics is None:
@@ -379,7 +539,9 @@ def feed_section(path: Path, metrics: dict | None) -> None:
         st.warning("On held-back videos the model barely beats chance, so treat these picks as a weak hint.")
     cfg = settings.youtube()
     good, hidden = yt_taste.good_picks(path), yt_taste.marked(path, "dismiss")
-    recommended, saved, dismissed = st.tabs(["Recommended", f"👍 Good picks ({len(good)})", f"👎 Hidden ({len(hidden)})"])
+    recommended, saved, dismissed, judge = st.tabs(
+        ["Recommended", f"👍 Good picks ({len(good)})", f"👎 Hidden ({len(hidden)})", "⚖️ AI Judge"]
+    )
     with recommended:
         left, right = st.columns([3, 1])
         days = left.slider("Uploaded in the last (days)", 1, 30, int(cfg["lookback_days"]), key="yt_days")
@@ -408,6 +570,8 @@ def feed_section(path: Path, metrics: dict | None) -> None:
             st.info("Nothing hidden.")
         for item in hidden:
             marked_card(path, item, "dismiss")
+    with judge:
+        judge_tab(path, cfg)
 
 
 main()

@@ -15,7 +15,8 @@ WAIT_FOR_OTHER_S = 45 * 60  # longest wait for a sync that was already running
 def job(path: Path, args: dict[str, Any], log: Callable[[str], None], *,
         sync: Callable[..., dict[str, Any]] | None = None,
         train: Callable[..., dict[str, Any]] | None = None,
-        running: Callable[[Path], bool] | None = None, pause: Callable[[float], None] = time.sleep) -> tuple[str, str]:
+        running: Callable[[Path], bool] | None = None, pause: Callable[[float], None] = time.sleep,
+        rerank: Callable[..., str] | bool | None = None) -> tuple[str, str]:
     from trade_ideas.youtube import yt_client, yt_store, yt_taste
 
     try:
@@ -38,4 +39,14 @@ def job(path: Path, args: dict[str, Any], log: Callable[[str], None], *,
         trained = f"model trained on {metrics['positives']} liked videos"
     except ValueError as reason:
         trained = f"not trained yet: {reason}"
-    return "success", f"Synced: {result['new_likes']} new likes, {result['new_uploads']} new uploads; {trained}."
+    extra = ""
+    if rerank is not False:
+        try:
+            from trade_ideas.youtube import yt_rerank
+
+            if note := (rerank or yt_rerank.run)(path, log=log):  # extra, like in the pipeline: never fails the sync
+                extra = f"; {note}"
+        except Exception as error:  # noqa: BLE001
+            extra = f"; rerank failed ({type(error).__name__})"
+    return "success", (f"Synced: {result['new_likes']} new likes, {result['new_uploads']} new uploads; "
+                       f"{trained}{extra}.")

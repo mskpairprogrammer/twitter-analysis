@@ -215,6 +215,7 @@ def sync_uploads(
 
 # ------------------------------------------------------------------ markets or not
 
+PROGRESS_EVERY = 25  # a progress line every this many Ollama answers, so a long step visibly moves
 MIN_TAGS_TO_SKIP = 3  # uploads tagged "not markets" (and none "markets") before a channel counts as off-topic
 
 
@@ -244,7 +245,7 @@ def channel_text(title: str, titles: list[str]) -> str:
 
 
 def judge_channels(db, *, limit: int | None = None, ask: Callable[[str, str], bool] | None = None,
-                   model: str | None = None) -> tuple[int, int]:
+                   model: str | None = None, log: Callable[[str], None] | None = None) -> tuple[int, int]:
     """Decide which subscribed channels are about markets; (judged by the model, failed).
 
     Tagged uploads decide first (any markets upload: yes; MIN_TAGS_TO_SKIP or more and none: no). Channels
@@ -271,7 +272,9 @@ def judge_channels(db, *, limit: int | None = None, ask: Callable[[str, str], bo
     model = model or extractors.resolve_settings("ollama")[1]
     ask = ask or ask_markets
     done = failed = 0
-    for channel, title in todo:
+    for n, (channel, title) in enumerate(todo, 1):
+        if log and n % PROGRESS_EVERY == 1 and len(todo) > PROGRESS_EVERY:
+            log(f"Judging channels: {n - 1} of {len(todo)}…")
         titles = [t for (t,) in db.execute(
             "SELECT title FROM yt_videos WHERE channel_id = ? ORDER BY published_at DESC LIMIT 12", (channel,))]
         try:
@@ -316,7 +319,8 @@ def video_text(title: str, channel: str, description: str, tags: str | None) -> 
 
 
 def classify(db, *, limit: int | None = None, ask: Callable[[str, str], bool] = ask_markets,
-             model: str | None = None, now: datetime | None = None) -> tuple[int, int]:
+             model: str | None = None, now: datetime | None = None,
+             log: Callable[[str], None] | None = None) -> tuple[int, int]:
     """Tag unclassified recent subscription uploads as markets or not, newest first; (tagged, failed).
 
     Recent liked videos come first (👍 Good picks lists only the ones about markets); there are only a few."""
@@ -342,7 +346,9 @@ def classify(db, *, limit: int | None = None, ask: Callable[[str, str], bool] = 
         "AND v.video_id NOT IN (SELECT video_id FROM yt_likes) ORDER BY v.published_at DESC LIMIT ?",
         (since, int(cfg["min_duration_seconds"]), max(cap - len(rows), 0))).fetchall()
     done = failed = 0
-    for video_id, title, channel, description, tags in rows:
+    for n, (video_id, title, channel, description, tags) in enumerate(rows, 1):
+        if log and n % PROGRESS_EVERY == 1 and len(rows) > PROGRESS_EVERY:
+            log(f"Markets tags: {n - 1} of {len(rows)} videos…")
         try:
             verdict, problem = int(ask(model, video_text(title, channel, description, tags))), None
         except (ValueError, KeyError) as error:
@@ -471,10 +477,10 @@ def _sync(path: Path, *, full: bool, log: Callable[[str], None], getters: dict[s
             log(f"{new_uploads} new uploads from {len(reading)} channels"
                 + (f" ({skipped} not about markets skipped)" if skipped else ""))
             try:
-                tagged, failed = classify(db, ask=ask)
+                tagged, failed = classify(db, ask=ask, log=log)
                 log(f"Markets tags: {tagged} videos" + (f", {failed} failed" if failed else ""))
                 if settings.youtube()["markets_only"] and settings.youtube()["markets_channels_only"]:
-                    judged, missed = judge_channels(db, ask=ask)
+                    judged, missed = judge_channels(db, ask=ask, log=log)
                     if judged or missed:
                         log(f"Channels judged: {judged}" + (f", {missed} failed" if missed else ""))
             except OSError as error:  # Ollama down: tag on the next sync

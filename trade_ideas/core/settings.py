@@ -388,10 +388,30 @@ YOUTUBE_DEFAULTS: dict[str, Any] = {
     "align_agreement": 0.66,
     "sync_window": [],
     "liked_in_good_picks_days": 30,
+    "favorites_share": 0.5,
+    "favorite_boost": 0.10,
+    "rerank": True,
+    "rerank_model": "",
+    "rerank_pool": 50,
     "markets_channels_only": True,
     "recheck_other_days": 14,
     "channel_classify_per_run": 150,
+    "judge_model": "",
+    "judge_selected": 15,
+    "judge_skipped": 10,
+    "judge_profile_likes": 25,
+    "judge_profile_dismissed": 15,
 }
+
+
+APP_WINDOW_DEFAULTS: dict[str, Any] = {
+    "chrome_profile": "last_used",
+}
+
+
+def app_window() -> dict[str, Any]:
+    """Which browser profile the app window opens in (launch_app.py)."""
+    return _with_defaults("app_window", APP_WINDOW_DEFAULTS)
 
 
 def youtube() -> dict[str, Any]:
