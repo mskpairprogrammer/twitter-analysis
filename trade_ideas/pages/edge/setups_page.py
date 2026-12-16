@@ -130,7 +130,7 @@ def main() -> None:
             "progress_pct": st.column_config.NumberColumn("to target %", format="%.0f%%"),
             "stop_atr": st.column_config.NumberColumn("stop (ATRs)", format="%.2f"),
             "evidence": st.column_config.NumberColumn("evidence", format="%+.2f%%",
-                                                      help="Expected 5-day return vs SPY from measured history."),
+                                                      help=f"Expected {CFG['scorecard_horizon']}-day return vs SPY from measured history."),
             "safety_flags": st.column_config.TextColumn("safety"),
             "shares": st.column_config.NumberColumn(
                 "size", help=f"Shares risking {RISK['risk_per_trade_pct']:g}% of ${RISK['account_size']:,.0f} to the stop "
