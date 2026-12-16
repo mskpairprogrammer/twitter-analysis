@@ -14,6 +14,8 @@ from pydantic import BaseModel, Field
 # The page score is mostly Gemini's once a candidate is scored; a "keep: false" verdict caps it here.
 LLM_WEIGHT = 0.75
 DEMOTED_CAP = 0.35
+TRIES = 3  # attempts when Gemini is busy or rate-limited
+RETRY_PAUSE_S = 10
 
 
 class RerankItem(BaseModel):
@@ -36,17 +38,30 @@ def ask_gemini(model: str, prompt: str, *, system_prompt: str) -> RerankResponse
     from google import genai
     from google.genai import types
 
+    import time
+
+    from google.genai import errors
+
     client = genai.Client(http_options=types.HttpOptions(timeout=180_000))
-    response = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            response_mime_type="application/json",
-            response_schema=RerankResponse,
-            temperature=0.1,
-        ),
-    )
+    for attempt in range(TRIES):
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    response_mime_type="application/json",
+                    response_schema=RerankResponse,
+                    temperature=0.1,
+                ),
+            )
+            break
+        except errors.APIError as error:
+            # Busy (503 "high demand", other 5xx) or rate-limited (429): usually fine a little later.
+            busy = isinstance(error, errors.ServerError) or getattr(error, "code", None) == 429
+            if not busy or attempt == TRIES - 1:
+                raise
+            time.sleep(RETRY_PAUSE_S * (attempt + 1))
     if not response.text:
         raise RuntimeError(f"gemini:{model}: returned no rerank scores")
     return RerankResponse.model_validate_json(response.text)
