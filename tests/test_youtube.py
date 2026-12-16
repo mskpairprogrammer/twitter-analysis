@@ -409,6 +409,22 @@ class SyncAndModelTests(YouTubeDb):
         self.assertEqual(pick(4, 3, 0.5), ["s4", "s0", "c0", "c1"])
         self.assertEqual(pick(6, 1, 0.5), ["s4", "c0", "m0", "c1", "c2", "s0"])  # short list: topped up past the cap, best first
 
+    def test_only_the_newest_episode_of_a_dated_series_is_suggested(self):
+        def row(vid, channel, title, day):
+            return (vid, channel, title, "", "", f"2026-12-{day:02d}T20:00:00", 1600, "", 1)
+        rows = [
+            row("hj14", "HJTrades", "STOCK MARKET UPDATE FOR 12/14/26", 14),
+            row("hj15", "HJTrades", "STOCK MARKET UPDATE FOR 12/15/26", 15),
+            row("hjother", "HJTrades", "How I size my positions", 13),
+            row("other15", "Someone Else", "STOCK MARKET UPDATE FOR 12/14/26", 14),  # other channel: its own series
+            row("wk1", "Macro", "Weekly Outlook - Dec 7, 2026", 7),
+            row("wk2", "Macro", "Weekly Outlook – December 14th, 2026", 14),
+            row("p1", "Course", "Options basics part 1", 10),  # no date: a numbered series stays whole
+            row("p2", "Course", "Options basics part 2", 11),
+        ]
+        self.assertEqual([r[0] for r in yt_taste.latest_of_series(rows)], ["hj15", "hjother", "other15", "wk2", "p1", "p2"])
+        self.assertIsNone(yt_taste.series_key("HJTrades", "How I size my positions"))
+
     def test_favorite_people_are_found_anywhere_and_pinned_first(self):
         get, feed, ask = self.world()
         guest = item("felix1", "Felix Zulauf: One More Rally Before the Bear", "Some Interview Show", days=1)

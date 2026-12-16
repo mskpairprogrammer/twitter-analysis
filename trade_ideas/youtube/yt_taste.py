@@ -15,6 +15,7 @@ limited to videos the local model tagged as trading, investing, markets or the e
 from __future__ import annotations
 
 import json
+import re
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -288,6 +289,32 @@ def _summary_and_rerank_signals(
     return summaries_meta, view_symbols, reranked
 
 
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+_DATE = re.compile(
+    r"\b(?:\d{1,4}[/.\-]\d{1,2}(?:[/.\-]\d{2,4})?"          # 12/15/26, 2026-12-15, 15.12.
+    rf"|{_MONTH}\s*\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s*\d{{4}})?"  # Dec 15, December 15th, 2026
+    rf"|\d{{1,2}}(?:st|nd|rd|th)?\s+{_MONTH}(?:\s*\d{{4}})?"    # 15 Dec 2026
+    r"|(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b", re.IGNORECASE)
+
+
+def series_key(channel: str, title: str) -> str | None:
+    """Channel plus title with the date taken out, for titles that carry a date ("UPDATE FOR 12/15/26"); else None."""
+    if not _DATE.search(title or ""):
+        return None
+    rest = re.sub(r"[^a-z]+", " ", _DATE.sub(" ", title.lower())).strip()
+    return f"{(channel or '').lower()}|{rest}" if rest else None
+
+
+def latest_of_series(rows: Sequence[Sequence[Any]]) -> list[Sequence[Any]]:
+    """Drop older episodes of a dated series (same channel, same title but the date): yesterday's update is stale."""
+    newest: dict[str, tuple[str, str]] = {}
+    for row in rows:
+        key = series_key(row[1], row[2])
+        if key and (key not in newest or (row[5] or "") > newest[key][0]):
+            newest[key] = (row[5] or "", row[0])
+    return [row for row in rows if (key := series_key(row[1], row[2])) is None or newest[key][1] == row[0]]
+
+
 def suggestions(path: Path, *, days: int | None = None, top: int | None = None,
                 now: datetime | None = None, apply_rerank: bool = True) -> list[dict[str, Any]]:
     """Recent subscription uploads you haven't liked or dismissed, best match first."""
@@ -321,6 +348,7 @@ def suggestions(path: Path, *, days: int | None = None, top: int | None = None,
             (*fav_params, since[:19], *person_params, people_since[:19], int(cfg["min_duration_seconds"]),
              *((*fav_params, *person_params) if markets else ())),
         ).fetchall()
+        rows = latest_of_series(rows)
         if not rows:
             return []
         posts = [_post(row) for row in rows]
