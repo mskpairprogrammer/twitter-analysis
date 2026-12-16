@@ -381,7 +381,8 @@ def _render_consolidated_results(
             "url": st.column_config.LinkColumn("post", display_text="open"),
             "evidence": st.column_config.NumberColumn(
                 "evidence", format="%+.2f%%",
-                help="Expected 5-day return vs SPY from measured history (author record + validated signals).",
+                help=f"Expected {settings.edge()['scorecard_horizon']}-day return vs SPY from measured history "
+                     "(author record + validated signals).",
             ),
             "safety_flags": st.column_config.TextColumn("flags", help="Penny stock, thin volume, earnings, stale, hype, against the market trend."),
             "taste": st.column_config.ProgressColumn(

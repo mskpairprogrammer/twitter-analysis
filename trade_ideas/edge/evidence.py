@@ -34,7 +34,7 @@ from trade_ideas.edge import setups
 
 @dataclass
 class Evidence:
-    horizon: int = 5
+    horizon: int = 10
     basis: str = "none"
     global_mean: float = 0.0
     authors: dict[tuple[str, str], tuple[float, int, float]] = field(default_factory=dict)  # shrunk, n, raw mean

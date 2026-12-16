@@ -249,8 +249,8 @@ def edge() -> dict[str, Any]:
         "max_symbols_per_refresh": 400,
         "download_workers": 12,
         "request_timeout_s": 6,
-        "horizons": [1, 3, 5, 20],
-        "scorecard_horizon": 5,
+        "horizons": [1, 3, 5, 10, 20],
+        "scorecard_horizon": 10,
         "min_calls": 5,
         "min_rr": 1.5,
         "near_entry_pct": 0.5,
@@ -276,9 +276,15 @@ def edge() -> dict[str, Any]:
         "auto_journal_top": 3,
     }
     try:
-        return {**defaults, **section("edge")}
+        merged = {**defaults, **section("edge")}
     except KeyError:
-        return defaults
+        merged = defaults
+    # The scoring horizon must be measured, or author records and verdicts come back empty.
+    horizon = int(merged["scorecard_horizon"])
+    measured = [int(h) for h in merged["horizons"]]
+    if horizon not in measured:
+        merged["horizons"] = sorted(measured + [horizon])
+    return merged
 
 
 SAFETY_DEFAULTS: dict[str, Any] = {
