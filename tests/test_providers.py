@@ -359,3 +359,22 @@ class CompareTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClassifyModelTests(unittest.TestCase):
+    def test_posts_are_labeled_with_the_classify_model_only_on_ollama(self):
+        def get(key):
+            if key == "llm.classify_model":
+                return "qwen2.5:7b"
+            raise KeyError(key)
+
+        with patch.dict(os.environ, {"OLLAMA_MODEL": ""}), patch.object(settings, "get", side_effect=get), \
+                patch.object(settings, "llm_provider", return_value="ollama"):
+            self.assertEqual(extractors.classify_model(), "qwen2.5:7b")
+            self.assertEqual(extractors.classify_model("ollama"), "qwen2.5:7b")
+            self.assertIsNone(extractors.classify_model("gemini"))  # another provider keeps its own default
+        with patch.dict(os.environ, {"OLLAMA_MODEL": "my-model"}), patch.object(settings, "get", side_effect=get):
+            self.assertIsNone(extractors.classify_model("ollama"))  # an explicit OLLAMA_MODEL still wins
+        with patch.dict(os.environ, {"OLLAMA_MODEL": ""}), \
+                patch.object(settings, "get", side_effect=KeyError("llm.classify_model")):
+            self.assertIsNone(extractors.classify_model("ollama"))  # no setting: the usual default

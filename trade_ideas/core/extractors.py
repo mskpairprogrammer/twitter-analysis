@@ -294,6 +294,16 @@ def missing_key(provider: str) -> str | None:
     return " or ".join(names)
 
 
+def classify_model(provider: str | None = None) -> str | None:
+    """`[llm] classify_model` for labeling posts when the provider is Ollama; None otherwise (the usual default)."""
+    if (provider or settings.llm_provider()).strip().lower() != "ollama" or os.getenv("OLLAMA_MODEL", "").strip():
+        return None
+    try:
+        return str(settings.get("llm.classify_model") or "").strip() or None
+    except KeyError:
+        return None
+
+
 def build_extractor(provider: str | None = None, model: str | None = None) -> TipExtractor:
     name, chosen = resolve_settings(provider, model)
     return PROVIDERS[name].factory(chosen)

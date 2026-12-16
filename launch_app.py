@@ -60,6 +60,37 @@ def server_healthy(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, timeout: 
         return False
 
 
+BUSY_WAIT_S = 60.0  # a running server that's busy with a long page can take this long to answer
+
+
+def port_in_use(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> bool:
+    """Something is listening on the port (a server that may just be too busy to answer the health check)."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(1.0)
+        return probe.connect_ex((host, port)) == 0
+
+
+def wait_for_busy_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
+                         timeout_s: float = BUSY_WAIT_S) -> bool:
+    """The port is taken: wait for that server (usually this app's, busy) to answer instead of starting a second
+    one, which can't get the port. True once it answers, False if it went away (start a fresh one); raises a
+    plain message if it never answers."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if server_healthy(host, port, timeout=5.0):
+            return True
+        if not port_in_use(host, port):
+            return False
+        time.sleep(1.0)
+    raise RuntimeError(
+        f"The app's server is already running on port {port} but hasn't answered for {int(timeout_s)} seconds; it "
+        "may be busy with a long page. Wait a minute and open the app again. If this keeps happening, end the "
+        "\"pythonw.exe\" process in Task Manager and open the app again."
+    )
+
+
 def wait_for_server(
     process: subprocess.Popen,
     host: str = DEFAULT_HOST,
@@ -281,7 +312,9 @@ def launch(
     """Start the dashboard (if needed) and open it in a standalone browser app window."""
     url = f"http://{host}:{port}"
     server: subprocess.Popen | None = None
-    if not server_healthy(host, port):
+    # A server already on the port is this app's, maybe busy with a long page: wait for it rather than start a
+    # second one, which would fail with "Port 8501 is not available".
+    if not server_healthy(host, port, timeout=5.0) and not (port_in_use(host, port) and wait_for_busy_server(host, port)):
         server = start_streamlit(host, port)
         try:
             wait_for_server(server, host, port)

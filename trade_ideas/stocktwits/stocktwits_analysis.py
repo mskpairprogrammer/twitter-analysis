@@ -177,7 +177,7 @@ def _run(path: Path, job_id: str) -> None:
     heartbeat = threading.Thread(target=_heartbeat, args=(path, job_id, stop, lost, heartbeat_errors), daemon=True)
     heartbeat.start()
     try:
-        extractor = extractors.build_extractor("ollama")
+        extractor = extractors.build_extractor("ollama", extractors.classify_model("ollama"))
         with closing(medallion.connect(path)) as db:
             pending = db.execute(
                 "SELECT m.message_id, m.body, m.sentiment, m.symbols FROM st_analysis_queue q "
