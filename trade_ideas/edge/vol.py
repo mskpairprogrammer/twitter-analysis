@@ -53,6 +53,9 @@ COLUMNS = ["day", "symbol", "at", "spot", "atm_iv", "iv_days", "rv", "earnings_d
 IV_RV_BUCKETS = ("IV below realized", "IV near realized", "IV above realized", "n/a")
 TAG_MAX_AGE_DAYS = 5  # a call is tagged with a snapshot at most this many days older than the call
 _PLAIN = re.compile(r"^[A-Z]{1,5}$")
+# Plain-looking tickers posts use for an index, crypto or a rate: Schwab has no equity chain for them, so
+# asking would fail on every pipeline run (the index ETFs SPY / QQQ / IWM / DIA are fetched instead).
+NO_EQUITY_CHAIN = frozenset({"SPX", "NDX", "RUT", "DJI", "VIX", "BTC", "ETH", "DXY", "TNX", "WTI"})
 
 
 def ensure_schema(db) -> None:
@@ -350,5 +353,6 @@ def idea_symbols(path: Path, limit: int) -> list[str]:
     if "rank" in ideas:
         ideas = ideas.sort_values("rank", kind="stable")
     # Plain stock and ETF tickers only: futures, indexes and crypto have no Schwab equity chain.
-    symbols = [s for s in (setups.normalize_symbol(t) for t in ideas["ticker"]) if s and _PLAIN.match(s)]
+    symbols = [s for s in (setups.normalize_symbol(t) for t in ideas["ticker"]) if s and _PLAIN.match(s)
+               and s not in NO_EQUITY_CHAIN]
     return list(dict.fromkeys(symbols))[:limit]
