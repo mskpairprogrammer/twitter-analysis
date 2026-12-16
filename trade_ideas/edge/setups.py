@@ -94,6 +94,7 @@ def evaluate(
     min_rr: float | None = None,
     near_entry_pct: float | None = None,
     tight_stop_atr: float | None = None,
+    expected_move_pct: float | None = None,
 ) -> Setup:
     cfg = settings.edge()
     min_rr = float(cfg["min_rr"] if min_rr is None else min_rr)
@@ -129,6 +130,10 @@ def evaluate(
         flags.append(f"R:R below {min_rr:g}")
     if stop_atr is not None and stop_atr < tight:
         flags.append("Stop tighter than daily noise")
+    if (expected_move_pct and side and entry_px and target_px is not None and not bad_levels
+            and abs(target_px / entry_px - 1) * 100 > expected_move_pct):
+        days = cfg["expected_move_days"]
+        flags.append(f"Target beyond expected move (±{expected_move_pct:.1f}% in {days} days)")
     if stop_px is None:
         flags.append("No stop")
 
@@ -235,24 +240,39 @@ def annotate(
     frame: pd.DataFrame,
     quotes: dict[str, dict[str, Any]],
     technicals: dict[str, dict[str, Any]] | None = None,
+    vols: dict[str, dict[str, Any]] | None = None,
 ) -> pd.DataFrame:
-    """Add price/state/R:R columns to a frame with ticker, direction, entry, target, stop."""
+    """Add price/state/R:R columns to a frame with ticker, direction, entry, target, stop.
+
+    With `vols` (``vol.latest``), also the options' expected move, IV, IV vs realized and IV rank, and a
+    plan note when the target is beyond the expected move. Without it the columns are as before."""
+    vol_cols = ("exp_move_pct", "iv_pct", "iv_rv", "iv_rank")
     if frame.empty:
-        return frame.assign(symbol=None, price=None, state=None, rr=None, dist_entry_pct=None,
-                            progress_pct=None, stop_atr=None, flags=None)
+        out = frame.assign(symbol=None, price=None, state=None, rr=None, dist_entry_pct=None,
+                           progress_pct=None, stop_atr=None, flags=None)
+        return out.assign(**{c: None for c in vol_cols}) if vols is not None else out
     technicals = technicals or {}
     rows = []
     for row in frame.itertuples(index=False):
         symbol = normalize_symbol(getattr(row, "ticker", None))
         quote = quotes.get(symbol or "") or {}
         atr = (technicals.get(symbol or "") or {}).get("atr_pct")
+        options = (vols or {}).get(symbol or "") or {}
+        move = options.get("expected_move_pct")
         setup = evaluate(
             getattr(row, "direction", None), getattr(row, "entry", None),
             getattr(row, "target", None), getattr(row, "stop", None),
-            quote.get("price"), atr,
+            quote.get("price"), atr, expected_move_pct=move,
         )
+        extra = {}
+        if vols is not None:
+            iv = options.get("atm_iv")
+            extra = {"exp_move_pct": None if move is None else round(move, 1),
+                     "iv_pct": None if iv is None else round(iv * 100, 1),
+                     "iv_rv": options.get("iv_rv"), "iv_rank": options.get("iv_rank")}
         rows.append(
             {
+                **extra,
                 "symbol": symbol,
                 "price": setup.price,
                 "state": setup.state,

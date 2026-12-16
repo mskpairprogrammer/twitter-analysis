@@ -16,6 +16,7 @@ from trade_ideas.edge import risk
 from trade_ideas.edge import safety
 from trade_ideas.core import settings
 from trade_ideas.edge import setups
+from trade_ideas.edge import vol
 from trade_ideas.pages.edge import _common
 
 CFG = settings.edge()
@@ -74,7 +75,11 @@ def main() -> None:
     bars = market_data.load_bars(path, symbols)
     technicals = {s: market_data.technicals(g) for s, g in bars.groupby("symbol")} if not bars.empty else {}
     quotes = market_data.quotes(path, symbols)
-    frame = setups.annotate(ideas, quotes, technicals)
+    try:  # options data from the daily Schwab snapshot (empty without Schwab: the columns stay blank)
+        vols = vol.latest(path, [s for s in symbols if s])
+    except Exception:  # noqa: BLE001 - option data must never break the page
+        vols = {}
+    frame = setups.annotate(ideas, quotes, technicals, vols)
     # Live flags (prices and earnings change after the ranking was made).
     frame = safety.flag_frame(path, frame.drop(columns=["safety_flags"], errors="ignore"), bars=bars, quotes=quotes)
     frame["atr_pct"] = [(technicals.get(s or "") or {}).get("atr_pct") for s in frame["symbol"]]
@@ -114,7 +119,8 @@ def main() -> None:
 
     shown = view[
         ["rank", "source", "ticker", "direction", "state", "evidence", "safety_flags", "price", "entry", "target",
-         "stop", "rr", "shares", "dist_entry_pct", "progress_pct", "stop_atr", "flags", "score", "author", "url"]
+         "stop", "rr", "shares", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct", "iv_rv",
+         "iv_rank", "flags", "score", "author", "url"]
     ]
     st.caption(f"Showing {len(shown)} of {len(frame)}.")
     st.dataframe(
@@ -129,6 +135,17 @@ def main() -> None:
             "dist_entry_pct": st.column_config.NumberColumn("vs entry %", format="%+.2f%%"),
             "progress_pct": st.column_config.NumberColumn("to target %", format="%.0f%%"),
             "stop_atr": st.column_config.NumberColumn("stop (ATRs)", format="%.2f"),
+            "exp_move_pct": st.column_config.NumberColumn(
+                "exp. move", format="±%.1f%%",
+                help=f"One-standard-deviation move the options price in over {CFG['expected_move_days']} trading days "
+                     "(from the daily Schwab snapshot; blank without one)."),
+            "iv_pct": st.column_config.NumberColumn("IV", format="%.0f%%", help="At-the-money implied volatility."),
+            "iv_rv": st.column_config.NumberColumn(
+                "IV / realized", format="%.2f",
+                help=f"Above 1: options price more movement than the last {CFG['rv_days']} days had."),
+            "iv_rank": st.column_config.NumberColumn(
+                "IV rank", format="%.0f",
+                help=f"Today's IV in its saved range, 0-100. Shows after {CFG['iv_rank_min_days']} daily snapshots."),
             "evidence": st.column_config.NumberColumn("evidence", format="%+.2f%%",
                                                       help="Expected 5-day return vs SPY from measured history."),
             "safety_flags": st.column_config.TextColumn("safety"),

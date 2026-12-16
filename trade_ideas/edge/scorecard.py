@@ -25,6 +25,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from trade_ideas.edge import basis
 from trade_ideas.edge import edge_store
 from trade_ideas.core import markets
 from trade_ideas.core import medallion
@@ -85,7 +86,8 @@ def collect_calls(
     """Directional single-ticker calls from X tips and Stocktwits messages, de-duplicated per day.
 
     With `youtube`, also each summarized video's bullish or bearish view per instrument (author = the
-    channel). `market` is the shared symbol for comparing sources (SPY, SPX and ES_F are all SPX)."""
+    channel). `market` is the shared symbol for comparing sources (SPY, SPX and ES_F are all SPX).
+    `basis` is what the post's words say the call rests on (``basis.classify``; ``video`` for YouTube)."""
     bounds, params = "", []
     if since:
         bounds += " AND market_date >= ?"
@@ -98,8 +100,9 @@ def collect_calls(
         medallion.init_schema(db)
         stocktwits_store.ensure_schema(db)
         # captured_at: when the app first saw the post (bronze scrape time / Stocktwits fetch time).
-        for author, ticker, sentiment, day, url, tweet_id, posted_at, captured_at in db.execute(
-            "SELECT s.author, s.ticker, s.sentiment, s.market_date, s.url, s.tweet_id, s.posted_at, b.scraped_at "
+        for author, ticker, sentiment, day, url, tweet_id, posted_at, captured_at, text in db.execute(
+            "SELECT s.author, s.ticker, s.sentiment, s.market_date, s.url, s.tweet_id, s.posted_at, b.scraped_at, "
+            "s.text "
             "FROM silver_tips s LEFT JOIN bronze_tweets b ON b.tweet_id = s.tweet_id "
             "WHERE s.is_trading_tip=1 AND LOWER(s.sentiment) IN ('bullish','bearish') "
             f"AND s.ticker IS NOT NULL AND s.market_date IS NOT NULL{bounds.replace('market_date', 's.market_date')}",
@@ -108,9 +111,10 @@ def collect_calls(
             symbol = setups.normalize_symbol(ticker)
             if symbol:
                 rows.append(("x", author, symbol, 1 if sentiment.lower() == "bullish" else -1, day, url,
-                             str(tweet_id), posted_at, captured_at))
-        for username, symbols, sentiment, day, url, message_id, created_at, fetched_at in db.execute(
-            "SELECT username, symbols, sentiment, market_date, url, message_id, created_at, fetched_at FROM st_messages "
+                             str(tweet_id), posted_at, captured_at, basis.classify(text)))
+        for username, symbols, sentiment, day, url, message_id, created_at, fetched_at, body in db.execute(
+            "SELECT username, symbols, sentiment, market_date, url, message_id, created_at, fetched_at, body "
+            "FROM st_messages "
             f"WHERE LOWER(sentiment) IN ('bullish','bearish') AND symbols != '[]'{bounds}",
             params,
         ):
@@ -123,10 +127,10 @@ def collect_calls(
             symbol = setups.normalize_symbol(listed[0])
             if symbol:
                 rows.append(("stocktwits", username, symbol, 1 if sentiment.lower() == "bullish" else -1, day,
-                             url, str(message_id), created_at, fetched_at))
+                             url, str(message_id), created_at, fetched_at, basis.classify(body)))
         if youtube:
-            rows += [(*row, None) for row in _youtube_calls(db, since, until)]
-    frame = pd.DataFrame(rows, columns=[*CALL_COLUMNS, "captured_at"])
+            rows += [(*row, None, "video") for row in _youtube_calls(db, since, until)]
+    frame = pd.DataFrame(rows, columns=[*CALL_COLUMNS, "captured_at", "basis"])
     frame["market"] = frame["ticker"].map(markets.market_of)
     if frame.empty:
         return frame
@@ -499,6 +503,9 @@ FEATURES = {
     "velocity": "Mention velocity",
     "with_market": "Call vs market trend",
     "vol_regime": "Market volatility",
+    "vix_spike": "VIX spike vs its recent average",
+    "basis": "What the call is based on",
+    "iv_rv": "Implied vs realized volatility",
 }
 
 
@@ -517,9 +524,12 @@ def _bucket_rr(rr: float | None) -> str:
 
 def add_features(
     calls: pd.DataFrame, universe: pd.DataFrame, scores: pd.DataFrame, regimes: pd.DataFrame | None = None,
+    vols: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Tag each call with signals known at call time: detail score, plan, R:R, confluence, velocity,
-    and the market regime from the close before the call (`regimes` from `regime.table`).
+    the market regime and VIX spike from the close before the call (`regimes` from `regime.table`),
+    what the post says the call rests on (`basis`), and the ticker's implied vs realized volatility
+    from the newest option snapshot before the call's day (`vols` from `vol.table`).
 
     Agreement counts calls from the 3 days before and from earlier the same day. A same-day call
     counts only when both posts have a time and the other one came first, so a call made later that
@@ -531,8 +541,13 @@ def add_features(
         return out
     if regimes is not None and not regimes.empty:
         out["with_market"], out["vol_regime"] = regime.tag(regimes, out["call_date"], out["direction"])
+        out["vix_spike"] = regime.spike_tag(regimes, out["call_date"])
     else:
-        out["with_market"], out["vol_regime"] = "unknown", "unknown"
+        out["with_market"], out["vol_regime"], out["vix_spike"] = "unknown", "unknown", "unknown"
+    out["basis"] = _basis(out, universe)
+    from trade_ideas.edge import vol  # here, not at the top: vol is optional context
+
+    out["iv_rv"] = vol.tag(vols, out["ticker"], out["call_date"])
     spike = float(settings.edge()["velocity_spike"])
     score_map = {(r.source, r.message_id): r for r in scores.itertuples(index=False)} if not scores.empty else {}
     detail, plan, rr_bucket = [], [], []
@@ -589,6 +604,17 @@ def add_features(
         velocity.append("spike" if recent >= 3 and recent >= spike * max(expected, 0.5) else "normal")
     out["confluence"], out["sources"], out["velocity"] = confluence, sources, velocity
     return out
+
+
+def _basis(out: pd.DataFrame, universe: pd.DataFrame) -> list[str]:
+    """Each call's own `basis`, else the stored post's (live ideas carry no text), else ``unclear``."""
+    known: dict[tuple[str, str], str] = {}
+    if not universe.empty and "basis" in universe:
+        known = {(str(s), str(m)): str(b) for s, m, b in zip(universe["source"], universe["message_id"], universe["basis"])
+                 if isinstance(b, str)}
+    own = out["basis"] if "basis" in out else pd.Series([None] * len(out), index=out.index)
+    return [b if isinstance(b, str) and b else known.get((str(s), str(m)), "unclear")
+            for b, s, m in zip(own, out["source"], out["message_id"])]
 
 
 def _moment(stamp: object) -> datetime | None:
