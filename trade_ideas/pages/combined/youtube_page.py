@@ -354,7 +354,8 @@ def video_card(path: Path, item: dict, summary: dict | None = None) -> None:
                        help="How much this looks like the videos you like (50% is neutral).")
         body.caption(" · ".join(part for part in (
             item["channel"], _when(item.get("published_at")), _duration(item.get("duration_s")),
-            "⭐ favorite channel" if item.get("favorite") else "") if part))
+            "⭐ favorite channel" if item.get("favorite") else "",
+            f"🎯 {item['person']}" if item.get("person") else "") if part))
         if item.get("rerank_reason"):
             body.caption(f"✨ Gemini: {item['rerank_reason']}")
         if item.get("reasons"):

@@ -303,19 +303,28 @@ def suggestions(path: Path, *, days: int | None = None, top: int | None = None,
         _metrics, params = loaded
         favorites = sorted({str(name).strip().lower() for name in cfg.get("favorite_channels") or [] if str(name).strip()})
         is_favorite, fav_params = _favorite_clause(favorites)
-        markets = f"AND (m.is_markets = 1 OR {is_favorite}) " if cfg["markets_only"] else ""
+        people = [str(n).strip() for n in cfg.get("favorite_people") or [] if str(n).strip()]
+        is_person = ("(" + " OR ".join(["instr(lower(v.title), ?) > 0 OR instr(lower(v.description), ?) > 0"] * len(people))
+                     + ")") if people else "0"
+        person_params = [n.lower() for n in people for _ in (0, 1)]
+        people_since = ((now or datetime.now(timezone.utc))
+                        - timedelta(days=max(window, int(cfg["people_search_days"])))).isoformat(timespec="seconds")
+        markets = (f"AND (m.is_markets = 1 OR {is_favorite} OR {is_person}) " if cfg["markets_only"] else "")
         rows = db.execute(
             _SELECT.replace(" FROM", f", {is_favorite} FROM") + "JOIN yt_feed f USING (video_id) "
             "LEFT JOIN yt_markets m USING (video_id) "
-            "WHERE v.published_at >= ? AND COALESCE(v.duration_s, 0) >= ? AND v.live = 'none' "
+            # Favorite people's videos stay for the whole people_search_days window, not just the page's.
+            f"WHERE (v.published_at >= ? OR ({is_person} AND v.published_at >= ?)) "
+            "AND COALESCE(v.duration_s, 0) >= ? AND v.live = 'none' "
             "AND v.video_id NOT IN (SELECT video_id FROM yt_likes) "
             f"AND v.video_id NOT IN (SELECT video_id FROM yt_feedback) {markets}",
-            (*fav_params, since[:19], int(cfg["min_duration_seconds"]),
-             *(fav_params if markets else ())),
+            (*fav_params, since[:19], *person_params, people_since[:19], int(cfg["min_duration_seconds"]),
+             *((*fav_params, *person_params) if markets else ())),
         ).fetchall()
         if not rows:
             return []
         posts = [_post(row) for row in rows]
+        person_of = {row[0]: yt_store.people_text_match(people, row[2], row[3]) for row in rows} if people else {}
         scores = _score(db, params, posts).astype(float).copy()
         vids = [p.post_id for p in posts]
         summaries_meta, view_symbols, reranked = _summary_and_rerank_signals(db, vids, apply_rerank=use_rerank)
@@ -352,7 +361,14 @@ def suggestions(path: Path, *, days: int | None = None, top: int | None = None,
         if notes:
             extra_reasons[vid] = notes
 
-    order = _pick(rows, scores, int(top or cfg["top_n"]), int(cfg["per_channel"]), float(cfg["favorites_share"]))
+    # Favorite people first, newest first, outside every cap: they're the highest priority. Then the usual pick.
+    limit = int(top or cfg["top_n"])
+    starred = sorted((i for i, row in enumerate(rows) if person_of.get(row[0])), key=lambda i: rows[i][5] or "",
+                     reverse=True)[:limit]
+    others = [i for i in range(len(rows)) if not person_of.get(rows[i][0])]
+    picked = _pick([rows[i] for i in others], np.array([scores[i] for i in others], dtype=float),
+                   max(limit - len(starred), 0), int(cfg["per_channel"]), float(cfg["favorites_share"])) if others else []
+    order = starred + [others[j] for j in picked]
     out = []
     for i in order:
         row, post = rows[int(i)], posts[int(i)]
@@ -364,6 +380,9 @@ def suggestions(path: Path, *, days: int | None = None, top: int | None = None,
             "score": float(scores[int(i)]), "reasons": reasons,
             "favorite": bool(row[8]),
         }
+        if person_of.get(vid):
+            entry["person"] = person_of[vid]
+            entry["reasons"] = [f"🎯 {person_of[vid]}", *entry["reasons"]]
         if vid in reranked:
             entry["reranked"] = True
             entry["rerank_reason"] = reranked[vid][1]
