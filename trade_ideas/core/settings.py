@@ -161,6 +161,7 @@ SCHWAB_DEFAULTS: dict[str, Any] = {
     "gex_strikes": 80,
     "gex_days": 45,
     "import_days": 7,
+    "vol_idea_symbols": 30,
 }
 
 
@@ -273,6 +274,12 @@ def edge() -> dict[str, Any]:
         "max_feature_boost_pct": 1.0,
         "fresh_capture_hours": 0,
         "candidate_pool": 200,
+        "expected_move_days": 10,
+        "iv_target_days": 30,
+        "rv_days": 20,
+        "iv_rank_min_days": 60,
+        "iv_rv_low": 0.9,
+        "iv_rv_high": 1.3,
         "auto_journal_top": 3,
     }
     try:
@@ -341,6 +348,8 @@ REGIME_DEFAULTS: dict[str, Any] = {
     "slope_days": 5,
     "vix_calm": 15.0,
     "vix_stressed": 25.0,
+    "vix_avg_days": 20,
+    "vix_spike_pct": 20.0,
     "hard_filter": False,
 }
 

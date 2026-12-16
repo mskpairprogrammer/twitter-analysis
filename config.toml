@@ -134,6 +134,13 @@ max_feature_boost_pct = 1.0     # most the Signal-lab effects together can add t
 fresh_capture_hours = 0         # e.g. 6: score authors only on calls the app saw within this many hours of the post (0 = all calls)
 candidate_pool = 200            # reviewed ideas per source considered before picking the ones sent to Gemini
 auto_journal_top = 3            # top-ranked picks with full levels added to the Journal automatically (0 = off)
+# Option-implied volatility (from the Schwab chain the gamma snapshot fetches; see trade_ideas/edge/vol.py)
+expected_move_days = 10         # Setups flags a target beyond the options' expected move over this many trading days
+iv_target_days = 30             # implied volatility is read from the expiration nearest this many calendar days
+rv_days = 20                    # realized volatility from this many daily closes
+iv_rank_min_days = 60           # IV rank shows once this many daily snapshots are saved
+iv_rv_low = 0.9                 # IV / realized below this = "IV below realized" (Signal lab)
+iv_rv_high = 1.3                # IV / realized above this = "IV above realized" (Signal lab)
 
 # Safety filters: flagged ideas are pushed down the ranking, never sent as alerts.
 [safety]
@@ -156,6 +163,8 @@ slope_ma = 20                   # moving average whose direction decides up / do
 slope_days = 5                  # the slope MA is compared with its value this many sessions earlier
 vix_calm = 15.0                 # VIX below this = calm
 vix_stressed = 25.0             # VIX above this = stressed
+vix_avg_days = 20               # VIX spike: compare the close with its average over this many sessions
+vix_spike_pct = 20.0            # VIX this % or more above that average = "spike" (Signal lab)
 hard_filter = false             # true: alerts also skip ideas flagged "against market"
 
 # Gemini chats on Combined ideas are saved and readable at Combined > Chat history.
@@ -318,6 +327,7 @@ gex_symbols = ["NVDA", "SPY", "QQQ"]  # daily gamma levels for these (plus ticke
 gex_strikes = 80                # strikes around the price requested per option chain
 gex_days = 45                   # expirations within this many days count
 import_days = 7                 # each import looks back this far (repeats are recognised and skipped)
+vol_idea_symbols = 30           # also fetch chains for this many top consolidated ideas (IV, expected and earnings move; 0 = off)
 
 # Position sizing and exposure (Setups and Journal pages).
 [risk]

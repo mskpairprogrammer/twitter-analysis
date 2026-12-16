@@ -12,6 +12,7 @@ from trade_ideas.core import market_data
 from trade_ideas.edge import regime
 from trade_ideas.edge import scorecard
 from trade_ideas.edge import strategy
+from trade_ideas.edge import vol
 from trade_ideas.core import settings
 from trade_ideas.pages.edge import _common
 
@@ -30,7 +31,11 @@ def _featured_outcomes(db_path: str, version: tuple, horizons: tuple[int, ...]) 
     scores = scorecard.collect_scores(path)
     bars = market_data.load_bars(path)
     outcomes = scorecard.compute_outcomes(calls, bars, list(horizons))
-    return scorecard.add_features(outcomes, universe, scores, regime.table(bars))
+    try:
+        vols = vol.table(path)
+    except Exception:  # noqa: BLE001 - option data is optional; calls are then tagged n/a
+        vols = pd.DataFrame()
+    return scorecard.add_features(outcomes, universe, scores, regime.table(bars), vols)
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -171,7 +176,7 @@ def signals_tab(featured: pd.DataFrame, horizons: tuple[int, ...]) -> None:
 MIN_TRUSTED_TRADES = 30
 MIN_TRUSTED_WEEKS = 12
 STRATEGY_FEATURES = ["source", "with_market", "vol_regime", "confluence", "sources", "velocity",
-                     "detail_score", "plan", "rr_bucket"]
+                     "detail_score", "plan", "rr_bucket", "vix_spike", "basis", "iv_rv"]
 
 
 def strategy_tab(featured: pd.DataFrame, bars: pd.DataFrame, horizons: tuple[int, ...]) -> None:
