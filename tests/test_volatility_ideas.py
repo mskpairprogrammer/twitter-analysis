@@ -181,6 +181,16 @@ class PipelineTests(TempDb):
         self.assertEqual(vol.idea_symbols(self.path, 10), [])
         self.assertEqual(vol.idea_symbols(self.path, 0), [])
 
+    def test_idea_symbols_skip_indexes_and_crypto(self):
+        from types import SimpleNamespace
+
+        from trade_ideas.combined import combined_rankings
+
+        ideas = pd.DataFrame({"rank": [1, 2, 3, 4, 5, 6], "ticker": ["BTC", "$MRNA", "SPX", "ES_F", "ORCL", "MRNA"]})
+        with patch.object(combined_rankings, "latest", return_value=SimpleNamespace(job_id=7, status="completed")), \
+                patch.object(combined_rankings, "items_frame", return_value=(ideas, None)):
+            self.assertEqual(vol.idea_symbols(self.path, 10), ["MRNA", "ORCL"])
+
 
 class SetupTests(unittest.TestCase):
     def test_target_beyond_the_expected_move_is_flagged(self):
