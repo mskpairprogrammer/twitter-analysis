@@ -23,7 +23,8 @@ from trade_ideas.core import settings
 from trade_ideas.x import x_login
 from trade_ideas.taste import images
 from trade_ideas.taste.images import x_image_url
-from trade_ideas.core.extractors import ExtractionError, TipExtractor, TradeTip, build_extractor, missing_key, resolve_settings
+from trade_ideas.core.extractors import (ExtractionError, TipExtractor, TradeTip, build_extractor, classify_model,
+                                         missing_key, resolve_settings)
 
 
 TWEET_SELECTOR = 'article[data-testid="tweet"]'
@@ -610,7 +611,7 @@ def main() -> int:
             if target.scheme != "https" or target.hostname not in ("x.com", "www.x.com"):
                 parser.error("--target-url must be an HTTPS URL on x.com")
             try:
-                provider, model = resolve_settings(args.provider, args.model)
+                provider, model = resolve_settings(args.provider, args.model or classify_model(args.provider))
             except ValueError as exc:
                 parser.error(str(exc))
             if key := missing_key(provider):

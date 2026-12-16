@@ -14,6 +14,10 @@ chrome_profile = "last_used"
 [llm]
 # Provider used when --provider / LLM_PROVIDER isn't given: ollama | openai | anthropic | gemini
 provider = "ollama"
+# Ollama model that labels each X / Stocktwits post (trade idea or not, bullish / bearish). llama3.2 (3B) called
+# vague posts bullish and missed bearish ones ("Bulls hanging by a thread"); qwen2.5:7b is ~4x slower (~4 s a post).
+# "" = the ollama model below. Reviews and YouTube tagging keep using that one.
+classify_model = "qwen2.5:7b"
 # Gemini models offered in the Combined page's scenario chat (live models from your API key are
 # also discovered automatically when available).
 gemini_chat_default = "gemini-4-neon"  # preselected in the chat; always listed first
@@ -206,7 +210,7 @@ favorites_share = 0.5           # favorite channels' best videos are pinned firs
 favorite_boost = 0.10           # score bonus for favorite channels (matches name prefix or channel id)
 # Stage-2 Gemini reranker: scores the top Stage-1 candidates in one LLM call to filter clickbait/promo.
 rerank = true                   # blend cached Gemini rerank scores into YouTube suggestions
-rerank_model = ""               # Gemini model; "" = summary_model
+rerank_model = "gemini-4-neon"  # Gemini model for the YouTube rerank (and For you, whose rerank_model is ""); "" = summary_model
 rerank_pool = 50                # Stage-1 candidates sent to the reranker per run
 liked_in_good_picks_days = 30   # 👍 Good picks also lists videos you liked on YouTube, published this recently; 0 = none
 # Names or channel ids: their recent uploads are always shown first, and the markets-only filter is skipped.
@@ -255,7 +259,7 @@ feed_workers = 8                # channel feeds checked at once (public RSS, no 
 # Summaries: Overview + one takeaway per instrument, from the transcript, for the videos the page shows.
 # Written by Gemini (GEMINI_API_KEY in .env), so transcripts are sent to Google. About $5 a month.
 summaries = true
-summary_model = "gemini-3.5-flash-lite"
+summary_model = "gemini-3.8-flash"  # got every call and speaker right in a test (flash-lite mixed up a yield call); not neon
 summaries_per_day = 100         # Gemini summaries at most per 24 hours (videos without captions don't count)
 summary_engine = "local"        # automatic + People summaries: "local" (Whisper + Ollama on this PC, free) or "gemini"
 summary_button_engine = "gemini"  # the 📝 Summarize button: "gemini" (fast, better) or "local" (a few minutes)

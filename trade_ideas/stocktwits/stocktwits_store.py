@@ -383,7 +383,7 @@ def analyze_pending_messages(
         raise ValueError("limit must be at least 1 or None")
     ensure_schema(database)
     if extractor is None:
-        extractor = extractors.build_extractor("ollama")
+        extractor = extractors.build_extractor("ollama", extractors.classify_model("ollama"))
     query = (
         "SELECT m.message_id, m.body, m.sentiment, m.symbols FROM st_messages m LEFT JOIN st_message_analysis a "
         "ON a.message_id = m.message_id WHERE a.message_id IS NULL OR a.status = 'error' "

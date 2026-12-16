@@ -20,6 +20,7 @@ class LauncherTests(unittest.TestCase):
             patch.object(launch_app, "maximize_window_of"),
             patch.object(launch_app, "maximize_window_titled"),
             patch.object(launch_app, "browser_profile", return_value=None),  # the separate profile, unless a test says
+            patch.object(launch_app, "port_in_use", return_value=False),  # never the real app's port 8501
         ]
         for item in patches:
             item.start()
@@ -144,6 +145,27 @@ class LauncherTests(unittest.TestCase):
         start_st.assert_not_called()
         browser_proc.wait.assert_not_called()
         stop_st.assert_not_called()
+
+    def test_a_busy_server_on_the_port_is_waited_for_not_started_again(self):
+        browser_proc = Mock(pid=222)
+        with patch.object(launch_app, "server_healthy", side_effect=[False, False, True]), \
+                patch.object(launch_app, "port_in_use", return_value=True), \
+                patch.object(launch_app, "start_streamlit") as start_st, \
+                patch.object(launch_app.time, "sleep"), \
+                patch.object(launch_app.subprocess, "Popen", return_value=browser_proc):
+            self.assertEqual(launch_app.launch(browser_path=Path("chrome.exe")), 0)
+        start_st.assert_not_called()  # the old "Port 8501 is not available" failure
+
+    def test_a_server_that_never_answers_gives_a_plain_message(self):
+        clock = iter(range(0, 1000, 30))
+        with patch.object(launch_app, "server_healthy", return_value=False), \
+                patch.object(launch_app, "port_in_use", return_value=True), \
+                patch.object(launch_app, "start_streamlit") as start_st, \
+                patch.object(launch_app.time, "sleep"), \
+                patch.object(launch_app.time, "monotonic", side_effect=lambda: next(clock)):
+            with self.assertRaisesRegex(RuntimeError, "already running on port 8501 but hasn't answered"):
+                launch_app.launch(browser_path=Path("chrome.exe"))
+        start_st.assert_not_called()
 
     def test_keep_running_leaves_started_server_alive(self):
         server = Mock(pid=111)
