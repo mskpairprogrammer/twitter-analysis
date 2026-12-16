@@ -203,6 +203,9 @@ rerank_model = ""               # Gemini model; "" = summary_model
 rerank_pool = 50                # Stage-1 candidates sent to the reranker per run
 liked_in_good_picks_days = 30   # 👍 Good picks also lists videos you liked on YouTube, published this recently; 0 = none
 # Names or channel ids: their recent uploads are always shown first, and the markets-only filter is skipped.
+favorite_people = ["Felix Zulauf"]  # videos naming them (title or description) are pinned at the very top, any channel
+people_search = true            # each sync also searches YouTube for their recent videos (100 quota units per person)
+people_search_days = 7          # ... uploaded this recently
 favorite_channels = [
     "Chariot Palmistry",
     "Trading Notes",
@@ -228,7 +231,9 @@ favorite_channels = [
     "TheTechnicalTraders",
     "Fundstrat",
     "Schwab Network",
-    "MarketBeat"
+    "Carnivore Trades",
+    "MarketBeat",
+    "Conquer Trading & Investing"
 ]
 max_negatives = 3000            # unliked subscription uploads sampled for training
 min_likes = 20                  # liked videos needed before training

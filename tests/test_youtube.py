@@ -409,6 +409,48 @@ class SyncAndModelTests(YouTubeDb):
         self.assertEqual(pick(4, 3, 0.5), ["s4", "s0", "c0", "c1"])
         self.assertEqual(pick(6, 1, 0.5), ["s4", "c0", "m0", "c1", "c2", "s0"])  # short list: topped up past the cap, best first
 
+    def test_favorite_people_are_found_anywhere_and_pinned_first(self):
+        get, feed, ask = self.world()
+        guest = item("felix1", "Felix Zulauf: One More Rally Before the Bear", "Some Interview Show", days=1)
+        mention = item("felix2", "Weekly macro roundup", "Other Show", days=2)
+        mention["snippet"]["description"] = "Guest: FELIX ZULAUF on gold and bonds"
+        unrelated = item("nofelix", "Search noise about something else", "Noise", days=1)
+        short = item("felixshort", "Felix Zulauf in 30 seconds", "Clips", days=1, duration="PT30S")
+        extra = {v["id"]: v for v in (guest, mention, unrelated, short)}
+        searches = []
+
+        def with_search(endpoint, params):
+            if endpoint == "search":
+                searches.append(params)
+                return {"items": [{"id": {"videoId": v}} for v in extra]}
+            if endpoint == "videos" and "id" in params and set(params["id"].split(",")) <= set(extra):
+                return {"items": [extra[v] for v in params["id"].split(",")]}
+            return get(endpoint, params)
+
+        self.overrides = {"favorite_people": ["Felix Zulauf"]}
+        result = yt_store.sync(self.path, getters={"main": with_search}, feed=feed, ask=lambda m, t: "pasta" not in t.lower())
+        self.assertEqual(searches[0]["q"], '"Felix Zulauf"')
+        with closing(medallion.connect(self.path)) as db:
+            kept = {v for (v,) in db.execute("SELECT video_id FROM yt_feed WHERE video_id IN ('felix1','felix2','nofelix','felixshort')")}
+        self.assertEqual(kept, {"felix1", "felix2", "felixshort"})  # only videos that name him
+        self.assertEqual(result["new_uploads"], 14 + 3)
+        yt_taste.train(self.path)
+        picks = yt_taste.suggestions(self.path, top=3)
+        # Pinned first, newest first, over every cap; the Short still never shows.
+        self.assertEqual([p["video_id"] for p in picks[:2]], ["felix1", "felix2"])
+        self.assertEqual(picks[0]["person"], "Felix Zulauf")
+        self.assertEqual(picks[0]["reasons"][0], "🎯 Felix Zulauf")
+        self.assertNotIn("felixshort", [p["video_id"] for p in yt_taste.suggestions(self.path, top=50)])
+        self.assertEqual(len(picks), 3)
+        # His videos stay pinned for the people window (7 days), beyond the page's 1-day window.
+        self.assertEqual([p["video_id"] for p in yt_taste.suggestions(self.path, days=1, top=3)][:2], ["felix1", "felix2"])
+        self.overrides = {"favorite_people": ["Felix Zulauf"], "people_search_days": 1}
+        self.assertNotIn("felix2", [p["video_id"] for p in yt_taste.suggestions(self.path, days=1, top=50)])
+        self.overrides = {"favorite_people": ["Felix Zulauf"], "people_search": False}
+        searches.clear()
+        yt_store.sync(self.path, getters={"main": with_search}, feed=feed, ask=ask)
+        self.assertEqual(searches, [])
+
     def test_training_needs_enough_likes(self):
         self.overrides = {"min_likes": 50}
         get, feed, ask = self.world()

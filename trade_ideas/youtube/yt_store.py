@@ -213,6 +213,48 @@ def sync_uploads(
     return len(fresh), problems
 
 
+def people_text_match(names: list[str], *texts: str | None) -> str | None:
+    """The first favorite person named in any of `texts` (case-insensitive), or None."""
+    blob = " ".join(t or "" for t in texts).lower()
+    return next((name for name in names if name.strip() and name.strip().lower() in blob), None)
+
+
+def sync_people(db, get: Callable[..., dict[str, Any]], *, now: datetime | None = None) -> tuple[int, list[str]]:
+    """Recent videos naming a favorite person (`[youtube] favorite_people`), from any channel: they're often a guest
+    on channels you don't subscribe to. One YouTube search per person (100 quota units); only videos that name them
+    in the title or description are kept. Returns (new videos, problems)."""
+    cfg = settings.youtube()
+    names = [str(n).strip() for n in cfg.get("favorite_people") or [] if str(n).strip()]
+    if not names or not cfg.get("people_search", True):
+        return 0, []
+    since = ((now or datetime.now(timezone.utc)) - timedelta(days=int(cfg["people_search_days"])))
+    known = {v for (v,) in db.execute("SELECT video_id FROM yt_feed")}
+    found: list[str] = []
+    problems: list[str] = []
+    for name in names:
+        try:
+            payload = get("search", {"part": "id", "q": f'"{name}"', "type": "video", "order": "date",
+                                     "maxResults": 25,
+                                     "publishedAfter": since.strftime("%Y-%m-%dT%H:%M:%SZ")})
+        except Exception as error:  # noqa: BLE001 - one failed search must not stop the sync
+            problems.append(f"search for {name} failed ({type(error).__name__})")
+            continue
+        found += [item["id"]["videoId"] for item in payload.get("items") or []
+                  if (item.get("id") or {}).get("videoId") and item["id"]["videoId"] not in known]
+    fresh = list(dict.fromkeys(found))
+    if not fresh:
+        return 0, problems
+    rows = [row for row in yt_client.video_details(fresh, get=get)
+            if people_text_match(names, row.get("title"), row.get("description"))]
+    if rows:
+        save_videos(db, rows)
+        stamp = medallion.utc_now()
+        db.executemany("INSERT OR IGNORE INTO yt_feed(video_id, channel_id, seen_at) VALUES (?, ?, ?)",
+                       [(row["video_id"], row["channel_id"], stamp) for row in rows])
+        db.commit()
+    return len(rows), problems
+
+
 # ------------------------------------------------------------------ markets or not
 
 PROGRESS_EVERY = 25  # a progress line every this many Ollama answers, so a long step visibly moves
@@ -476,6 +518,11 @@ def _sync(path: Path, *, full: bool, log: Callable[[str], None], getters: dict[s
             problems += feed_problems
             log(f"{new_uploads} new uploads from {len(reading)} channels"
                 + (f" ({skipped} not about markets skipped)" if skipped else ""))
+            people, people_problems = sync_people(db, next(iter(getters.values())))
+            problems += people_problems
+            new_uploads += people
+            if people:
+                log(f"{people} new videos with your favorite people (from any channel)")
             try:
                 tagged, failed = classify(db, ask=ask, log=log)
                 log(f"Markets tags: {tagged} videos" + (f", {failed} failed" if failed else ""))
