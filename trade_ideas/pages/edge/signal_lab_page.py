@@ -144,10 +144,11 @@ def signals_tab(featured: pd.DataFrame, horizons: tuple[int, ...]) -> None:
         capped, column, oos_fraction=float(CFG["oos_fraction"]), min_calls=int(CFG["oos_min_calls"]),
         k=float(CFG["shrinkage_calls"]), min_se=float(CFG["oos_min_se"]),
     )
-    oos.loc[oos["key"].isin(evidence.NOT_STACKED), "effect_pct"] = 0.0
     if oos.empty:
         st.info(f"Need at least {2 * int(CFG['oos_min_calls'])} scored calls for an out-of-sample check.")
         return
+    # Source never adds to an idea's score (the author record already reflects it).
+    oos.loc[oos["key"].isin(evidence.NOT_STACKED), "effect_pct"] = 0.0
     oos = oos[oos["feature"].isin(feature_filter)].drop(columns=["key"])
     held = int(oos["holds"].sum())
     st.markdown(f"**{held}** of {len(oos)} buckets hold up out of sample." if held else
