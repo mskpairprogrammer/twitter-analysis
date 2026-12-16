@@ -166,6 +166,17 @@ class PlanResult:
     bars_held: int = 0
 
 
+def stop_exit(sign: int, stop: float, bar_open: object, after_fill_bar: bool) -> float:
+    """Where a stop really fills: at the open when the bar gaps past it, else at the stop.
+
+    On the fill bar itself the entry came after the open, so a gap there can't apply."""
+    if not after_fill_bar or bar_open is None or pd.isna(bar_open):
+        return stop
+    bar_open = float(bar_open)
+    gapped = bar_open < stop if sign > 0 else bar_open > stop
+    return bar_open if gapped else stop
+
+
 def replay_plan(
     bars: pd.DataFrame | None,
     side: str,
@@ -179,9 +190,12 @@ def replay_plan(
 ) -> PlanResult:
     """Walk daily bars from `start_date`: fill at entry, then see whether stop or target is hit first.
 
-    A bar that touches both stop and target counts as a stop (daily bars can't order them). A plan
-    that isn't filled within `fill_within` bars is "Not triggered"; a filled plan still unresolved
-    after `hold_for` bars is "Timed out" at that bar's close.
+    A bar that touches both stop and target counts as a stop (daily bars can't order them). On the
+    bar that fills the entry only the stop counts: a daily bar can't show whether the target came
+    before or after the fill, so the target is checked from the next bar on. A stop that the price
+    gaps through (the bar opens past it) exits at that bar's open, not at the stop. A plan that isn't
+    filled within `fill_within` bars is "Not triggered"; a filled plan still unresolved after
+    `hold_for` bars is "Timed out" at that bar's close.
     """
     if bars is None or bars.empty:
         return PlanResult("No data")
@@ -205,9 +219,10 @@ def replay_plan(
             fill_index, fill_date = index, str(bar.bar_date)
         held = index - fill_index
         stop_hit = stop is not None and (bar.low <= stop if sign > 0 else bar.high >= stop)
-        target_hit = target is not None and (bar.high >= target if sign > 0 else bar.low <= target)
+        target_hit = held > 0 and target is not None and (bar.high >= target if sign > 0 else bar.low <= target)
         if stop_hit:
-            return PlanResult("Stopped out", float(stop), fill_date, held)
+            return PlanResult("Stopped out", stop_exit(sign, float(stop), getattr(bar, "open", None), held > 0),
+                              fill_date, held)
         if target_hit:
             return PlanResult("Target hit", float(target), fill_date, held)
         outcome = "Open"

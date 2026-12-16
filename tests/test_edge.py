@@ -391,9 +391,9 @@ class ScorecardTests(unittest.TestCase):
 
         calls = pd.DataFrame([
             {"source": "x", "author": "@a", "author_key": "a", "ticker": "NVDA", "direction": 1,
-             "call_date": "2026-12-01", "url": "u1", "message_id": "1", "posted_at": None},
+             "call_date": "2026-12-01", "url": "u1", "message_id": "1", "posted_at": "2026-12-01T15:00:00Z"},
             {"source": "stocktwits", "author": "b", "author_key": "b", "ticker": "NVDA", "direction": 1,
-             "call_date": "2026-12-01", "url": "u2", "message_id": "2", "posted_at": None},
+             "call_date": "2026-12-01", "url": "u2", "message_id": "2", "posted_at": "2026-12-01T14:00:00Z"},
         ])
         scores = pd.DataFrame([
             {"source": "x", "message_id": "1", "score": 85, "entry": "100", "target": "110", "stop": "95", "direction_quote": "long"},
@@ -404,6 +404,7 @@ class ScorecardTests(unittest.TestCase):
         self.assertEqual(featured.loc[0, "plan"], "entry + target/stop")
         self.assertEqual(featured.loc[0, "rr_bucket"], "2-3")
         self.assertEqual(featured.loc[0, "confluence"], "+1 author")
+        self.assertEqual(featured.loc[1, "confluence"], "alone")  # the other call came an hour later
         sig = scorecard.signal_table(featured, 2, basis="raw")
         self.assertFalse(sig.empty)
         self.assertEqual(sig.attrs["overall_hit_rate"], 1.0)
@@ -456,7 +457,8 @@ class EdgeStoreTests(unittest.TestCase):
             self.assertEqual(out.loc["WIN", "pnl_pct"], 10.0)
             self.assertEqual(out.loc["WIN", "r_multiple"], 2.0)
             self.assertEqual(out.loc["LOSE", "outcome"], "Stopped out")
-            self.assertEqual(out.loc["LOSE", "r_multiple"], -1.0)
+            # The third bar opens at 94, below the 95 stop: the stop fills at that open, not at 95.
+            self.assertEqual(out.loc["LOSE", "r_multiple"], -1.2)
             self.assertEqual(out.loc["SHORT", "outcome"], "Target hit")
             self.assertEqual(out.loc["OPEN", "outcome"], "Open")
             self.assertEqual(out.loc["OPEN", "pnl_pct"], 6.0)

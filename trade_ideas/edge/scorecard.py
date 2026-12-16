@@ -97,18 +97,20 @@ def collect_calls(
     with closing(medallion.connect(path)) as db:
         medallion.init_schema(db)
         stocktwits_store.ensure_schema(db)
-        for author, ticker, sentiment, day, url, tweet_id, posted_at in db.execute(
-            "SELECT author, ticker, sentiment, market_date, url, tweet_id, posted_at FROM silver_tips "
-            "WHERE is_trading_tip=1 AND LOWER(sentiment) IN ('bullish','bearish') "
-            f"AND ticker IS NOT NULL AND market_date IS NOT NULL{bounds}",
+        # captured_at: when the app first saw the post (bronze scrape time / Stocktwits fetch time).
+        for author, ticker, sentiment, day, url, tweet_id, posted_at, captured_at in db.execute(
+            "SELECT s.author, s.ticker, s.sentiment, s.market_date, s.url, s.tweet_id, s.posted_at, b.scraped_at "
+            "FROM silver_tips s LEFT JOIN bronze_tweets b ON b.tweet_id = s.tweet_id "
+            "WHERE s.is_trading_tip=1 AND LOWER(s.sentiment) IN ('bullish','bearish') "
+            f"AND s.ticker IS NOT NULL AND s.market_date IS NOT NULL{bounds.replace('market_date', 's.market_date')}",
             params,
         ):
             symbol = setups.normalize_symbol(ticker)
             if symbol:
                 rows.append(("x", author, symbol, 1 if sentiment.lower() == "bullish" else -1, day, url,
-                             str(tweet_id), posted_at))
-        for username, symbols, sentiment, day, url, message_id, created_at in db.execute(
-            "SELECT username, symbols, sentiment, market_date, url, message_id, created_at FROM st_messages "
+                             str(tweet_id), posted_at, captured_at))
+        for username, symbols, sentiment, day, url, message_id, created_at, fetched_at in db.execute(
+            "SELECT username, symbols, sentiment, market_date, url, message_id, created_at, fetched_at FROM st_messages "
             f"WHERE LOWER(sentiment) IN ('bullish','bearish') AND symbols != '[]'{bounds}",
             params,
         ):
@@ -121,10 +123,10 @@ def collect_calls(
             symbol = setups.normalize_symbol(listed[0])
             if symbol:
                 rows.append(("stocktwits", username, symbol, 1 if sentiment.lower() == "bullish" else -1, day,
-                             url, str(message_id), created_at))
+                             url, str(message_id), created_at, fetched_at))
         if youtube:
-            rows += _youtube_calls(db, since, until)
-    frame = pd.DataFrame(rows, columns=CALL_COLUMNS)
+            rows += [(*row, None) for row in _youtube_calls(db, since, until)]
+    frame = pd.DataFrame(rows, columns=[*CALL_COLUMNS, "captured_at"])
     frame["market"] = frame["ticker"].map(markets.market_of)
     if frame.empty:
         return frame
@@ -154,9 +156,29 @@ def _youtube_calls(db, since: str | None, until: str | None) -> list[tuple]:
     return rows
 
 
-def backtest_calls(path: Path) -> pd.DataFrame:
-    """Calls prepared for backtesting: repeat calls clustered per the configured span."""
-    return collect_calls(path, cluster_days=int(settings.edge()["cluster_days"]))
+def backtest_calls(path: Path, *, fresh_hours: float | None = None) -> pd.DataFrame:
+    """Calls prepared for backtesting: repeat calls clustered per the configured span.
+
+    With `fresh_hours` (default: the edge setting fresh_capture_hours; 0 = off), only calls the app saw
+    within that many hours of the post count, so authors are scored on calls you could have acted on."""
+    cfg = settings.edge()
+    hours = float(cfg.get("fresh_capture_hours") or 0) if fresh_hours is None else float(fresh_hours)
+    calls = collect_calls(path)
+    if hours > 0:
+        calls = fresh_calls(calls, hours)
+    return _cluster(calls, int(cfg["cluster_days"]))
+
+
+def fresh_calls(calls: pd.DataFrame, hours: float) -> pd.DataFrame:
+    """Calls first seen by the app within `hours` of being posted (calls missing either time are dropped)."""
+    if "captured_at" not in calls:
+        return calls.iloc[0:0]
+    if calls.empty:
+        return calls
+    posted = pd.to_datetime(calls["posted_at"], utc=True, errors="coerce", format="mixed")
+    seen = pd.to_datetime(calls["captured_at"], utc=True, errors="coerce", format="mixed")
+    lag = (seen - posted).dt.total_seconds() / 3600
+    return calls[lag.notna() & (lag <= hours)].reset_index(drop=True)
 
 
 def _forward_returns(
@@ -497,7 +519,11 @@ def add_features(
     calls: pd.DataFrame, universe: pd.DataFrame, scores: pd.DataFrame, regimes: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Tag each call with signals known at call time: detail score, plan, R:R, confluence, velocity,
-    and the market regime from the close before the call (`regimes` from `regime.table`)."""
+    and the market regime from the close before the call (`regimes` from `regime.table`).
+
+    Agreement counts calls from the 3 days before and from earlier the same day. A same-day call
+    counts only when both posts have a time and the other one came first, so a call made later that
+    day (after this one was acted on) never makes this one look better."""
     out = calls.copy()
     if out.empty:
         for column in FEATURES:
@@ -525,28 +551,35 @@ def add_features(
     out["detail_score"], out["plan"], out["rr_bucket"] = detail, plan, rr_bucket
 
     # Grouped by market, so a SPY call agrees with an S&P 500 view from YouTube.
-    groups: dict[tuple[str, int], tuple[np.ndarray, list[str], list[str]]] = {}
+    groups: dict[tuple[str, int], tuple[np.ndarray, list[str], list[str], list[datetime | None]]] = {}
     base_groups: dict[str, np.ndarray] = {}
     if not universe.empty:
         universe = universe.assign(market=_markets(universe))
         ordinals = universe["call_date"].map(lambda d: date.fromisoformat(str(d)).toordinal())
         for (market, direction), idx in universe.groupby(["market", "direction"]).groups.items():
             order = np.argsort(ordinals.loc[idx].to_numpy())
+            posted = universe.loc[idx, "posted_at"] if "posted_at" in universe else pd.Series(None, index=idx)
             groups[(market, int(direction))] = (
                 ordinals.loc[idx].to_numpy()[order], universe.loc[idx, "author_key"].to_numpy()[order].tolist(),
                 universe.loc[idx, "source"].to_numpy()[order].tolist(),
+                [_moment(p) for p in posted.to_numpy()[order]],
             )
         for market, idx in universe.groupby("market").groups.items():
             base_groups[market] = np.sort(ordinals.loc[idx].to_numpy())
     confluence, sources, velocity = [], [], []
-    for market, direction, day, key, source in zip(_markets(out), out["direction"], out["call_date"],
-                                                   out["author_key"], out["source"]):
+    own_posted = out["posted_at"] if "posted_at" in out else pd.Series(None, index=out.index)
+    for market, direction, day, key, source, posted in zip(_markets(out), out["direction"], out["call_date"],
+                                                           out["author_key"], out["source"], own_posted):
         ordinal = date.fromisoformat(str(day)).toordinal()
-        dates, authors, origins = groups.get((market, int(direction)), (np.array([]), [], []))
-        lo, hi = np.searchsorted(dates, ordinal - 3), np.searchsorted(dates, ordinal, side="right")
-        others = {a for a in authors[lo:hi] if a != key}
+        dates, authors, origins, times = groups.get((market, int(direction)), (np.array([]), [], [], []))
+        lo, today = np.searchsorted(dates, ordinal - 3), np.searchsorted(dates, ordinal, side="left")
+        hi = np.searchsorted(dates, ordinal, side="right")
+        mine = _moment(posted)
+        prior = list(range(lo, today)) + [i for i in range(today, hi)
+                                          if mine is not None and times[i] is not None and times[i] < mine]
+        others = {authors[i] for i in prior if authors[i] != key}
         confluence.append("alone" if not others else "+1 author" if len(others) == 1 else "+2 or more")
-        elsewhere = {o for o in origins[lo:hi] if o != source}
+        elsewhere = {origins[i] for i in prior if origins[i] != source}
         sources.append("this source only" if not elsewhere else f"+{len(elsewhere)} source"
                        + ("s" if len(elsewhere) > 1 else ""))
         all_dates = base_groups.get(market, np.array([]))
@@ -556,6 +589,17 @@ def add_features(
         velocity.append("spike" if recent >= 3 and recent >= spike * max(expected, 0.5) else "normal")
     out["confluence"], out["sources"], out["velocity"] = confluence, sources, velocity
     return out
+
+
+def _moment(stamp: object) -> datetime | None:
+    """A post time as an aware UTC datetime, or None when missing or unreadable."""
+    if stamp is None or (not isinstance(stamp, str) and pd.isna(stamp)):
+        return None
+    try:
+        moment = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 def _markets(frame: pd.DataFrame) -> pd.Series:

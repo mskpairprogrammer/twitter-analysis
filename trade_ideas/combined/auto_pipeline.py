@@ -274,12 +274,13 @@ def run_gemini(path: Path, cfg: dict[str, Any], first: str, last: str, *, fresh:
     if not force and fresh == 0 and previous.status == "completed" and same_window and not previous.tickers:
         raise Skipped("no newly reviewed posts since the last ranking")
     try:
-        combined_rankings.consolidate(
-            path,
-            x_limit=int(cfg["gemini_x_limit"]), st_limit=int(cfg["gemini_st_limit"]),
-            combined_limit=int(cfg["gemini_combined_limit"]),
-            x_start=first, x_end=last, st_start=first, st_end=last,
-        )
+        with combined_rankings.ranking_lock(path, on_wait=lambda: _log("Waiting for a ranking started in the app…")):
+            combined_rankings.consolidate(
+                path,
+                x_limit=int(cfg["gemini_x_limit"]), st_limit=int(cfg["gemini_st_limit"]),
+                combined_limit=int(cfg["gemini_combined_limit"]),
+                x_start=first, x_end=last, st_start=first, st_end=last,
+            )
     except ValueError as error:  # no reviewed ideas in the window
         raise Skipped(str(error)) from error
     current = combined_rankings.latest(path)

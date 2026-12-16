@@ -18,11 +18,13 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 HEARTBEAT_S = 10
 STALE_S = 120  # no heartbeat for this long: the worker died (PC asleep, killed)
+CLAIM_STALE_S = 30  # a start's claim file older than this was left by a start that crashed
 MODULE = "trade_ideas.core.bg_jobs"
 
 # name -> "module:function"; imported only in the worker, so the app never loads the jobs' heavy modules.
@@ -80,6 +82,37 @@ def start(path: Path, name: str, args: dict[str, Any] | None = None, *,
     if name not in JOBS:
         raise KeyError(name)
     path = Path(path).resolve()
+    # Two clicks (or two reruns) can arrive together: a claim file created atomically makes the
+    # "is it running? then mark it running" step one at a time, so only one worker is spawned.
+    claim = _claim(path, name)
+    if claim is None:
+        return None
+    try:
+        return _start_claimed(path, name, args, spawn)
+    finally:
+        claim.unlink(missing_ok=True)
+
+
+def _claim(path: Path, name: str) -> Path | None:
+    """Create the start claim for job `name`; None when another start holds a fresh one."""
+    claim = status_file(path, name).with_suffix(".starting")
+    for _ in range(2):
+        try:
+            os.close(os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return claim
+        except FileExistsError:
+            try:
+                age = time.time() - claim.stat().st_mtime
+            except OSError:
+                continue  # it was just released: try once more
+            if age < CLAIM_STALE_S:
+                return None
+            claim.unlink(missing_ok=True)
+    return None
+
+
+def _start_claimed(path: Path, name: str, args: dict[str, Any] | None,
+                   spawn: Callable[[Path, str, str], None] | None) -> str | None:
     if status(path, name)["state"] == "running":
         return None
     job = uuid.uuid4().hex[:12]
@@ -93,6 +126,58 @@ def start(path: Path, name: str, args: dict[str, Any] | None = None, *,
                            "error": f"could not start it: {error}"})
         return None
     return job
+
+
+@contextmanager
+def exclusive(lock_path: Path, *, wait_s: float = 0, poll_s: float = 5,
+              on_wait: Callable[[], None] | None = None) -> Iterator[Path]:
+    """Hold an OS lock on `lock_path`, waiting up to `wait_s` seconds for another holder (in any process)
+    to finish. Raises RuntimeError if it is still held after that. The lock goes when the process ends."""
+    lock_path = Path(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    deadline = time.monotonic() + wait_s
+    waited = False
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    if handle.seek(0, 2) == 0:
+                        handle.write(b"0")
+                        handle.flush()
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("another run still holds it") from None
+                if not waited and on_wait is not None:
+                    on_wait()
+                waited = True
+                time.sleep(poll_s)
+        try:
+            yield lock_path
+        finally:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        handle.close()
 
 
 def _spawn(path: Path, name: str, job: str) -> None:

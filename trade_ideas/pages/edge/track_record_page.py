@@ -56,7 +56,8 @@ def main() -> None:
     st.markdown(
         "**Does a high rank predict a better outcome?** Every Gemini ranking records its whole candidate pool. "
         "Each idea is then scored the way you could have traded it: entered at the first 5-minute bar after "
-        f"the post (or the next daily price), with {float(CFG['slippage_bps']):g} bps slippage each way, "
+        "the post or the first ranking that showed it, whichever came later (or the next daily price), "
+        f"with {float(CFG['slippage_bps']):g} bps slippage each way, "
         "measured against SPY. If the top ranks don't beat a random reviewed idea, the ranking is noise."
     )
     intraday_version, tracked = _intraday_version(path)
@@ -123,14 +124,18 @@ def main() -> None:
     c3.metric("Ideas without a direction", f"{int((stocks['side'].isna()).sum()):,}")
 
     with st.expander("Every tracked idea"):
-        columns = ["group", "best_rank", "source", "ticker", "side", "entry_how", "entry_px", f"ret_{horizon}d",
-                   f"exc_{horizon}d", "plan_outcome", "plan_r", "evidence", "detail_score", "safety_flags",
+        columns = ["group", "best_rank", "source", "ticker", "side", "scored_from", "entry_how", "entry_px",
+                   f"ret_{horizon}d", f"exc_{horizon}d", f"post_exc_{horizon}d", "plan_outcome", "plan_r", "evidence", "detail_score", "safety_flags",
                    "author", "posted_at", "url"]
         shown = evaluated[[c for c in columns if c in evaluated.columns]]
         st.dataframe(
             _common.with_author_links(shown.sort_values("posted_at", ascending=False)),
             hide_index=True, width="stretch",
-            column_config={"author": _common.AUTHOR_LINK, "url": _common.POST_LINK},
+            column_config={"author": _common.AUTHOR_LINK, "url": _common.POST_LINK,
+                           f"post_exc_{horizon}d": st.column_config.NumberColumn(
+                               f"{horizon}d vs SPY from the post", format="%+.2f",
+                               help="The same idea scored from the post time. Ideas found later than they were "
+                                    "posted look better this way than you could really have traded them.")},
         )
 
 

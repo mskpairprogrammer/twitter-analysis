@@ -23,16 +23,19 @@ VERDICT_ICONS = {
 }
 
 
+FRESH_HOURS = float(CFG.get("fresh_capture_hours") or 0)
+
+
 @st.cache_data(ttl=120, show_spinner=False)
-def _calls(db_path: str, version: tuple) -> pd.DataFrame:
+def _calls(db_path: str, version: tuple, fresh_hours: float | None = None) -> pd.DataFrame:
     del version
-    return scorecard.backtest_calls(Path(db_path))
+    return scorecard.backtest_calls(Path(db_path), fresh_hours=fresh_hours)
 
 
 @st.cache_data(ttl=120, show_spinner=False)
-def _outcomes(db_path: str, version: tuple, horizons: tuple[int, ...]) -> pd.DataFrame:
+def _outcomes(db_path: str, version: tuple, horizons: tuple[int, ...], fresh_hours: float | None = None) -> pd.DataFrame:
     path = Path(db_path)
-    return scorecard.compute_outcomes(_calls(db_path, version), market_data.load_bars(path), list(horizons))
+    return scorecard.compute_outcomes(_calls(db_path, version, fresh_hours), market_data.load_bars(path), list(horizons))
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -115,6 +118,18 @@ def main() -> None:
 
     raw_card = scorecard.author_scorecard(outcomes, int(horizon), min_calls, basis=basis_choice)
     active_basis = raw_card.attrs.get("basis", basis_choice)
+    if FRESH_HOURS > 0:
+        # Scored only on calls seen within FRESH_HOURS of the post; show the all-calls record beside it.
+        everything = scorecard.author_scorecard(_outcomes(str_path, version, horizons, 0.0), int(horizon), min_calls,
+                                                basis=basis_choice)
+        beside = everything.set_index(["source", "author_key"])
+        keys = list(zip(raw_card["source"], raw_card["author_key"]))
+        raw_card = raw_card.assign(
+            all_avg_pct=[beside["avg_return_pct"].get(k) for k in keys],
+            all_scored=[beside["scored"].get(k) for k in keys],
+        )
+        st.caption(f"Scored only on calls the app saw within {FRESH_HOURS:g} hours of the post "
+                   "(**fresh_capture_hours**). The last two columns show each author's record on all calls.")
     if source != "All":
         raw_card = raw_card[raw_card["source"] == source]
 
@@ -164,6 +179,7 @@ def main() -> None:
                     [
                         "verdict", "tier", "source", "author", "scored", "calls", "hit_rate",
                         "avg_return_pct", "median_return_pct", "recent_avg_pct", "hit_low", "tickers",
+                        *(["all_avg_pct", "all_scored"] if FRESH_HOURS > 0 else []),
                     ]
                 ]
             ),
@@ -185,6 +201,8 @@ def main() -> None:
                     format="%.2f",
                 ),
                 "scored": st.column_config.NumberColumn("calls scored"),
+                "all_avg_pct": st.column_config.NumberColumn(f"avg {horizon}d % (all calls)", format="%+.2f"),
+                "all_scored": st.column_config.NumberColumn("all calls scored"),
             },
         )
 

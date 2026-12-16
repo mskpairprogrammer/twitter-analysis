@@ -125,6 +125,9 @@ return_cap_pct = 15.0           # one call's return is capped at +/- this % when
 min_detail_score = 40           # ideas below this setup-detail score are never sent to Gemini (detail is a gate, not the rank)
 oos_fraction = 0.3              # newest share of calls held back to check that a Signal-lab effect holds up
 oos_min_calls = 20              # calls a bucket needs in both halves before its effect counts
+oos_min_se = 2.0                # a Signal-lab effect counts only if it holds by this many standard errors on the newest calls
+max_feature_boost_pct = 1.0     # most the Signal-lab effects together can add to (or take from) an idea's evidence score, in %
+fresh_capture_hours = 0         # e.g. 6: score authors only on calls the app saw within this many hours of the post (0 = all calls)
 candidate_pool = 200            # reviewed ideas per source considered before picking the ones sent to Gemini
 auto_journal_top = 3            # top-ranked picks with full levels added to the Journal automatically (0 = off)
 
@@ -312,7 +315,7 @@ correlation_threshold = 0.7     # 60-day return correlation above this counts as
 enabled = true
 windows_toast = true            # pop-up on this PC
 min_rank = 10                   # only ideas ranked this high or better
-require_follow_author = true    # only authors whose measured record is positive
+require_follow_author = true    # only authors whose measured record beats the average call
 confluence = true               # also alert when X, Stocktwits and YouTube all lean the same way on a market
 confluence_days = 3             # ... over this many days (the Confluence page's window); repeats only if it flips or after this long
 taste_min = 0                   # e.g. 85: also alert on a taste match >= 85% with positive evidence, once taste is proven (0: off)
