@@ -7,6 +7,10 @@ Each trading day gets a label from daily closes (settings in `[regime]`):
   ``chop`` otherwise; ``unknown`` until there are `trend_ma` bars.
 * **Volatility** from the VIX close: ``calm`` below `vix_calm`, ``stressed`` above `vix_stressed`,
   ``normal`` in between, ``unknown`` without a VIX bar.
+* **VIX spike**: ``spike`` when the VIX close is `vix_spike_pct` % or more above its own
+  `vix_avg_days`-session average, ``normal`` otherwise, ``unknown`` until there are enough VIX bars.
+  Volatility tends to fall back toward its average after a jump, so a fear spike is tested on its
+  own in Signal lab, apart from how high the VIX is.
 
 A call made on day D uses the regime from the last close *before* D, so nothing it is tagged with
 was unknown when it was posted. A long in an up trend (or a short in a down trend) is ``with`` the
@@ -37,6 +41,8 @@ class Regime:
     index_close: float | None = None
     trend_ma: float | None = None
     vix: float | None = None
+    vix_avg: float | None = None
+    spike: str = "unknown"
 
     def summary(self) -> str:
         if self.as_of is None:
@@ -48,13 +54,16 @@ class Regime:
             parts.append(f"{side} its {cfg['trend_ma']}-day average")
         if self.vix is not None:
             parts.append(f"{cfg['volatility']} {self.vix:.1f} ({self.vol})")
+            if self.spike == "spike" and self.vix_avg:
+                parts.append(f"spike: {(self.vix / self.vix_avg - 1) * 100:.0f}% above its "
+                             f"{cfg['vix_avg_days']}-day average")
         return " · ".join(parts) + f" · as of the {self.as_of} close"
 
 
 def table(bars: pd.DataFrame) -> pd.DataFrame:
-    """One row per index trading day: bar_date, trend, vol, close, trend MA and VIX close."""
+    """One row per index trading day: bar_date, trend, vol, close, trend MA, VIX close, its average and spike."""
     cfg = settings.regime()
-    cols = ["bar_date", "trend", "vol", "index_close", "trend_ma", "vix"]
+    cols = ["bar_date", "trend", "vol", "index_close", "trend_ma", "vix", "vix_avg", "spike"]
     index = str(cfg["index"]).upper()
     if bars is None or bars.empty:
         return pd.DataFrame(columns=cols)
@@ -71,8 +80,14 @@ def table(bars: pd.DataFrame) -> pd.DataFrame:
     out = pd.DataFrame({"bar_date": idx["bar_date"].astype(str).to_numpy(), "trend": trend,
                         "index_close": close.to_numpy(), "trend_ma": long_ma.to_numpy()})
     vix = bars[bars["symbol"] == str(cfg["volatility"]).upper()][["bar_date", "close"]]
-    vix = vix.assign(bar_date=vix["bar_date"].astype(str)).rename(columns={"close": "vix"})
+    vix = vix.assign(bar_date=vix["bar_date"].astype(str)).rename(columns={"close": "vix"}).sort_values("bar_date")
+    window = int(cfg["vix_avg_days"])
+    # The average of the sessions *before* each close, so a spike day doesn't raise its own bar.
+    vix["vix_avg"] = vix["vix"].astype(float).shift(1).rolling(window, min_periods=window).mean()
     out = out.merge(vix, on="bar_date", how="left")
+    jump = out["vix"] / out["vix_avg"] - 1
+    out["spike"] = np.where(out["vix"].isna() | out["vix_avg"].isna(), "unknown",
+                            np.where((jump * 100).round(6) >= float(cfg["vix_spike_pct"]), "spike", "normal"))
     calm, stressed = float(cfg["vix_calm"]), float(cfg["vix_stressed"])
     out["vol"] = np.where(out["vix"].isna(), "unknown",
                           np.where(out["vix"] < calm, "calm", np.where(out["vix"] > stressed, "stressed", "normal")))
@@ -93,7 +108,8 @@ def as_of(regimes: pd.DataFrame, day: str) -> Regime:
         return None if value is None or pd.isna(value) else float(value)
 
     return Regime(str(row["bar_date"]), str(row["trend"]), str(row["vol"]),
-                  number(row["index_close"]), number(row["trend_ma"]), number(row["vix"]))
+                  number(row["index_close"]), number(row["trend_ma"]), number(row["vix"]),
+                  number(row.get("vix_avg")), str(row.get("spike", "unknown")))
 
 
 def alignment(trend: str, direction: int) -> str:
@@ -111,6 +127,11 @@ def tag(regimes: pd.DataFrame, days, directions) -> tuple[list[str], list[str]]:
         with_market.append(alignment(state.trend, int(direction or 0)))
         vol.append(state.vol)
     return with_market, vol
+
+
+def spike_tag(regimes: pd.DataFrame, days) -> list[str]:
+    """Per call: ``spike`` / ``normal`` / ``unknown`` from the VIX close before the call's day."""
+    return [as_of(regimes, str(day)).spike for day in days]
 
 
 def load(path: Path) -> pd.DataFrame:

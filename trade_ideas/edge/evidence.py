@@ -45,6 +45,7 @@ class Evidence:
     verdicts: dict[tuple[str, str], str] = field(default_factory=dict)
     notes: dict[tuple[str, str], str] = field(default_factory=dict)
     regimes: pd.DataFrame = field(default_factory=pd.DataFrame)  # regime.table: one row per index trading day
+    vols: pd.DataFrame = field(default_factory=pd.DataFrame)  # vol.table: daily option snapshots per ticker
 
     @property
     def available(self) -> bool:
@@ -99,6 +100,16 @@ def walk_forward(outcomes: pd.DataFrame, column: str, *, oos_fraction: float, mi
     return pd.DataFrame(rows, columns=cols + ["key"])
 
 
+def _vols(path: Path) -> pd.DataFrame:
+    """Saved option snapshots, or an empty frame (calls are then tagged ``n/a``)."""
+    try:
+        from trade_ideas.edge import vol
+
+        return vol.table(path)
+    except Exception:  # noqa: BLE001 - option data is optional
+        return pd.DataFrame()
+
+
 def build(path: Path, *, bars: pd.DataFrame | None = None, calls: pd.DataFrame | None = None) -> Evidence:
     """Measure author records and out-of-sample signal effects from cached prices (never raises)."""
     cfg = settings.edge()
@@ -112,8 +123,9 @@ def build(path: Path, *, bars: pd.DataFrame | None = None, calls: pd.DataFrame |
         universe = scorecard.collect_calls(path, youtube=True)
         scores = scorecard.collect_scores(path)
         regimes = regime.table(bars)
+        vols = _vols(path)
         outcomes = scorecard.compute_outcomes(calls, bars)
-        outcomes = scorecard.add_features(outcomes, universe, scores, regimes)
+        outcomes = scorecard.add_features(outcomes, universe, scores, regimes, vols)
     except Exception:  # noqa: BLE001 - evidence is enrichment; a failure falls back to detail ranking
         return Evidence(horizon=horizon)
     column, label = scorecard.pick_basis(outcomes, horizon)
@@ -123,7 +135,7 @@ def build(path: Path, *, bars: pd.DataFrame | None = None, calls: pd.DataFrame |
         outcomes[column] = outcomes[column].clip(-cap, cap)
     scored = outcomes[outcomes[column].notna()] if column in outcomes else outcomes.iloc[0:0]
     if scored.empty:
-        return Evidence(horizon=horizon, basis=label, universe=universe, scores=scores, regimes=regimes)
+        return Evidence(horizon=horizon, basis=label, universe=universe, scores=scores, regimes=regimes, vols=vols)
     global_mean = float(scored[column].mean())
     authors = {}
     for (source, key), group in scored.groupby(["source", "author_key"]):
@@ -137,7 +149,7 @@ def build(path: Path, *, bars: pd.DataFrame | None = None, calls: pd.DataFrame |
     card = scorecard.author_scorecard(outcomes)
     verdicts = scorecard.verdict_map(card)
     notes = {(r.source, r.author_key): n for r in card.itertuples(index=False) if (n := scorecard.author_note(r))}
-    return Evidence(horizon, label, global_mean, authors, effects, oos, universe, scores, verdicts, notes, regimes)
+    return Evidence(horizon, label, global_mean, authors, effects, oos, universe, scores, verdicts, notes, regimes, vols)
 
 
 def _dates(frame: pd.DataFrame) -> list[str]:
@@ -182,7 +194,7 @@ def score(ev: Evidence, ideas: pd.DataFrame) -> pd.DataFrame:
         # with no post time is scored as of now, so every call already stored counts.
         "posted_at": _post_times(out),
     })
-    features = scorecard.add_features(calls, ev.universe, ev.scores, ev.regimes) if ev.effects else calls
+    features = scorecard.add_features(calls, ev.universe, ev.scores, ev.regimes, ev.vols) if ev.effects else calls
     # The validated effects are measured one at a time and overlap, so their sum is capped.
     cap = float(settings.edge()["max_feature_boost_pct"])
     evidence, notes, verdicts = [], [], []
