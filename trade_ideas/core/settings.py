@@ -387,6 +387,10 @@ YOUTUBE_DEFAULTS: dict[str, Any] = {
     "align_min_channels": 2,
     "align_agreement": 0.66,
     "sync_window": [],
+    "liked_in_good_picks_days": 30,
+    "markets_channels_only": True,
+    "recheck_other_days": 14,
+    "channel_classify_per_run": 150,
 }
 
 

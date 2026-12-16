@@ -383,3 +383,13 @@ def minutes_until_due(path: Path, *, market_open: bool, now: datetime | None = N
         return 0.0
     age = ((now or datetime.now(timezone.utc)) - datetime.fromisoformat(last[0])).total_seconds() / 60
     return max(0.0, interval - age)
+
+
+def job(path: Path, args: dict[str, Any], log: Callable[[str], None]) -> tuple[str, str]:
+    """🔄 Refresh now as a background job (see trade_ideas.core.bg_jobs)."""
+    log("Reading Stocktwits and your data, then writing the brief…")
+    try:
+        make(path, trigger="manual")
+    except Exception as error:  # noqa: BLE001 - shown on the page
+        return "error", f"Couldn't write a brief: {error}"
+    return "success", "New brief written."

@@ -18,7 +18,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import pandas as pd
 from pydantic import BaseModel
@@ -1092,3 +1092,16 @@ def chat_reply(
     context = build_chat_context(ideas_frame, sentiment_summary, prices, referenced_posts=referenced)
     chat = GeminiChat(resolved_model, client=client)
     return chat.reply(context, history or [], message, images=images, use_web_tools=use_web_tools), resolved_model
+
+
+def job(path: Path, args: dict[str, Any], log: Callable[[str], None]) -> tuple[str, str]:
+    """Consolidate with Gemini as a background job (see trade_ideas.core.bg_jobs); `args` are consolidate's."""
+    log("Asking Gemini to consolidate the top ideas…")
+    options = dict(args)
+    if options.get("tickers"):
+        options["tickers"] = tuple(options["tickers"])
+    try:
+        consolidate(path, **options)
+    except (ValueError, RuntimeError) as error:
+        return "error", f"Consolidation failed: {error}"
+    return "success", "Consolidated: the new ranking is below."

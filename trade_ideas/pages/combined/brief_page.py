@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from trade_ideas.ui import bg_ui
 from trade_ideas.combined import market_brief
 from trade_ideas.core import analytics
 from trade_ideas.core import medallion
@@ -77,14 +78,8 @@ def idea_card(idea: dict, row: dict | None) -> None:
 def refresh_button(path: Path, slot) -> None:
     if slot.button("🔄 Refresh now", type="primary", key="brief_refresh", width="stretch",
                    help="Fetch Stocktwits trending, your watchlist and sentiment, then have Gemini write a new "
-                        "brief (about a minute)."):
-        with st.spinner("Reading Stocktwits and your data, then writing the brief…"):
-            try:
-                market_brief.make(path, trigger="manual")
-                st.session_state[FLASH] = ("success", "New brief written.")
-            except Exception as error:  # noqa: BLE001 - shown on the page
-                st.session_state[FLASH] = ("error", f"Couldn't write a brief: {error}")
-        st.rerun()
+                        "brief (about a minute).", disabled=bg_ui.running(path, "market_brief")):
+        bg_ui.start(path, "market_brief")
 
 
 def tables(snapshot: dict) -> None:
@@ -121,6 +116,7 @@ def main() -> None:
     refresh_button(path, slot)
     if note := st.session_state.pop(FLASH, None):
         getattr(st, note[0])(note[1])
+    bg_ui.show(path, "market_brief", "Reading Stocktwits and your data, then writing the brief…")
 
     past = market_brief.history(path)
     choices = [b for b in past if b["status"] == "ok"]

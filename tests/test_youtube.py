@@ -19,6 +19,7 @@ from trade_ideas.youtube import yt_client
 from trade_ideas.youtube import yt_store
 from trade_ideas.youtube import yt_summary
 from trade_ideas.youtube import yt_taste
+from trade_ideas.core import bg_jobs
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime.now(timezone.utc)
@@ -184,9 +185,106 @@ class SyncAndModelTests(YouTubeDb):
         with closing(medallion.connect(self.path)) as db:
             yt_store.ensure_schema(db)
             yt_store.sync_subscriptions(db, "main", get)
-            new, problems = yt_store.sync_uploads(db, get, feed=flaky, workers=3)
+            new, problems = yt_store.sync_uploads(db, get, feed=flaky, workers=3, pause=lambda _s: None)
         self.assertEqual((new, problems), (3, ["feed c-Chef: ConnectionError"]))
         self.assertGreater(len(threads), 1)
+
+    def test_dropped_feeds_get_a_second_quiet_pass(self):
+        get, feed, _ask = self.world()
+        tries: dict[str, int] = {}
+        pauses = []
+
+        def flaky_once(channel):
+            tries[channel] = tries.get(channel, 0) + 1
+            if tries[channel] == 1:
+                raise ConnectionError("forcibly closed by the remote host")
+            return feed(channel)
+
+        with closing(medallion.connect(self.path)) as db:
+            yt_store.ensure_schema(db)
+            yt_store.sync_subscriptions(db, "main", get)
+            new, problems = yt_store.sync_uploads(db, get, feed=flaky_once, workers=3, pause=pauses.append)
+        self.assertEqual((new, problems), (14, []))  # every channel, none left behind
+        self.assertEqual(pauses, [yt_store.FEED_RETRY_PAUSE_S])
+
+    def test_api_calls_retry_a_dropped_connection(self):
+        class Answer:
+            status_code = 200
+
+            def json(self):
+                return {"items": []}
+
+        calls = []
+
+        def get(*_a, **_k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise yt_client.requests.ConnectionError("10054 forcibly closed")
+            if len(calls) == 2:
+                busy = Answer()
+                busy.status_code = 503
+                return busy
+            return Answer()
+
+        creds = type("C", (), {"token": "t"})()
+        with patch.object(yt_client, "_credentials", return_value=creds), \
+                patch.object(yt_client.requests, "get", side_effect=get), \
+                patch("time.sleep"):
+            self.assertEqual(yt_client.api_get("videos", {}, account="main"), {"items": []})
+        self.assertEqual(len(calls), 3)
+
+        with patch.object(yt_client, "_credentials", return_value=creds), \
+                patch.object(yt_client.requests, "get", side_effect=yt_client.requests.ConnectionError("down")), \
+                patch("time.sleep"):
+            with self.assertRaises(yt_client.requests.ConnectionError):
+                yt_client.api_get("videos", {}, account="main")
+
+    def test_channels_not_about_markets_are_skipped_but_rechecked(self):
+        get, feed, ask = self.world()
+        read = []
+
+        def counting(channel):
+            read.append(channel)
+            return feed(channel)
+
+        yt_store.sync(self.path, getters={"main": get}, feed=counting, ask=ask)
+        self.assertEqual(sorted(read), ["c-Chef", "c-Macro", "c-Trader Joe"])
+        with closing(medallion.connect(self.path)) as db:
+            topics = dict(db.execute("SELECT channel_id, is_markets FROM yt_channel_topic"))
+            self.assertEqual((topics["c-Chef"], topics["c-Trader Joe"]), (0, 1))  # 11 pasta tags: off-topic
+            self.assertEqual(yt_store.channels_to_check(db), (["c-Macro", "c-Trader Joe"], 1))
+            later = datetime.now(timezone.utc) + timedelta(days=15)
+            self.assertEqual(len(yt_store.channels_to_check(db, now=later)[0]), 3)  # rechecked after 14 days
+            self.overrides = {"favorite_channels": ["C-Chef"]}  # the channel's name, any case
+            self.assertEqual(yt_store.channels_to_check(db)[1], 0)  # favorites are always read
+            self.overrides = {"markets_channels_only": False}
+            self.assertEqual(yt_store.channels_to_check(db)[1], 0)
+            self.overrides = {}
+        read.clear()
+        yt_store.sync(self.path, getters={"main": get}, feed=counting, ask=ask)
+        self.assertEqual(sorted(read), ["c-Macro", "c-Trader Joe"])
+
+    def test_untagged_channels_are_judged_from_their_titles(self):
+        with closing(medallion.connect(self.path)) as db:
+            yt_store.ensure_schema(db)
+            db.executemany("INSERT INTO yt_channels(channel_id, account, title, subscribed) VALUES (?, 'main', ?, 1)",
+                           [("c-Old", "Old Trader"), ("c-Game", "Gamer"), ("c-Empty", "Empty")])
+            yt_store.save_videos(db, [
+                {"video_id": "o1", "channel_id": "c-Old", "channel_title": "Old Trader", "title": "Iron condor on SPX",
+                 "published_at": "2026-01-01T00:00:00Z"},
+                {"video_id": "g1", "channel_id": "c-Game", "channel_title": "Gamer", "title": "Speedrun pasta world",
+                 "published_at": "2026-01-01T00:00:00Z"}])
+            seen = []
+
+            def ask(_model, text):
+                seen.append(text)
+                return "pasta" not in text.lower()
+
+            self.assertEqual(yt_store.judge_channels(db, ask=ask, model="m"), (2, 0))
+            self.assertEqual(dict(db.execute("SELECT channel_id, is_markets FROM yt_channel_topic")),
+                             {"c-Old": 1, "c-Game": 0})  # c-Empty has no titles yet: read until it has some
+            self.assertIn("- Iron condor on SPX", "\n".join(seen))
+            self.assertEqual(yt_store.judge_channels(db, ask=ask, model="m"), (0, 0))  # judged once
 
     def test_likes_and_subscriptions_from_several_accounts_are_pooled(self):
         get, feed, ask = self.world()
@@ -242,6 +340,39 @@ class SyncAndModelTests(YouTubeDb):
         self.assertTrue(yt_taste.needs_training(self.path))
         self.overrides = {}
         self.assertEqual([p["video_id"] for p in yt_taste.suggestions(self.path)], ["t-new"])
+
+    def test_good_picks_include_recent_youtube_likes(self):
+        base_get, feed, ask = self.world()  # the 8 likes were published 53-60 days ago
+
+        def get(endpoint, params):  # plus a liked cat Short and a liked pasta video
+            if params.get("myRating") == "like":
+                return {"items": base_get(endpoint, params)["items"] + [
+                    item("cat", "how to find peace #cat #shorts", "Cats", days=1, duration="PT16S"),
+                    item("pasta", "Pasta dinner recipe for the family", "Chef", days=2)]}
+            return base_get(endpoint, params)
+
+        yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)
+        yt_taste.mark(self.path, "t-new", "liked")
+        self.assertEqual([p["video_id"] for p in yt_taste.good_picks(self.path)], ["t-new"])  # likes too old
+        with closing(medallion.connect(self.path)) as db:  # the recent liked video was tagged, the Short skipped
+            self.assertEqual(dict(db.execute("SELECT video_id, is_markets FROM yt_markets "
+                                             "WHERE video_id IN ('cat', 'pasta')")), {"pasta": 0})
+        self.overrides = {"liked_in_good_picks_days": 90}
+        yt_store.sync(self.path, getters={"main": get}, feed=feed, ask=ask)  # tags the older likes too
+        self.overrides = {}
+        yt_taste.mark(self.path, "like7", "liked")
+        yt_taste.mark(self.path, "like6", "dismiss")
+        picks = {p["video_id"]: p for p in yt_taste.good_picks(self.path, days=90)}
+        self.assertEqual(set(picks), {"t-new", "like7", *(f"like{i}" for i in range(6))})  # 👎 beats the like
+        self.overrides = {"markets_only": False}
+        self.assertIn("pasta", {p["video_id"] for p in yt_taste.good_picks(self.path, days=90)})
+        self.assertNotIn("cat", {p["video_id"] for p in yt_taste.good_picks(self.path, days=90)})  # Shorts never
+        self.overrides = {}
+        self.assertTrue(picks["like7"]["youtube_like"])  # marked here and liked on YouTube
+        self.assertNotIn("marked_here", picks["like7"])
+        self.assertIs(picks["like0"]["marked_here"], False)
+        self.assertNotIn("youtube_like", picks["t-new"])
+        self.assertEqual(len(yt_taste.good_picks(self.path, days=0)), 2)
 
     def test_favorite_channels_skip_the_topic_filter_and_come_first(self):
         get, feed, ask = self.world()
@@ -514,14 +645,29 @@ class PageTests(YouTubeDb):
                 order.append("feed")
                 return real_marked(*args, **kwargs)
 
+            def spawn(path, name, job):  # the background worker, run in place
+                bg_jobs.run(path, name, job)
+
             with patch.object(yt_store, "sync", side_effect=fake_sync), \
-                    patch.object(yt_taste, "marked", side_effect=marked):
+                    patch.object(yt_taste, "marked", side_effect=marked), \
+                    patch.object(bg_jobs, "_spawn", side_effect=spawn):
                 at.button(key="yt_sync").click().run(timeout=30)
             self.assertEqual(len(at.exception), 0, at.exception)
             self.assertEqual(order.count("sync"), 1)
             self.assertLess(order.index("feed"), order.index("sync"))
             self.assertTrue(any("Synced: 0 new likes, 0 new uploads" in m.value for m in at.success))
             self.assertTrue(any("SPX options order flow today" in m.value for m in at.tabs[0].markdown))
+            # A sync the page didn't start (the pipeline's): a note while it runs, a refresh when it ends.
+            with yt_store.sync_lock(self.path):
+                at.run(timeout=30)
+                self.assertTrue(any("A YouTube sync is running in the background" in m.value for m in at.info))
+                with closing(medallion.connect(self.path)) as db:
+                    db.execute("INSERT INTO yt_syncs(at, status, new_likes, new_uploads, detail) "
+                               "VALUES ('2026-12-15T00:00:00+00:00', 'ok', 0, 0, 'pipeline')")
+                    db.commit()
+            at.run(timeout=30)
+            self.assertTrue(any("pipeline" in c.value for c in at.caption))  # the new "Last sync" line
+            self.assertFalse(any("A YouTube sync is running" in m.value for m in at.info))
 
 
 if __name__ == "__main__":
