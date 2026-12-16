@@ -1101,7 +1101,20 @@ def job(path: Path, args: dict[str, Any], log: Callable[[str], None]) -> tuple[s
     if options.get("tickers"):
         options["tickers"] = tuple(options["tickers"])
     try:
-        consolidate(path, **options)
+        with ranking_lock(path, on_wait=lambda: log("A pipeline run is ranking right now; waiting for it to finish…")):
+            consolidate(path, **options)
     except (ValueError, RuntimeError) as error:
         return "error", f"Consolidation failed: {error}"
     return "success", "Consolidated: the new ranking is below."
+
+
+RANKING_WAIT_S = 30 * 60
+
+
+def ranking_lock(path: Path, *, on_wait: Callable[[], None] | None = None, wait_s: float = RANKING_WAIT_S):
+    """One Gemini ranking at a time per database: the app's Consolidate button and the pipeline both take
+    this, so two rankings never write the same tables at once. Waits up to `wait_s` for the other one."""
+    from trade_ideas.core import bg_jobs
+
+    path = Path(path).resolve()
+    return bg_jobs.exclusive(path.with_name(f"{path.name}.ranking.lock"), wait_s=wait_s, on_wait=on_wait)

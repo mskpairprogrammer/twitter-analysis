@@ -269,6 +269,9 @@ def edge() -> dict[str, Any]:
         "min_detail_score": 40,
         "oos_fraction": 0.3,
         "oos_min_calls": 20,
+        "oos_min_se": 2.0,
+        "max_feature_boost_pct": 1.0,
+        "fresh_capture_hours": 0,
         "candidate_pool": 200,
         "auto_journal_top": 3,
     }

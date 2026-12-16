@@ -78,9 +78,11 @@ def asset_type(*texts: object) -> str:
 
 
 def record_job(path: Path, job_id: str, pool: list[dict[str, Any]], *, sent: set[tuple[str, str]],
-               ranks: dict[tuple[str, str], int]) -> int:
-    """Store one consolidation's candidate pool. Each pool item needs source, message_id and the idea fields."""
-    now = medallion.utc_now()
+               ranks: dict[tuple[str, str], int], recorded_at: str | None = None) -> int:
+    """Store one consolidation's candidate pool. Each pool item needs source, message_id and the idea fields.
+
+    `recorded_at` is when the ranking was made (default now); the track record scores ideas from then."""
+    now = recorded_at or medallion.utc_now()
     rows = []
     for idea in pool:
         key = (idea["source"], str(idea["message_id"]))
@@ -109,14 +111,22 @@ def candidates(path: Path) -> pd.DataFrame:
     """One row per idea: its best treatment across every ranking it appeared in."""
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
+        # When the idea was first ranked: the ranking job's own time (imported past rankings keep their
+        # date), else the time the row was recorded.
+        has_jobs = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='combined_ranking_jobs'"
+        ).fetchone()
+        ranked = "COALESCE(MIN(j.created_at), MIN(c.recorded_at))" if has_jobs else "MIN(c.recorded_at)"
+        join = "LEFT JOIN combined_ranking_jobs j ON j.job_id = c.job_id " if has_jobs else ""
         frame = pd.read_sql_query(
-            "SELECT source, message_id, MAX(ticker) AS ticker, MAX(side) AS side, MAX(entry) AS entry, "
-            "MAX(target) AS target, MAX(stop) AS stop, MAX(detail_score) AS detail_score, "
-            "MAX(evidence) AS evidence, MAX(safety_flags) AS safety_flags, MAX(author) AS author, MAX(url) AS url, "
-            "MAX(posted_at) AS posted_at, MAX(market_date) AS market_date, MAX(asset_type) AS asset_type, "
-            "MAX(sent) AS sent, MIN(picked_rank) AS best_rank, COUNT(DISTINCT job_id) AS rankings, "
-            "MIN(recorded_at) AS first_recorded "
-            "FROM idea_candidates GROUP BY source, message_id",
+            "SELECT c.source AS source, c.message_id AS message_id, MAX(c.ticker) AS ticker, MAX(c.side) AS side, "
+            "MAX(c.entry) AS entry, MAX(c.target) AS target, MAX(c.stop) AS stop, "
+            "MAX(c.detail_score) AS detail_score, MAX(c.evidence) AS evidence, MAX(c.safety_flags) AS safety_flags, "
+            "MAX(c.author) AS author, MAX(c.url) AS url, MAX(c.posted_at) AS posted_at, "
+            "MAX(c.market_date) AS market_date, MAX(c.asset_type) AS asset_type, MAX(c.sent) AS sent, "
+            "MIN(c.picked_rank) AS best_rank, COUNT(DISTINCT c.job_id) AS rankings, "
+            f"MIN(c.recorded_at) AS first_recorded, {ranked} AS first_ranked "
+            f"FROM idea_candidates c {join}GROUP BY c.source, c.message_id",
             db,
         )
     frame["group"] = [group_of(r, s) for r, s in zip(frame["best_rank"], frame["sent"])]
@@ -186,29 +196,33 @@ def forward_return(daily: pd.DataFrame, entry_px: float, entry_day: str, how: st
 def replay(daily: pd.DataFrame | None, intraday: pd.DataFrame | None, side: str, entry: float,
            target: float | None, stop: float | None, posted_at: object, call_date: str,
            *, fill_days: int, hold_days: int, slip: float) -> dict[str, Any]:
-    """Replay a stated plan on 5-minute bars after the post, then daily bars. Stop wins a same-bar tie."""
+    """Replay a stated plan on 5-minute bars after the post, then daily bars. Stop wins a same-bar tie.
+
+    On the bar that fills the entry only the stop counts (the bar can't show whether the target came
+    before the fill). A stop that the price gaps through exits at that bar's open (see setups.stop_exit)."""
     moment = _utc(posted_at)
-    bars: list[tuple[str, float, float, float]] = []
+    bars: list[tuple[str, float | None, float, float, float]] = []
     last_intraday_day = ""
     if intraday is not None and not intraday.empty and moment is not None:
         after = intraday[intraday["ts"] > moment.isoformat(timespec="minutes")]
         for r in after.itertuples(index=False):
             if pd.notna(r.high) and pd.notna(r.low):
                 day = _ny_day(r.ts)
-                bars.append((day, float(r.high), float(r.low), float(r.close)))
+                bars.append((day, _num(getattr(r, "open", None)), float(r.high), float(r.low), float(r.close)))
                 last_intraday_day = max(last_intraday_day, day)
     start_day = scorecard.entry_timing(posted_at, call_date)[0]
     if daily is not None and not daily.empty:
         for r in daily.itertuples(index=False):
             if r.bar_date >= start_day and r.bar_date > last_intraday_day and pd.notna(r.high) and pd.notna(r.low):
-                bars.append((r.bar_date, float(r.high), float(r.low), float(r.close)))
+                bars.append((r.bar_date, _num(getattr(r, "open", None)), float(r.high), float(r.low), float(r.close)))
     if not bars:
         return {"plan_outcome": "No data"}
     sign = 1 if side == "long" else -1
     fill_px = entry * (1 + sign * slip)
     days_seen: list[str] = []
     filled_on: int | None = None
-    for day, high, low, close in bars:
+    fill_bar: int | None = None
+    for position, (day, bar_open, high, low, close) in enumerate(bars):
         if not days_seen or days_seen[-1] != day:
             days_seen.append(day)
         index = len(days_seen) - 1
@@ -217,10 +231,12 @@ def replay(daily: pd.DataFrame | None, intraday: pd.DataFrame | None, side: str,
                 return {"plan_outcome": "Not triggered"}
             if not low <= entry <= high:
                 continue
-            filled_on = index
+            filled_on, fill_bar = index, position
+        after_fill = position > fill_bar
         stop_hit = stop is not None and (low <= stop if sign > 0 else high >= stop)
-        target_hit = target is not None and (high >= target if sign > 0 else low <= target)
-        exit_px = stop if stop_hit else target if target_hit else None
+        target_hit = after_fill and target is not None and (high >= target if sign > 0 else low <= target)
+        exit_px = (setups.stop_exit(sign, stop, bar_open, after_fill) if stop_hit
+                   else target if target_hit else None)
         outcome = "Stopped out" if stop_hit else "Target hit" if target_hit else None
         if exit_px is None and index - filled_on >= hold_days:
             exit_px, outcome = close, "Timed out"
@@ -231,6 +247,43 @@ def replay(daily: pd.DataFrame | None, intraday: pd.DataFrame | None, side: str,
             return {"plan_outcome": outcome, "plan_pnl_pct": round(pnl, 2),
                     "plan_r": round(pnl / risk, 2) if risk else None}
     return {"plan_outcome": "Open" if filled_on is not None else "Not triggered (so far)"}
+
+
+def ranked_start(posted_at: object, first_ranked: object) -> object:
+    """The later of the post time and the first ranking time (the post time when either is missing)."""
+    post, ranked = _utc(posted_at), _utc(first_ranked)
+    if post is None or ranked is None or ranked <= post:
+        return posted_at
+    return ranked.isoformat(timespec="seconds")
+
+
+def _returns(sym_daily: pd.DataFrame | None, sym_intra: pd.DataFrame | None, b_daily: pd.DataFrame | None,
+             b_intra: pd.DataFrame | None, have_bench: bool, start_at: object, call_date: str, sign: int,
+             slip: float, horizons: list[int]) -> dict[str, Any]:
+    """Entry price and forward / excess returns for one idea entered at `start_at`."""
+    out: dict[str, Any] = {"entry_px": None}
+    price, day, how, _ = honest_entry(sym_daily, sym_intra, start_at, call_date)
+    out["entry_how"] = how
+    if price is None or day is None:
+        return out
+    out["entry_px"] = round(price * (1 + sign * slip), 4)
+    b_price, b_day, b_how, _ = honest_entry(b_daily, b_intra, start_at, call_date)
+    for horizon in horizons:
+        move = forward_return(sym_daily, price, day, how, horizon) if sym_daily is not None else None
+        if move is None:
+            continue
+        # Slippage on both sides, against the trade.
+        ret = ((1 + move / 100) * (1 - sign * slip) / (1 + sign * slip) - 1) * 100 * sign
+        out[f"ret_{horizon}d"] = round(ret, 3)
+        if b_price is not None and b_day is not None and have_bench:
+            b_move = forward_return(b_daily, b_price, b_day, b_how, horizon)
+            if b_move is not None:
+                out[f"exc_{horizon}d"] = round(ret - b_move * sign, 3)
+    return out
+
+
+def _num(value: object) -> float | None:
+    return None if value is None or pd.isna(value) else float(value)
 
 
 def evaluate(path: Path, frame: pd.DataFrame | None = None, *, horizons: list[int] | None = None,
@@ -258,29 +311,26 @@ def evaluate(path: Path, frame: pd.DataFrame | None = None, *, horizons: list[in
         sign = 1 if idea.side == "long" else -1
         call_date = str(idea.market_date or str(idea.posted_at or "")[:10])
         sym_daily, sym_intra = d_by.get(idea.ticker), i_by.get(idea.ticker)
-        price, day, how, _ = honest_entry(sym_daily, sym_intra, idea.posted_at, call_date)
-        row["entry_how"] = how
-        if price is None or day is None:
+        # Score from when you could first have acted on the ranking: the later of the post and the
+        # first ranking that showed it. The post-time numbers are kept beside it (post_* columns).
+        start_at = ranked_start(idea.posted_at, getattr(idea, "first_ranked", None))
+        row["scored_from"] = "post" if start_at == idea.posted_at else "ranking"
+        row.update(_returns(sym_daily, sym_intra, d_by.get(bench), i_by.get(bench), bench in d_by,
+                            start_at, call_date, sign, slip, horizons))
+        if start_at != idea.posted_at:
+            post = _returns(sym_daily, sym_intra, d_by.get(bench), i_by.get(bench), bench in d_by,
+                            idea.posted_at, call_date, sign, slip, horizons)
+            row.update({f"post_{k}": v for k, v in post.items() if k != "entry_how"})
+        else:
+            row.update({f"post_{k}": v for k, v in row.items() if k.startswith(("ret_", "exc_")) or k == "entry_px"})
+        if row["entry_px"] is None:
             rows.append(row)
             continue
-        row["entry_px"] = round(price * (1 + sign * slip), 4)
-        b_price, b_day, b_how, _ = honest_entry(d_by.get(bench), i_by.get(bench), idea.posted_at, call_date)
-        for horizon in horizons:
-            move = forward_return(sym_daily, price, day, how, horizon) if sym_daily is not None else None
-            if move is None:
-                continue
-            # Slippage on both sides, against the trade.
-            ret = ((1 + move / 100) * (1 - sign * slip) / (1 + sign * slip) - 1) * 100 * sign
-            row[f"ret_{horizon}d"] = round(ret, 3)
-            if b_price is not None and b_day is not None and bench in d_by:
-                b_move = forward_return(d_by[bench], b_price, b_day, b_how, horizon)
-                if b_move is not None:
-                    row[f"exc_{horizon}d"] = round(ret - b_move * sign, 3)
         if idea.entry and (idea.stop or idea.target):
             row.update(replay(
                 sym_daily, sym_intra, idea.side, float(idea.entry),
                 None if pd.isna(idea.target) else float(idea.target), None if pd.isna(idea.stop) else float(idea.stop),
-                idea.posted_at, call_date, fill_days=int(cfg["plan_fill_bars"]),
+                start_at, call_date, fill_days=int(cfg["plan_fill_bars"]),
                 hold_days=int(cfg["plan_hold_bars"]), slip=slip,
             ))
         rows.append(row)
@@ -376,13 +426,13 @@ def import_past_rankings(path: Path) -> int:
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         jobs = db.execute(
-            "SELECT job_id, x_start_date, x_end_date, st_start_date, st_end_date FROM combined_ranking_jobs "
+            "SELECT job_id, x_start_date, x_end_date, st_start_date, st_end_date, created_at FROM combined_ranking_jobs "
             "WHERE status='completed' AND job_id NOT IN (SELECT DISTINCT job_id FROM idea_candidates) "
             "ORDER BY created_at"
         ).fetchall()
     pool_size = int(settings.edge()["candidate_pool"])
     done = 0
-    for job_id, x_start, x_end, st_start, st_end in jobs:
+    for job_id, x_start, x_end, st_start, st_end, created_at in jobs:
         with closing(medallion.connect(path)) as db:
             db.row_factory = lambda cursor, row: {c[0]: v for c, v in zip(cursor.description, row)}
             picks = db.execute(
@@ -403,6 +453,6 @@ def import_past_rankings(path: Path) -> int:
             for idea in ideas:
                 pool.setdefault((source, str(idea["message_id"])), dict(idea, source=source))
         ranks = {(p["source"], str(p["message_id"])): int(p["rank"]) for p in picks}
-        record_job(path, job_id, list(pool.values()), sent=set(ranks), ranks=ranks)
+        record_job(path, job_id, list(pool.values()), sent=set(ranks), ranks=ranks, recorded_at=created_at)
         done += 1
     return done

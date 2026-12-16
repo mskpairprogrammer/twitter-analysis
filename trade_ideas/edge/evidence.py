@@ -51,8 +51,17 @@ class Evidence:
         return bool(self.authors)
 
 
-def walk_forward(outcomes: pd.DataFrame, column: str, *, oos_fraction: float, min_calls: int, k: float) -> pd.DataFrame:
-    """Per feature bucket: lift on older calls vs lift on the newest calls, and whether it holds."""
+# Features measured in the Signal lab but never added to an idea's evidence score: the author's own
+# record already depends on the source, so adding a source effect on top counts the same thing twice.
+NOT_STACKED = {"source"}
+
+
+def walk_forward(outcomes: pd.DataFrame, column: str, *, oos_fraction: float, min_calls: int, k: float,
+                 min_se: float = 2.0) -> pd.DataFrame:
+    """Per feature bucket: lift on older calls vs lift on the newest calls, and whether it holds.
+
+    A lift has to clear `min_se` standard errors in both halves. With nine features and their
+    buckets tested at once, a 1-standard-error bar lets plenty of noise through."""
     cols = ["feature", "bucket", "train_n", "train_lift_pct", "test_n", "test_lift_pct", "holds", "effect_pct"]
     scored = outcomes[outcomes[column].notna()].sort_values("call_date", kind="stable")
     if len(scored) < 2 * min_calls:
@@ -62,8 +71,8 @@ def walk_forward(outcomes: pd.DataFrame, column: str, *, oos_fraction: float, mi
     train_mean, test_mean = float(train[column].mean()), float(test[column].mean())
 
     def clear(values: pd.Series, lift: float) -> bool:
-        # The bucket's lift must exceed one standard error, so noise can't pass as a signal.
-        return len(values) > 1 and abs(lift) > float(values.std(ddof=1)) / np.sqrt(len(values))
+        # The bucket's lift must exceed `min_se` standard errors, so noise can't pass as a signal.
+        return len(values) > 1 and abs(lift) > min_se * float(values.std(ddof=1)) / np.sqrt(len(values))
 
     rows = []
     for feature in scorecard.FEATURES:
@@ -122,8 +131,9 @@ def build(path: Path, *, bars: pd.DataFrame | None = None, calls: pd.DataFrame |
         mean = float(group[column].mean())
         authors[(source, key)] = ((n * mean + k * global_mean) / (n + k), n, mean)
     oos = walk_forward(outcomes, column, oos_fraction=float(cfg["oos_fraction"]),
-                       min_calls=int(cfg["oos_min_calls"]), k=k)
-    effects = {(r.key, r.bucket): float(r.effect_pct) for r in oos.itertuples(index=False) if r.holds}
+                       min_calls=int(cfg["oos_min_calls"]), k=k, min_se=float(cfg["oos_min_se"]))
+    effects = {(r.key, r.bucket): float(r.effect_pct) for r in oos.itertuples(index=False)
+               if r.holds and r.key not in NOT_STACKED}
     card = scorecard.author_scorecard(outcomes)
     verdicts = scorecard.verdict_map(card)
     notes = {(r.source, r.author_key): n for r in card.itertuples(index=False) if (n := scorecard.author_note(r))}
@@ -144,6 +154,13 @@ def _dates(frame: pd.DataFrame) -> list[str]:
     return out
 
 
+def _post_times(frame: pd.DataFrame) -> list[str]:
+    now = pd.Timestamp.now(tz="UTC").isoformat()
+    if "created_at" not in frame:
+        return [now] * len(frame)
+    return [str(v) if pd.notna(v) and str(v) else now for v in frame["created_at"]]
+
+
 def score(ev: Evidence, ideas: pd.DataFrame) -> pd.DataFrame:
     """Add ``evidence`` (expected excess % at the horizon), ``evidence_note`` and ``author_verdict``.
 
@@ -161,22 +178,31 @@ def score(ev: Evidence, ideas: pd.DataFrame) -> pd.DataFrame:
         "direction": [1 if s == "long" else -1 if s == "short" else 0 for s in sides],
         "call_date": [str(d)[:10] for d in _dates(out)],
         "message_id": out["message_id"].astype(str),
+        # Agreement counts same-day calls made before this post (as the effects were measured); an idea
+        # with no post time is scored as of now, so every call already stored counts.
+        "posted_at": _post_times(out),
     })
     features = scorecard.add_features(calls, ev.universe, ev.scores, ev.regimes) if ev.effects else calls
+    # The validated effects are measured one at a time and overlap, so their sum is capped.
+    cap = float(settings.edge()["max_feature_boost_pct"])
     evidence, notes, verdicts = [], [], []
     for position, (source, key) in enumerate(zip(out["source"], keys)):
         parts = []
         shrunk, n, _ = ev.authors.get((source, key), (ev.global_mean, 0, 0.0))
-        total = shrunk
+        boost = 0.0
         parts.append(f"author {shrunk:+.2f}% ({n} scored calls)" if n else f"new author {shrunk:+.2f}% (average)")
         for feature in scorecard.FEATURES:
-            if feature not in features:
+            if feature not in features or feature in NOT_STACKED:
                 continue
             bucket = str(features.iloc[position][feature])
             effect = ev.effects.get((feature, bucket))
             if effect:
-                total += effect
+                boost += effect
                 parts.append(f"{scorecard.FEATURES[feature].lower()} = {bucket} {effect:+.2f}%")
+        if cap >= 0 and abs(boost) > cap:
+            parts.append(f"signals capped at {np.sign(boost) * cap:+.2f}%")
+            boost = float(np.sign(boost) * cap)
+        total = shrunk + boost
         evidence.append(round(total, 2) if ev.available else None)
         notes.append("; ".join(parts) if ev.available else None)
         verdicts.append(ev.verdicts.get((source, key), "Insufficient data"))
