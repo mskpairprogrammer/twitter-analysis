@@ -38,6 +38,7 @@ from zoneinfo import ZoneInfo
 from trade_ideas.combined import alerts
 from trade_ideas.youtube import yt_client
 from trade_ideas.youtube import yt_rerank
+from trade_ideas.taste import taste_rerank
 from trade_ideas.youtube import yt_store
 from trade_ideas.youtube import yt_summary
 from trade_ideas.youtube import yt_taste
@@ -64,8 +65,8 @@ LOG_PATH = PROJECT_DIR / "logs" / "pipeline.log"
 STATUS_PATH = PROJECT_DIR / "logs" / "pipeline_status.json"
 LOCK_PATH = PROJECT_DIR / "logs" / "pipeline.lock"
 SCRAPE_LOG = PROJECT_DIR / "logs" / "scrape.log"
-STEPS = ("ollama", "x_scrape", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini", "likes", "youtube",
-         "yt_rerank", "schwab", "brief", "alerts")
+STEPS = ("ollama", "x_scrape", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini", "likes",
+         "taste_rerank", "youtube", "yt_rerank", "schwab", "brief", "alerts")
 STEP_LABELS = {
     "ollama": "Ollama",
     "x_scrape": "X scrape + classify",
@@ -76,6 +77,7 @@ STEP_LABELS = {
     "prices": "Prices + earnings",
     "gemini": "Gemini ranking",
     "likes": "Likes + For you model",
+    "taste_rerank": "For you rerank with Gemini",
     "youtube": "YouTube likes + recommendations",
     "yt_rerank": "YouTube rerank with Gemini",
     "schwab": "Schwab gamma + trade import",
@@ -472,6 +474,23 @@ def run_yt_rerank(path: Path, *, rerank: Callable[..., dict[str, Any]] = yt_rera
             + (f", {counts['cached']} already scored" if counts["cached"] else ""))
 
 
+def run_taste_rerank(path: Path, *, rerank: Callable[..., dict[str, Any]] = taste_rerank.rerank) -> str:
+    """Stage-2 Gemini rerank of the current For you picks, every run, like the YouTube one: scores are cached per
+    post, so a run sends Gemini only posts it hasn't scored yet, and skips when there are none."""
+    if not settings.taste().get("rerank", True):
+        raise Skipped("turned off ([taste] rerank)")
+    if (missing := extractors.missing_key("gemini")):
+        raise Skipped(f"needs {missing} in .env")
+    if taste.load_metrics(path) is None:
+        raise Skipped("no For you model yet (collect likes first)")
+    counts = rerank(path)
+    if not counts["scored"]:
+        raise Skipped(f"no new picks to rerank ({counts['cached']} already scored)")
+    return (f"{counts['scored']} reranked with {counts['model']}"
+            + (f", {counts['filtered']} demoted" if counts["filtered"] else "")
+            + (f", {counts['cached']} already scored" if counts["cached"] else ""))
+
+
 def run_schwab(path: Path, *, now: datetime | None = None) -> str:
     """Take today's gamma snapshot (once per trading day) and import new Schwab fills into the Trade journal."""
     from trade_ideas.core import schwab_client
@@ -611,6 +630,7 @@ def run_pipeline(
     attempt("prices", lambda: run_prices(path, first, last))
     attempt("gemini", lambda: run_gemini(path, cfg, first, last, fresh=fresh, force=force_gemini))
     attempt("likes", lambda: run_likes(path, cfg))
+    attempt("taste_rerank", lambda: run_taste_rerank(path))
     attempt("youtube", lambda: run_youtube(path))
     attempt("yt_rerank", lambda: run_yt_rerank(path))
     attempt("schwab", lambda: run_schwab(path))

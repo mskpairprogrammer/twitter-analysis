@@ -23,6 +23,7 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
+from trade_ideas.core import gemini_rerank
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
 from trade_ideas.taste import taste
@@ -381,10 +382,7 @@ def suggestions(path: Path, *, days: int | None = None, top: int | None = None,
         s = float(np.clip(s, 0.01, 0.99))
         if vid in reranked:
             llm_score, _reason, keep = reranked[vid]
-            blended = 0.75 * llm_score + 0.25 * s
-            if not keep:
-                blended = min(blended, 0.35)
-            s = float(np.clip(blended, 0.01, 0.99))
+            s = gemini_rerank.blend(s, llm_score, keep)
         scores[idx] = s
         if notes:
             extra_reasons[vid] = notes
