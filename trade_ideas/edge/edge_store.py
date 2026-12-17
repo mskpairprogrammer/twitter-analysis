@@ -177,16 +177,22 @@ def journal(path: Path) -> pd.DataFrame:
         )
 
 
-def evaluate_journal(entries: pd.DataFrame, bars: pd.DataFrame, quotes: dict[str, dict[str, Any]]) -> pd.DataFrame:
-    """Replay each tracked plan over bars since it was logged and mark its outcome and P&L."""
+def evaluate_journal(entries: pd.DataFrame, bars: pd.DataFrame, quotes: dict[str, dict[str, Any]],
+                     calendar: Any = None, today: str | None = None) -> pd.DataFrame:
+    """Replay each tracked plan over bars since it was logged and mark its outcome and P&L.
+
+    With `calendar` (``hold_risk.Calendar``), ``earnings`` notes a report coming while a trade is still
+    live, or one a finished trade was held through, and a live open trade with a report ahead gets an alert.
+    """
     if entries.empty:
-        return entries.assign(price=None, outcome=None, pnl_pct=None, r_multiple=None, alert=None)
+        return entries.assign(price=None, outcome=None, pnl_pct=None, r_multiple=None, alert=None, earnings=None)
     by_symbol = {s: g.sort_values("bar_date") for s, g in bars.groupby("symbol")} if not bars.empty else {}
     rows: list[dict[str, Any]] = []
     for entry in entries.itertuples(index=False):
         sign = 1 if entry.side == "long" else -1
         group = by_symbol.get(entry.ticker)
         price = (quotes.get(entry.ticker) or {}).get("price")
+        result = None
         if entry.status == "closed" and pd.notna(entry.exit_price):
             outcome, exit_px = "Closed", float(entry.exit_price)
         else:
@@ -209,6 +215,9 @@ def evaluate_journal(entries: pd.DataFrame, bars: pd.DataFrame, quotes: dict[str
                 alert = f"{outcome} — close the journal entry"
             elif outcome == "Not triggered" and setup.state == "At entry":
                 alert = "Price is at your entry"
+        note = _journal_earnings(entry, outcome, result, calendar, today)
+        if alert is None and note and outcome == "Open" and entry.status != "closed" and "while you hold" in note:
+            alert = f"{note}: a gap on the report can jump past your stop"
         rows.append(
             {
                 "price": price,
@@ -216,6 +225,30 @@ def evaluate_journal(entries: pd.DataFrame, bars: pd.DataFrame, quotes: dict[str
                 "pnl_pct": None if pnl is None else round(pnl, 2),
                 "r_multiple": None if r_mult is None else round(r_mult, 2),
                 "alert": alert,
+                "earnings": note,
             }
         )
     return pd.concat([entries.reset_index(drop=True), pd.DataFrame(rows)], axis=1)
+
+
+def _journal_earnings(entry: Any, outcome: str, result: Any, calendar: Any, today: str | None) -> str | None:
+    """A report ahead of a live trade, or one a replayed trade was held through."""
+    if calendar is None:
+        return None
+    from datetime import date
+
+    from trade_ideas.edge import hold_risk
+
+    today = today or date.today().isoformat()
+    if entry.status != "closed" and outcome in ("Open", "Not triggered"):
+        ahead = calendar.next_report(entry.ticker, today, hold_risk.earnings_window_days())
+        if ahead:
+            return (f"Earnings {ahead} while you hold it" if outcome == "Open"
+                    else f"Earnings {ahead} inside the hold if it fills")
+    if result is not None and result.fill_date and outcome != "Not triggered":
+        crossed = calendar.crossing(entry.ticker, result.fill_date, result.last_date)
+        if crossed == hold_risk.UNKNOWN:
+            return "Earnings not checked (calendar not saved for these dates)"
+        if crossed:
+            return f"Held through earnings {crossed}"
+    return None

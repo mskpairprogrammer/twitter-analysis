@@ -8,6 +8,7 @@ import pandas as pd
 import streamlit as st
 
 from trade_ideas.edge import edge_store
+from trade_ideas.edge import hold_risk
 from trade_ideas.core import market_data
 from trade_ideas.edge import scorecard
 from trade_ideas.core import settings
@@ -45,7 +46,12 @@ def _plan_outcomes(db_path: str, version: tuple) -> pd.DataFrame:
     plans = scorecard.collect_plans(path)
     if plans.empty:
         return plans
-    return scorecard.plan_outcomes(plans, market_data.load_bars(path, plans["ticker"].unique().tolist()))
+    try:  # cached report days only: marks holds that crossed earnings (unknown where not saved)
+        calendar = hold_risk.load_calendar(path, plans["ticker"].unique(), plans["call_date"].min(),
+                                           pd.Timestamp.today().date().isoformat())
+    except Exception:  # noqa: BLE001 - a warning must never break the page
+        calendar = None
+    return scorecard.plan_outcomes(plans, market_data.load_bars(path, plans["ticker"].unique().tolist()), calendar)
 
 
 def main() -> None:
@@ -233,7 +239,7 @@ def main() -> None:
                         _common.with_author_links(
                             p_view[
                                 ["source", "author", "plans", "filled", "fill_rate", "resolved", "win_rate",
-                                 "avg_r", "total_r", "win_low"]
+                                 "avg_r", "total_r", "win_low", "earnings_plans", "avg_r_no_earnings"]
                             ]
                         ),
                         hide_index=True,
@@ -245,8 +251,19 @@ def main() -> None:
                             "avg_r": st.column_config.NumberColumn("avg R", format="%+.2f"),
                             "total_r": st.column_config.NumberColumn("total R", format="%+.2f"),
                             "win_low": st.column_config.NumberColumn("confidence floor", format="%.2f"),
+                            "earnings_plans": st.column_config.NumberColumn(
+                                "held through earnings",
+                                help="Resolved plans whose hold crossed an earnings report. A report can gap "
+                                     "past the stop or the target, so those results are partly luck."),
+                            "avg_r_no_earnings": st.column_config.NumberColumn(
+                                "avg R without earnings", format="%+.2f",
+                                help="Average R of the resolved plans that didn't cross a known report."),
                         },
                     )
+                    resolved = replayed[replayed["resolved"].astype(bool)]
+                    note = hold_risk.coverage(resolved["earnings_in_hold"]) if "earnings_in_hold" in resolved else ""
+                    if note:
+                        st.caption("Earnings: " + note)
         else:
             st.info("Tick **Compute trade-plan backtest** above to replay every author's stated entry / target / stop setups.")
 

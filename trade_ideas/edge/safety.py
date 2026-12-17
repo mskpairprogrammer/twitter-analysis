@@ -21,6 +21,7 @@ import pandas as pd
 
 from trade_ideas.core import earnings
 from trade_ideas.edge import edge_store
+from trade_ideas.edge import hold_risk
 from trade_ideas.edge import regime
 from trade_ideas.core import market_data
 from trade_ideas.core import medallion
@@ -38,6 +39,8 @@ MEGA_LIQUID = 1_000_000_000
 SMALL_LIQUID = 50_000_000
 SERIOUS = ("Penny stock", "Thinly traded", "Earnings", "Stale", "Possible hype")
 AGAINST = "Against market"
+# A report past `earnings_lookahead_days` but still inside a full plan hold: shown, not counted as serious.
+HOLD_EARNINGS = "Hold may cross earnings"
 
 
 def market_flag(direction: Any, state: regime.Regime) -> str | None:
@@ -56,6 +59,11 @@ def earnings_flag(day: str, options: dict[str, Any] | None = None) -> str:
     if move and (options or {}).get("earnings_day") == day:
         return f"Earnings {day}, options price ±{move:.1f}%"
     return f"Earnings {day}"
+
+
+def hold_earnings_flag(day: str, options: dict[str, Any] | None = None) -> str:
+    """``Hold may cross earnings <day>``: a report later than the serious window but inside the plan hold."""
+    return HOLD_EARNINGS + earnings_flag(day, options)[len("Earnings"):]
 
 
 def liquidity_flags(liq: dict[str, Any], cfg: dict[str, Any] | None = None) -> list[str]:
@@ -156,7 +164,9 @@ def flag_frame(
     bars = market_data.load_bars(path, wanted) if bars is None else bars
     quotes = market_data.quotes(path, wanted) if quotes is None else quotes
     by_symbol = {s: g for s, g in bars.groupby("symbol")} if not bars.empty else {}
-    upcoming = earnings.upcoming(path, wanted, today, int(cfg["earnings_lookahead_days"]))
+    # Look across a whole plan hold; only reports within `earnings_lookahead_days` count as serious.
+    upcoming = earnings.upcoming(path, wanted, today, hold_risk.earnings_window_days(safety_cfg=cfg))
+    near = (today + timedelta(days=int(cfg["earnings_lookahead_days"]))).isoformat()
     try:  # what the options price in for the report, from the daily Schwab snapshot
         from trade_ideas.edge import vol
 
@@ -180,7 +190,8 @@ def flag_frame(
         if symbol:
             flags += liquidity_flags(market_data.liquidity(by_symbol.get(symbol)), cfg)
             if symbol in upcoming:
-                flags.append(earnings_flag(upcoming[symbol], moves.get(symbol)))
+                maker = earnings_flag if upcoming[symbol] <= near else hold_earnings_flag
+                flags.append(maker(upcoming[symbol], moves.get(symbol)))
             if symbol in hype:
                 text = hype[symbol].flag(market_data.liquidity(by_symbol.get(symbol))["avg_dollar_volume"],
                                          int(cfg["hype_window_days"]))

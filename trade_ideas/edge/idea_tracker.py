@@ -181,16 +181,26 @@ def honest_entry(daily: pd.DataFrame | None, intraday: pd.DataFrame | None, post
     return float(price), str(bar["bar_date"]), f"daily {mode}", None
 
 
-def forward_return(daily: pd.DataFrame, entry_px: float, entry_day: str, how: str, horizon: int) -> float | None:
-    """Unsigned % move from the entry price to the close `horizon` sessions later (day 1 = entry day if entered at the open)."""
+def _window_end(daily: pd.DataFrame, entry_day: str, how: str, horizon: int) -> int | None:
     days = daily["bar_date"].tolist()
     if entry_day not in days:
         return None
-    start = days.index(entry_day)
-    end = start + horizon - (1 if how.endswith("open") and not how.startswith("5m") else 0)
-    if end >= len(days):
+    end = days.index(entry_day) + horizon - (1 if how.endswith("open") and not how.startswith("5m") else 0)
+    return end if end < len(days) else None
+
+
+def forward_return(daily: pd.DataFrame, entry_px: float, entry_day: str, how: str, horizon: int) -> float | None:
+    """Unsigned % move from the entry price to the close `horizon` sessions later (day 1 = entry day if entered at the open)."""
+    end = _window_end(daily, entry_day, how, horizon)
+    return None if end is None else (float(daily.iloc[end]["close"]) / entry_px - 1) * 100
+
+
+def window_end_day(daily: pd.DataFrame | None, entry_day: str | None, how: str | None, horizon: int) -> str | None:
+    """The session whose close ends a `horizon`-day forward return (for checking earnings in the window)."""
+    if daily is None or daily.empty or not entry_day or not how:
         return None
-    return (float(daily.iloc[end]["close"]) / entry_px - 1) * 100
+    end = _window_end(daily, entry_day, how, horizon)
+    return None if end is None else str(daily.iloc[end]["bar_date"])
 
 
 def replay(daily: pd.DataFrame | None, intraday: pd.DataFrame | None, side: str, entry: float,
@@ -245,8 +255,11 @@ def replay(daily: pd.DataFrame | None, intraday: pd.DataFrame | None, side: str,
             pnl = (exit_px / fill_px - 1) * sign * 100
             risk = (fill_px - stop) * sign / fill_px * 100 if stop is not None else None
             return {"plan_outcome": outcome, "plan_pnl_pct": round(pnl, 2),
-                    "plan_r": round(pnl / risk, 2) if risk else None}
-    return {"plan_outcome": "Open" if filled_on is not None else "Not triggered (so far)"}
+                    "plan_r": round(pnl / risk, 2) if risk else None,
+                    "plan_fill_date": days_seen[filled_on], "plan_last_date": day}
+    if filled_on is None:
+        return {"plan_outcome": "Not triggered (so far)"}
+    return {"plan_outcome": "Open", "plan_fill_date": days_seen[filled_on], "plan_last_date": days_seen[-1]}
 
 
 def ranked_start(posted_at: object, first_ranked: object) -> object:
@@ -267,11 +280,13 @@ def _returns(sym_daily: pd.DataFrame | None, sym_intra: pd.DataFrame | None, b_d
     if price is None or day is None:
         return out
     out["entry_px"] = round(price * (1 + sign * slip), 4)
+    out["entry_day"] = day
     b_price, b_day, b_how, _ = honest_entry(b_daily, b_intra, start_at, call_date)
     for horizon in horizons:
         move = forward_return(sym_daily, price, day, how, horizon) if sym_daily is not None else None
         if move is None:
             continue
+        out[f"end_{horizon}d"] = window_end_day(sym_daily, day, how, horizon)
         # Slippage on both sides, against the trade.
         ret = ((1 + move / 100) * (1 - sign * slip) / (1 + sign * slip) - 1) * 100 * sign
         out[f"ret_{horizon}d"] = round(ret, 3)
@@ -287,8 +302,13 @@ def _num(value: object) -> float | None:
 
 
 def evaluate(path: Path, frame: pd.DataFrame | None = None, *, horizons: list[int] | None = None,
-             daily: pd.DataFrame | None = None, intraday: pd.DataFrame | None = None) -> pd.DataFrame:
-    """Score every tracked idea: honest entry, slippage, forward and excess returns, plan replay."""
+             daily: pd.DataFrame | None = None, intraday: pd.DataFrame | None = None,
+             calendar: Any = None) -> pd.DataFrame:
+    """Score every tracked idea: honest entry, slippage, forward and excess returns, plan replay.
+
+    Each scored window and replayed plan is also checked against the cached earnings calendar:
+    ``earn_<h>d`` and ``plan_earnings`` hold the report day it crossed, ``""`` for none, ``"unknown"``
+    when those dates aren't saved (see ``hold_risk``)."""
     cfg = settings.edge()
     horizons = [int(h) for h in (horizons or [h for h in cfg["horizons"] if int(h) <= 20])]
     slip = float(cfg["slippage_bps"]) / 10_000
@@ -334,13 +354,41 @@ def evaluate(path: Path, frame: pd.DataFrame | None = None, *, horizons: list[in
                 hold_days=int(cfg["plan_hold_bars"]), slip=slip,
             ))
         rows.append(row)
-    return pd.concat([frame.reset_index(drop=True), pd.DataFrame(rows)], axis=1)
+    out = pd.concat([frame.reset_index(drop=True), pd.DataFrame(rows)], axis=1)
+    return _mark_earnings(path, out, horizons, calendar)
+
+
+def _mark_earnings(path: Path, out: pd.DataFrame, horizons: list[int], calendar: Any) -> pd.DataFrame:
+    from trade_ideas.edge import hold_risk
+
+    if out.empty or "entry_day" not in out.columns:
+        return out
+    if calendar is None:
+        days = [d for c in ["entry_day", *[f"end_{h}d" for h in horizons], "plan_last_date"] if c in out
+                for d in out[c].dropna().astype(str)]
+        try:
+            calendar = hold_risk.load_calendar(path, out["ticker"].dropna(), min(days), max(days)) if days \
+                else hold_risk.Calendar()
+        except Exception:  # noqa: BLE001 - a warning must never break the track record
+            calendar = hold_risk.Calendar()
+    for horizon in horizons:
+        if f"end_{horizon}d" in out:
+            out[f"earn_{horizon}d"] = [
+                calendar.crossing(t, d, e) if isinstance(e, str) else None
+                for t, d, e in zip(out["ticker"], out["entry_day"], out[f"end_{horizon}d"])
+            ]
+    if "plan_fill_date" in out:
+        out["plan_earnings"] = [
+            calendar.crossing(t, f, e) if isinstance(f, str) else None
+            for t, f, e in zip(out["ticker"], out["plan_fill_date"], out.get("plan_last_date", out["plan_fill_date"]))
+        ]
+    return out
 
 
 def rank_table(evaluated: pd.DataFrame, horizon: int) -> pd.DataFrame:
     """Hit rate and average return per rank group, plus the all-ideas random-pick baseline."""
     cols = ["group", "ideas", "scored", "hit_rate", "hit_low", "avg_excess_pct", "avg_return_pct",
-            "plans_closed", "target_hit_rate", "avg_r"]
+            "plans_closed", "target_hit_rate", "avg_r", "earnings_share", "avg_excess_no_earnings"]
     if evaluated.empty:
         return pd.DataFrame(columns=cols)
     stocks = evaluated[evaluated["asset_type"] != "option"]
@@ -361,8 +409,22 @@ def rank_table(evaluated: pd.DataFrame, horizon: int) -> pd.DataFrame:
             "plans_closed": len(closed),
             "target_hit_rate": float((closed["plan_outcome"] == "Target hit").mean()) if len(closed) else None,
             "avg_r": round(float(closed["plan_r"].dropna().mean()), 2) if len(closed) and closed["plan_r"].notna().any() else None,
+            **_earnings_split(group, basis, exc, ret),
         })
     return pd.DataFrame(rows, columns=cols)
+
+
+def _earnings_split(group: pd.DataFrame, basis: pd.Series, exc: str, ret: str) -> dict[str, Any]:
+    """Share of scored windows that crossed a known report, and the average without them."""
+    mark = f"earn_{exc.split('_')[1]}"
+    if mark not in group or basis.empty:
+        return {"earnings_share": None, "avg_excess_no_earnings": None}
+    marks = group.loc[basis.index, mark]
+    crossed = scorecard.crossed_earnings(marks)
+    column = exc if exc in group and group[exc].notna().any() else ret
+    clean = group.loc[basis.index[~crossed.to_numpy()], column].dropna()
+    return {"earnings_share": float(crossed.mean()),
+            "avg_excess_no_earnings": round(float(clean.mean()), 2) if len(clean) else None}
 
 
 def verdict(table: pd.DataFrame, min_scored: int = 30) -> str:

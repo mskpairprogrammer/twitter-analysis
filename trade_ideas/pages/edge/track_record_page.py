@@ -7,6 +7,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from trade_ideas.edge import hold_risk
 from trade_ideas.edge import idea_tracker
 from trade_ideas.core import market_data
 from trade_ideas.core import settings
@@ -92,7 +93,8 @@ def main() -> None:
     st.subheader(idea_tracker.verdict(table))
 
     view = table.assign(hit_rate=table["hit_rate"].astype(float) * 100,
-                        target_hit_rate=table["target_hit_rate"].astype(float) * 100)
+                        target_hit_rate=table["target_hit_rate"].astype(float) * 100,
+                        earnings_share=table["earnings_share"].astype(float) * 100)
     st.dataframe(
         view, hide_index=True, width="stretch",
         column_config={
@@ -107,8 +109,20 @@ def main() -> None:
             "target_hit_rate": st.column_config.NumberColumn("target hit", format="%.0f%%"),
             "avg_r": st.column_config.NumberColumn("avg R", format="%+.2f",
                                                    help="Average result in units of the post's own risk (entry to stop)."),
+            "earnings_share": st.column_config.NumberColumn(
+                "crossed earnings", format="%.0f%%",
+                help=f"Share of the scored {horizon}-day windows that held through an earnings report. "
+                     "Those results lean on the report's gap, not only on the idea."),
+            "avg_excess_no_earnings": st.column_config.NumberColumn(
+                f"avg {horizon}d vs SPY, no earnings", format="%+.2f%%",
+                help="The same average without the windows that crossed a known report "
+                     "(windows whose earnings dates aren't saved yet stay in)."),
         },
     )
+    marks = evaluated.get(f"earn_{horizon}d")
+    note = hold_risk.coverage(marks[evaluated["asset_type"] != "option"]) if marks is not None else ""
+    if note:
+        st.caption(f"Earnings in the {horizon}-day windows: " + note)
     chart = table[table["avg_excess_pct"].notna()].set_index("group")["avg_excess_pct"]
     if not chart.empty:
         st.bar_chart(chart, horizontal=True, x_label=f"avg {horizon}-day return vs SPY (%)")
@@ -125,13 +139,18 @@ def main() -> None:
 
     with st.expander("Every tracked idea"):
         columns = ["group", "best_rank", "source", "ticker", "side", "scored_from", "entry_how", "entry_px",
-                   f"ret_{horizon}d", f"exc_{horizon}d", f"post_exc_{horizon}d", "plan_outcome", "plan_r", "evidence", "detail_score", "safety_flags",
+                   f"ret_{horizon}d", f"exc_{horizon}d", f"post_exc_{horizon}d", f"earn_{horizon}d", "plan_outcome", "plan_r",
+                   "plan_earnings", "evidence", "detail_score", "safety_flags",
                    "author", "posted_at", "url"]
         shown = evaluated[[c for c in columns if c in evaluated.columns]]
         st.dataframe(
             _common.with_author_links(shown.sort_values("posted_at", ascending=False)),
             hide_index=True, width="stretch",
             column_config={"author": _common.AUTHOR_LINK, "url": _common.POST_LINK,
+                           f"earn_{horizon}d": st.column_config.TextColumn(
+                               "earnings in window", help="Report day the window held through; blank = none; "
+                                                          "unknown = calendar not saved for those dates."),
+                           "plan_earnings": st.column_config.TextColumn("plan held through earnings"),
                            f"post_exc_{horizon}d": st.column_config.NumberColumn(
                                f"{horizon}d vs SPY from the post", format="%+.2f",
                                help="The same idea scored from the post time. Ideas found later than they were "

@@ -301,6 +301,8 @@ SAFETY_DEFAULTS: dict[str, Any] = {
     "hype_window_days": 3,
     "hype_new_author_days": 14,
     "hype_min_authors": 3,
+    "earnings_backfill_days": 180,
+    "earnings_backfill_per_run": 30,
 }
 RISK_DEFAULTS: dict[str, Any] = {
     "account_size": 25_000,
@@ -308,6 +310,7 @@ RISK_DEFAULTS: dict[str, Any] = {
     "atr_stop_multiple": 1.5,
     "max_open_positions": 8,
     "correlation_threshold": 0.7,
+    "correlation_top_n": 10,
 }
 ALERT_DEFAULTS: dict[str, Any] = {
     "enabled": True,
