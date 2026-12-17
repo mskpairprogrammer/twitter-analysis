@@ -33,6 +33,7 @@ JOBS: dict[str, str] = {
     "taste_likes": "trade_ideas.taste.taste_jobs:collect_likes",
     "taste_edge": "trade_ideas.taste.taste_jobs:test_taste",
     "market_brief": "trade_ideas.combined.market_brief:job",
+    "feed_digest": "trade_ideas.combined.feed_digest:job",
     "consolidate": "trade_ideas.combined.combined_rankings:job",
     "youtube_rerank": "trade_ideas.youtube.yt_rerank:job",
     "taste_rerank": "trade_ideas.taste.taste_rerank:job",
