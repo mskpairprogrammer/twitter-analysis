@@ -172,13 +172,16 @@ def decisions(path: Path) -> pd.DataFrame:
         return pd.read_sql_query("SELECT * FROM trade_decisions ORDER BY id DESC", db)
 
 
-def review_decisions(frame: pd.DataFrame, bars: pd.DataFrame) -> pd.DataFrame:
-    """Replay each decision's plan: was taking (or passing) right in hindsight?"""
+def review_decisions(frame: pd.DataFrame, bars: pd.DataFrame, calendar: Any = None) -> pd.DataFrame:
+    """Replay each decision's plan: was taking (or passing) right in hindsight?
+
+    With `calendar` (``hold_risk.Calendar``), ``earnings_in_hold`` names a report the replayed hold crossed
+    (a win or loss that came from a report is luck either way)."""
     if frame.empty:
-        return frame.assign(outcome=None, hindsight=None)
+        return frame.assign(outcome=None, hindsight=None, earnings_in_hold=None)
     by_symbol = {s: g.sort_values("bar_date") for s, g in bars.groupby("symbol")} if not bars.empty else {}
     cfg = settings.edge()
-    outcomes, verdicts = [], []
+    outcomes, verdicts, marks = [], [], []
     for row in frame.itertuples(index=False):
         result = setups.replay_plan(
             by_symbol.get(row.ticker), row.side, float(row.entry),
@@ -186,6 +189,8 @@ def review_decisions(frame: pd.DataFrame, bars: pd.DataFrame) -> pd.DataFrame:
             str(row.created_at)[:10], fill_within=int(cfg["plan_fill_bars"]), hold_for=int(cfg["plan_hold_bars"]),
         )
         outcomes.append(result.outcome)
+        marks.append(calendar.crossing(row.ticker, result.fill_date, result.last_date)
+                     if calendar is not None and result.fill_date else None)
         won = result.outcome == "Target hit" or (
             result.outcome == "Timed out" and result.exit_px is not None
             and (result.exit_px - row.entry) * (1 if row.side == "long" else -1) > 0
@@ -197,4 +202,4 @@ def review_decisions(frame: pd.DataFrame, bars: pd.DataFrame) -> pd.DataFrame:
             verdicts.append("✅ Good take" if won else "❌ Taking lost")
         else:
             verdicts.append("✅ Good pass" if lost else "❌ Missed a winner")
-    return frame.assign(outcome=outcomes, hindsight=verdicts)
+    return frame.assign(outcome=outcomes, hindsight=verdicts, earnings_in_hold=marks)

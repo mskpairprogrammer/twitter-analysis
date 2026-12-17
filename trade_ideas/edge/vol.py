@@ -245,8 +245,10 @@ def record(path: Path, symbol: str, chain: dict[str, Any], *, now: datetime | No
 
     moment = now or datetime.now(timezone.utc)
     day = market_day(moment)
-    lookahead = int(settings.safety()["earnings_lookahead_days"]
-                    if earnings_lookahead_days is None else earnings_lookahead_days)
+    from trade_ideas.edge import hold_risk
+
+    # The whole plan hold, so a "Hold may cross earnings" note can carry the options' earnings move too.
+    lookahead = int(hold_risk.earnings_window_days() if earnings_lookahead_days is None else earnings_lookahead_days)
     try:
         upcoming = earnings.upcoming(path, [symbol], date.fromisoformat(day), lookahead).get(symbol.upper())
     except Exception:  # noqa: BLE001 - no earnings move without the calendar, the rest still saves
