@@ -134,7 +134,7 @@ class MoneyTests(EdgeDb):
         def evaluator(_path, frame, horizons):
             ids = frame["message_id"].astype(int)
             noise = rng.normal(0, 0.5, len(frame))
-            return frame.assign(exc_5d=np.where(ids < n, high_return, low_return) + noise)
+            return frame.assign(**{f"exc_{horizons[0]}d": np.where(ids < n, high_return, low_return) + noise})
 
         with patch.object(taste_edge, "liked_calls", return_value=feed.iloc[0:0]), \
                 patch.object(taste_edge, "feed_calls", return_value=feed):
