@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import streamlit as st
 
+from datetime import date, timedelta
+
 from trade_ideas.edge import edge_store
+from trade_ideas.edge import hold_risk
 from trade_ideas.core import market_data
 from trade_ideas.edge import risk
 from trade_ideas.core import settings
@@ -39,7 +42,7 @@ def main() -> None:
 
     bars = market_data.load_bars(path, symbols)
     quotes = market_data.quotes(path, symbols)
-    evaluated = edge_store.evaluate_journal(entries, bars, quotes)
+    evaluated = edge_store.evaluate_journal(entries, bars, quotes, _calendar(path, entries, "created_at"))
 
     summary = risk.exposure(entries, bars)
     if summary["open"]:
@@ -73,7 +76,7 @@ def main() -> None:
         st.dataframe(
             _common.with_author_links(
                 view[["id", "status", "outcome", "ticker", "side", "entry", "target", "stop", "price", "pnl_pct",
-                      "r_multiple", "source", "author", "created_at", "notes", "url"]]
+                      "r_multiple", "earnings", "source", "author", "created_at", "notes", "url"]]
             ),
             hide_index=True,
             width="stretch",
@@ -83,6 +86,9 @@ def main() -> None:
                 "pnl_pct": st.column_config.NumberColumn("P&L %", format="%+.2f"),
                 "r_multiple": st.column_config.NumberColumn("R", format="%+.2f"),
                 "price": st.column_config.NumberColumn(format="$%.2f"),
+                "earnings": st.column_config.TextColumn(
+                    "earnings", help="A report coming while the trade is live (from the saved Nasdaq calendar), "
+                                     "or one a finished trade was held through."),
             },
         )
         st.subheader("Update an entry")
@@ -137,7 +143,7 @@ def _decisions_section(path) -> None:
                    "whether your own filter adds value.")
         return
     bars = market_data.load_bars(path, list(decided["ticker"].unique()))
-    reviewed = risk.review_decisions(decided, bars)
+    reviewed = risk.review_decisions(decided, bars, _calendar(path, decided, "created_at"))
     settled = reviewed[reviewed["hindsight"].str.startswith(("✅", "❌"))]
     if not settled.empty:
         right = settled["hindsight"].str.startswith("✅")
@@ -147,11 +153,28 @@ def _decisions_section(path) -> None:
         passes = settled[settled["decision"] == "pass"]
         d3.metric("Winners you passed on", int((passes["hindsight"] == "❌ Missed a winner").sum()))
     st.dataframe(
-        _common.with_author_links(reviewed[["created_at", "decision", "hindsight", "outcome", "ticker", "side", "entry",
-                                            "stop", "target", "shares", "reason", "source", "author", "url"]]),
+        _common.with_author_links(reviewed[["created_at", "decision", "hindsight", "outcome", "earnings_in_hold", "ticker",
+                                            "side", "entry", "stop", "target", "shares", "reason", "source", "author",
+                                            "url"]]),
         hide_index=True, width="stretch",
-        column_config={"author": _common.AUTHOR_LINK, "url": _common.POST_LINK},
+        column_config={"author": _common.AUTHOR_LINK, "url": _common.POST_LINK,
+                       "earnings_in_hold": st.column_config.TextColumn(
+                           "held through earnings", help="Report day the replayed hold crossed; blank = none; "
+                                                         "unknown = calendar not saved for those dates. "
+                                                         "A result that came from a report says little about the call.")},
     )
+
+
+def _calendar(path, frame, column: str):
+    """Saved earnings days from the oldest row through a full hold ahead (cache only, never downloads)."""
+    if frame.empty:
+        return None
+    try:
+        start = str(frame[column].min())[:10]
+        end = (date.today() + timedelta(days=hold_risk.earnings_window_days())).isoformat()
+        return hold_risk.load_calendar(path, frame["ticker"].dropna().unique(), start, end)
+    except Exception:  # noqa: BLE001 - a warning must never break the page
+        return None
 
 
 main()

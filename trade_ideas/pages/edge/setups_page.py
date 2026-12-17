@@ -10,6 +10,7 @@ from pathlib import Path
 from trade_ideas.combined import combined_rankings
 from trade_ideas.edge import edge_store
 from trade_ideas.edge import evidence
+from trade_ideas.edge import hold_risk
 from trade_ideas.edge import regime
 from trade_ideas.core import market_data
 from trade_ideas.edge import risk
@@ -89,7 +90,11 @@ def main() -> None:
         sizes.append(risk.position_size(plan.side, plan.entry_px, plan.stop_px, row.atr_pct).shares
                      if plan.side and plan.entry_px else None)
     frame["shares"] = sizes
+    frame["moves_with"] = _moves_with(path, frame)
     _exposure(path)
+    together = hold_risk.moves_with_summary(list(frame["moves_with"]))
+    if together:
+        st.warning(together)
     if not quotes:
         st.warning("No cached prices yet — click **Refresh prices** to validate these setups.")
 
@@ -118,9 +123,9 @@ def main() -> None:
     view = view.sort_values("state", key=lambda s: s.map(lambda v: setups.STATE_ORDER.get(v, 99)), kind="stable")
 
     shown = view[
-        ["rank", "source", "ticker", "direction", "state", "evidence", "safety_flags", "price", "entry", "target",
-         "stop", "rr", "shares", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct", "iv_rv",
-         "iv_rank", "flags", "score", "author", "url"]
+        ["rank", "source", "ticker", "direction", "state", "evidence", "safety_flags", "moves_with", "price", "entry",
+         "target", "stop", "rr", "shares", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
+         "iv_rv", "iv_rank", "flags", "score", "author", "url"]
     ]
     st.caption(f"Showing {len(shown)} of {len(frame)}.")
     st.dataframe(
@@ -153,6 +158,10 @@ def main() -> None:
                 "size", help=f"Shares risking {RISK['risk_per_trade_pct']:g}% of ${RISK['account_size']:,.0f} to the stop "
                              f"(or {RISK['atr_stop_multiple']:g} ATR when the post has none). Set in [risk]."),
             "flags": st.column_config.TextColumn("plan notes"),
+            "moves_with": st.column_config.TextColumn(
+                "moves with", help=f"A higher-ranked idea or an open journal trade in the same direction whose last 60 "
+                                   f"daily returns correlate ≥ {RISK['correlation_threshold']:g} with this one "
+                                   f"(top {RISK['correlation_top_n']} ideas compared). Taking both is one bigger bet."),
         },
     )
 
@@ -182,6 +191,8 @@ def main() -> None:
         st.caption(size.note)
         if row["safety_flags"]:
             st.warning(row["safety_flags"])
+        if row["moves_with"]:
+            st.warning(f"Moves with {row['moves_with']}: adding it raises the size of one bet.")
     reason = st.text_input("Why? (kept with the decision, so you can review your own calls later)",
                            key="setups_reason")
     take_col, pass_col, _ = st.columns([1, 1, 3])
@@ -211,6 +222,16 @@ def _verdicts(db_path: str, version: tuple) -> dict:
 
 def scorecard_verdicts(path) -> dict:
     return _verdicts(str(path), _common.bars_version(path))
+
+
+def _moves_with(path, frame: pd.DataFrame) -> list[str]:
+    """'moves with' notes from cached prices (no download): top ideas vs each other and your open trades."""
+    try:
+        held = edge_store.journal(path)
+        symbols = _common.symbols_of(frame) + (list(held["ticker"].dropna().unique()) if not held.empty else [])
+        return hold_risk.moves_with(frame, market_data.load_bars(path, symbols), held=held)
+    except Exception:  # noqa: BLE001 - a warning must never break the page
+        return [""] * len(frame)
 
 
 def _exposure(path) -> None:
