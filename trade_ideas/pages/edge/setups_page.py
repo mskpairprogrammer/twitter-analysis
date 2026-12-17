@@ -147,7 +147,7 @@ def main() -> None:
                 "IV rank", format="%.0f",
                 help=f"Today's IV in its saved range, 0-100. Shows after {CFG['iv_rank_min_days']} daily snapshots."),
             "evidence": st.column_config.NumberColumn("evidence", format="%+.2f%%",
-                                                      help="Expected 5-day return vs SPY from measured history."),
+                                                      help=f"Expected {CFG['scorecard_horizon']}-day return vs SPY from measured history."),
             "safety_flags": st.column_config.TextColumn("safety"),
             "shares": st.column_config.NumberColumn(
                 "size", help=f"Shares risking {RISK['risk_per_trade_pct']:g}% of ${RISK['account_size']:,.0f} to the stop "
