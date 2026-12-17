@@ -67,7 +67,8 @@ STATUS_PATH = PROJECT_DIR / "logs" / "pipeline_status.json"
 LOCK_PATH = PROJECT_DIR / "logs" / "pipeline.lock"
 SCRAPE_LOG = PROJECT_DIR / "logs" / "scrape.log"
 STEPS = ("ollama", "x_scrape", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini", "likes",
-         "taste_rerank", "youtube", "yt_rerank", "schwab", "brief", "alerts")
+         "taste_rerank", "youtube", "yt_rerank", "schwab", "brief", "digest",
+         "alerts")
 STEP_LABELS = {
     "ollama": "Ollama",
     "x_scrape": "X scrape + classify",
@@ -83,6 +84,7 @@ STEP_LABELS = {
     "yt_rerank": "YouTube rerank with Gemini",
     "schwab": "Schwab gamma + trade import",
     "brief": "Market brief",
+    "digest": "Feed summary",
     "alerts": "Alerts",
 }
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -566,6 +568,24 @@ def run_brief(path: Path, *, now: datetime | None = None, make: Callable[..., di
         f" ({notes[0]})" if notes else "")
 
 
+def run_digest(path: Path, *, now: datetime | None = None, make: Callable[..., dict[str, Any]] | None = None) -> str:
+    """Summarize what your X and Stocktwits follows posted, when one is due; no Gemini call if no new posts."""
+    from trade_ideas.combined import feed_digest
+
+    if not settings.digest()["enabled"]:
+        raise Skipped("feed summaries are turned off ([digest] enabled)")
+    moment = now or datetime.now(timezone.utc)
+    wait = feed_digest.minutes_until_due(path, market_open=market_open(moment), now=moment)
+    if wait > BRIEF_SLACK_MINUTES:
+        raise Skipped(f"next feed summary in {wait:.0f} min")
+    made = (make or feed_digest.make)(path, trigger="auto")
+    if made.get("reused"):
+        return "no new posts since the last summary (no Gemini call)"
+    groups = (made.get("digest") or {}).get("groups", [])
+    posts = int(made.get("x_posts") or 0) + int(made.get("st_posts") or 0)
+    return (f"{posts} posts, {len(groups)} groups: " + ", ".join("/".join(g["tickers"]) for g in groups))[:300]
+
+
 def run_alerts(path: Path) -> str:
     if not settings.alerts()["enabled"]:
         raise Skipped("alerts are turned off ([alerts] enabled)")
@@ -666,6 +686,7 @@ def run_pipeline(
     attempt("yt_rerank", lambda: run_yt_rerank(path))
     attempt("schwab", lambda: run_schwab(path))
     attempt("brief", lambda: run_brief(path))
+    attempt("digest", lambda: run_digest(path))
     attempt("alerts", lambda: run_alerts(path))
 
     result["finished_at"] = medallion.utc_now()

@@ -91,6 +91,7 @@ LABELS = {
     "taste_likes": "❤️ Collecting your likes",
     "taste_edge": "💰 Testing your taste",
     "market_brief": "🗞️ Writing the market brief",
+    "feed_digest": "🗣️ Summarizing your feeds",
     "consolidate": "🧭 Consolidating with Gemini",
     "youtube_rerank": "✨ Reranking YouTube with Gemini",
     "taste_rerank": "✨ Reranking For you with Gemini",

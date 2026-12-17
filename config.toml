@@ -311,6 +311,21 @@ local_symbols = 8               # ... and the names your own sources called most
 max_candidates = 22
 calls_days = 3                  # your stored calls from this many days back count
 
+# "What your feeds are saying" on the Market brief page: one Gemini summary of the posts the X scrape and the
+# Stocktwits following-feed sync already stored, grouped by ticker (trade_ideas/combined/feed_digest.py).
+# One Gemini call per summary, and none when no new posts came in since the last one.
+[digest]
+enabled = true                  # false hides the section and the pipeline makes no summary
+model = ""                      # Gemini model; "" = [llm.models] gemini
+window_hours = 24               # posts from this many hours back ...
+max_window_hours = 72           # ... widened up to this when fewer than min_posts came in (nights, weekends)
+min_posts = 15
+max_posts = 150                 # at most this many posts sent (ones naming a ticker first, newest first)
+max_chars = 400                 # each post's text is cut to this many characters
+max_groups = 8                  # ticker groups in the summary
+interval_market_minutes = 60    # the pipeline writes one at most this often while the US market is open
+interval_minutes = 240          # ... and this often otherwise
+
 # 🤖 Ask about this page: a Gemini chat in every page's sidebar, grounded in what the page shows.
 [assistant]
 enabled = true
