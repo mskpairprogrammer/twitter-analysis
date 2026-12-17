@@ -145,7 +145,10 @@ iv_rv_high = 1.3                # IV / realized above this = "IV above realized"
 [safety]
 min_price = 5.0                 # below this the ticker is flagged as a penny stock
 min_dollar_volume = 5000000     # 20-day average daily $ volume below this is flagged as thinly traded
-earnings_lookahead_days = 14    # flag earnings dates within this many days (covers the plan hold)
+earnings_lookahead_days = 14    # an "Earnings" flag (serious: ranked lower, no alert) within this many days;
+                                # later reports inside a full plan hold (~3 weeks) get a "Hold may cross earnings" note
+earnings_backfill_days = 180    # backtests mark holds that crossed a report: the pipeline saves past calendar days this far back
+earnings_backfill_per_run = 30  # at most this many past days fetched per pipeline run (one free Nasdaq request each; 0 = off)
 hype_window_days = 3            # mention burst window for the coordinated-hype check
 hype_new_author_days = 14       # an author first seen this recently counts as "new"
 hype_min_authors = 3
@@ -335,6 +338,7 @@ risk_per_trade_pct = 1.0        # % of the account lost if the stop is hit
 atr_stop_multiple = 1.5         # stop distance used when a post gives no stop
 max_open_positions = 8
 correlation_threshold = 0.7     # 60-day return correlation above this counts as the same bet
+correlation_top_n = 10          # "moves with" notes compare this many top ideas with each other
 
 # Alerts when a strong setup appears (sent by the pipeline after each ranking).
 [alerts]

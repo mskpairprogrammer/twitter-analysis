@@ -24,6 +24,7 @@ from trade_ideas.core import extractors
 from trade_ideas.core import market_data
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
+from trade_ideas.edge import hold_risk
 from trade_ideas.edge import regime
 from trade_ideas.edge import setups
 from trade_ideas.stocktwits import stocktwits_rankings
@@ -206,6 +207,19 @@ def _job_window(job: combined_rankings.CombinedStatus) -> str:
 
 
 @st.fragment
+def _moves_with(path: Path, frame: pd.DataFrame) -> list[str]:
+    """'moves with' notes from cached daily prices only (nothing is downloaded here)."""
+    try:
+        from trade_ideas.edge import edge_store
+
+        held = edge_store.journal(path)
+        symbols = [s for s in map(setups.normalize_symbol, frame["ticker"]) if s]
+        symbols += list(held["ticker"].dropna().unique()) if not held.empty else []
+        return hold_risk.moves_with(frame, market_data.load_bars(path, sorted(set(symbols))), held=held)
+    except Exception:  # noqa: BLE001 - a warning must never break the page
+        return [""] * len(frame)
+
+
 def _sentiment_chart_section(
     path: Path,
     *,
@@ -357,6 +371,7 @@ def _render_consolidated_results(
         annotated = setups.annotate(frame, cached_quotes)
         frame = annotated.drop(columns=["symbol", "progress_pct", "stop_atr", "dist_entry_pct"])
         frame = frame.rename(columns={"state": "setup", "price": "last_price"})
+    frame["moves_with"] = _moves_with(path, frame)
     for column in ("ticker", "direction", "entry", "target", "stop", "thesis"):
         frame[column] = frame[column].fillna("Not extracted")
     frame, edge = _with_taste(path, current.job_id, frame)
@@ -391,8 +406,16 @@ def _render_consolidated_results(
             "both": st.column_config.TextColumn(
                 taste_edge.BADGE, help="Gemini ranked it in the top 10 and it matches your taste.", width="small",
             ),
+            "moves_with": st.column_config.TextColumn(
+                "moves with",
+                help="A higher-ranked idea, or a trade in your journal, in the same direction whose last 60 daily "
+                     "returns correlate with this one (Setups › [risk] correlation_threshold). Taking both is one bigger bet.",
+            ),
         },
     )
+    together = hold_risk.moves_with_summary(list(frame["moves_with"]))
+    if together:
+        st.warning(together)
     _taste_section(path, current.job_id, edge)
     return frame
 

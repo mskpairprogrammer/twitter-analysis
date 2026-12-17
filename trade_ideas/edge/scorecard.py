@@ -400,11 +400,17 @@ def collect_plans(path: Path) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=cols)
 
 
-def plan_outcomes(plans: pd.DataFrame, bars: pd.DataFrame) -> pd.DataFrame:
-    """Replay each plan: fill within a few bars, then stop/target first (or time out)."""
+PLAN_COLUMNS = ("outcome", "pnl_pct", "r_multiple", "filled", "resolved", "fill_date", "last_date", "earnings_in_hold")
+
+
+def plan_outcomes(plans: pd.DataFrame, bars: pd.DataFrame, calendar: Any = None) -> pd.DataFrame:
+    """Replay each plan: fill within a few bars, then stop/target first (or time out).
+
+    With `calendar` (``hold_risk.Calendar``), ``earnings_in_hold`` is the report day the filled hold was
+    exposed to, ``""`` when the calendar shows none, ``"unknown"`` when its dates aren't saved."""
     cfg = settings.edge()
     out = plans.copy()
-    for column in ("outcome", "pnl_pct", "r_multiple", "filled", "resolved"):
+    for column in PLAN_COLUMNS:
         out[column] = pd.Series(dtype=object)
     if plans.empty:
         return out
@@ -435,17 +441,26 @@ def plan_outcomes(plans: pd.DataFrame, bars: pd.DataFrame) -> pd.DataFrame:
                 "r_multiple": round(pnl / risk_pct, 2) if pnl is not None and risk_pct else None,
                 "filled": result.outcome in ("Target hit", "Stopped out", "Timed out", "Open"),
                 "resolved": result.outcome in ("Target hit", "Stopped out", "Timed out"),
+                "fill_date": result.fill_date,
+                "last_date": result.last_date,
+                "earnings_in_hold": (calendar.crossing(plan.ticker, result.fill_date, result.last_date)
+                                     if calendar is not None and result.fill_date else None),
             }
         )
-    out[["outcome", "pnl_pct", "r_multiple", "filled", "resolved"]] = pd.DataFrame(results, index=out.index)
+    out[list(PLAN_COLUMNS)] = pd.DataFrame(results, index=out.index)
     return out
+
+
+def crossed_earnings(marks: pd.Series) -> pd.Series:
+    """True where a hold crossed a known report (not blank, not unknown, not unchecked)."""
+    return marks.notna() & ~marks.isin(["", "unknown"])
 
 
 def plan_scorecard(plans: pd.DataFrame, min_plans: int | None = None) -> pd.DataFrame:
     """Per author: how often their stated plans fill and what a trader following them would earn."""
     min_plans = int(settings.edge()["min_calls"] if min_plans is None else min_plans)
     cols = ["source", "author", "plans", "filled", "fill_rate", "resolved", "win_rate", "avg_r",
-            "total_r", "win_low", "author_key"]
+            "total_r", "win_low", "earnings_plans", "avg_r_no_earnings", "author_key"]
     if plans.empty:
         return pd.DataFrame(columns=cols)
     rows = []
@@ -454,6 +469,9 @@ def plan_scorecard(plans: pd.DataFrame, min_plans: int | None = None) -> pd.Data
         done = group[group["resolved"].astype(bool) & group["pnl_pct"].notna()]
         wins = int((done["pnl_pct"].astype(float) > 0).sum())
         r_values = done["r_multiple"].dropna().astype(float)
+        crossed = (crossed_earnings(done["earnings_in_hold"]) if "earnings_in_hold" in done
+                   else pd.Series(False, index=done.index))
+        clean_r = done.loc[~crossed, "r_multiple"].dropna().astype(float)
         rows.append(
             {
                 "source": source, "author": group["author"].iloc[0], "plans": len(group), "filled": filled,
@@ -462,6 +480,8 @@ def plan_scorecard(plans: pd.DataFrame, min_plans: int | None = None) -> pd.Data
                 "avg_r": round(float(r_values.mean()), 2) if len(r_values) else None,
                 "total_r": round(float(r_values.sum()), 2) if len(r_values) else None,
                 "win_low": round(wilson(wins, len(done))[0], 3) if len(done) else None,
+                "earnings_plans": int(crossed.sum()),
+                "avg_r_no_earnings": round(float(clean_r.mean()), 2) if len(clean_r) else None,
                 "author_key": key,
             }
         )
