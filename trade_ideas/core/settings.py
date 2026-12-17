@@ -199,6 +199,28 @@ def brief() -> dict[str, Any]:
         return dict(BRIEF_DEFAULTS)
 
 
+DIGEST_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "model": "",
+    "window_hours": 24,
+    "max_window_hours": 72,
+    "min_posts": 15,
+    "max_posts": 150,
+    "max_chars": 400,
+    "max_groups": 8,
+    "interval_market_minutes": 60,
+    "interval_minutes": 240,
+}
+
+
+def digest() -> dict[str, Any]:
+    """Feed summary settings with defaults (`[digest]` in config.toml)."""
+    try:
+        return {**DIGEST_DEFAULTS, **section("digest")}
+    except KeyError:
+        return dict(DIGEST_DEFAULTS)
+
+
 ASSISTANT_DEFAULTS: dict[str, Any] = {
     "enabled": True,
     "model": "",
