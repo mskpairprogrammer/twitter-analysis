@@ -150,7 +150,17 @@ def _render(ideas: list[dict], label: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _gemini_busy(error: Exception) -> bool:
+    """Busy, timed out (5xx such as 503 or 504 DEADLINE_EXCEEDED) or rate-limited (429): worth another try.
+
+    Not 402 (prepaid credits used up) or other 4xx: those fail the same way again."""
+    code = getattr(error, "code", None)
+    return isinstance(code, int) and (code >= 500 or code == 429)
+
+
 class GeminiConsolidator:
+    TRIES = 3  # attempts when Gemini is busy, times out or is rate-limited
+    RETRY_PAUSE_S = 10
     # Stronger models take longer on 60 ideas (gemini-3.8-flash ~35 s, neon ~60 s): don't give up at a minute.
     def __init__(self, model: str, client: Any = None, timeout: float = 180.0) -> None:
         if client is None:
@@ -161,23 +171,30 @@ class GeminiConsolidator:
         self.client = client
         self.model = model
         self.label = f"gemini:{model}"
+        import time
+
+        self.sleep = time.sleep
 
     def rank(self, x_ideas: list[dict], st_ideas: list[dict], limit: int) -> list[CombinedPick]:
         from google.genai import types
 
         prompt = _render(x_ideas, "X") + "\n" + _render(st_ideas, "Stocktwits")
-        try:
-            response = self.client.models.generate_content(
-                model=self.model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=_SYSTEM_PROMPT.format(limit=limit),
-                    response_mime_type="application/json",
-                    response_schema=CombinedRanking,
-                ),
-            )
-        except Exception as error:
-            raise RuntimeError(f"{self.label}: {error}") from error
+        for attempt in range(self.TRIES):
+            try:
+                response = self.client.models.generate_content(
+                    model=self.model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=_SYSTEM_PROMPT.format(limit=limit),
+                        response_mime_type="application/json",
+                        response_schema=CombinedRanking,
+                    ),
+                )
+                break
+            except Exception as error:
+                if not _gemini_busy(error) or attempt == self.TRIES - 1:
+                    raise RuntimeError(f"{self.label}: {error}") from error
+                self.sleep(self.RETRY_PAUSE_S * (attempt + 1))
         if not response.text:
             raise RuntimeError(f"{self.label}: returned no structured result")
         try:
@@ -889,6 +906,9 @@ class GeminiChat:
         self.client = client
         self.model = model
         self.label = f"gemini:{model}"
+        import time
+
+        self.sleep = time.sleep
 
     def reply(
         self,
