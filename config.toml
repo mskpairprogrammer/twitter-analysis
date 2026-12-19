@@ -108,8 +108,8 @@ stale_hours = 12                # cached bars younger than this are not re-downl
 max_symbols_per_refresh = 400   # cap on symbols downloaded per "Refresh prices" click
 download_workers = 12           # parallel Yahoo Finance connections during price refresh
 request_timeout_s = 6
-horizons = [1, 3, 5, 20]        # trading days for forward-return backtests
-scorecard_horizon = 5           # horizon used for hit rate / Follow-Fade verdicts
+horizons = [1, 3, 5, 10, 20]    # trading days for forward-return backtests
+scorecard_horizon = 10          # swing hold that scores authors (hit rate, Follow/Fade, evidence, Signal lab); always measured
 min_calls = 5                   # calls with outcomes needed before an author gets a verdict
 min_rr = 1.5                    # setups below this reward:risk are flagged
 near_entry_pct = 0.5            # within this % of entry counts as "At entry"
@@ -145,7 +145,10 @@ iv_rv_high = 1.3                # IV / realized above this = "IV above realized"
 [safety]
 min_price = 5.0                 # below this the ticker is flagged as a penny stock
 min_dollar_volume = 5000000     # 20-day average daily $ volume below this is flagged as thinly traded
-earnings_lookahead_days = 14    # flag earnings dates within this many days (covers the plan hold)
+earnings_lookahead_days = 14    # an "Earnings" flag (serious: ranked lower, no alert) within this many days;
+                                # later reports inside a full plan hold (~3 weeks) get a "Hold may cross earnings" note
+earnings_backfill_days = 180    # backtests mark holds that crossed a report: the pipeline saves past calendar days this far back
+earnings_backfill_per_run = 30  # at most this many past days fetched per pipeline run (one free Nasdaq request each; 0 = off)
 hype_window_days = 3            # mention burst window for the coordinated-hype check
 hype_new_author_days = 14       # an author first seen this recently counts as "new"
 hype_min_authors = 3
@@ -308,6 +311,21 @@ local_symbols = 8               # ... and the names your own sources called most
 max_candidates = 22
 calls_days = 3                  # your stored calls from this many days back count
 
+# "What your feeds are saying" on the Market brief page: one Gemini summary of the posts the X scrape and the
+# Stocktwits following-feed sync already stored, grouped by ticker (trade_ideas/combined/feed_digest.py).
+# One Gemini call per summary, and none when no new posts came in since the last one.
+[digest]
+enabled = true                  # false hides the section and the pipeline makes no summary
+model = ""                      # Gemini model; "" = [llm.models] gemini
+window_hours = 24               # posts from this many hours back ...
+max_window_hours = 72           # ... widened up to this when fewer than min_posts came in (nights, weekends)
+min_posts = 15
+max_posts = 150                 # at most this many posts sent (ones naming a ticker first, newest first)
+max_chars = 400                 # each post's text is cut to this many characters
+max_groups = 8                  # ticker groups in the summary
+interval_market_minutes = 60    # the pipeline writes one at most this often while the US market is open
+interval_minutes = 240          # ... and this often otherwise
+
 # 🤖 Ask about this page: a Gemini chat in every page's sidebar, grounded in what the page shows.
 [assistant]
 enabled = true
@@ -335,6 +353,7 @@ risk_per_trade_pct = 1.0        # % of the account lost if the stop is hit
 atr_stop_multiple = 1.5         # stop distance used when a post gives no stop
 max_open_positions = 8
 correlation_threshold = 0.7     # 60-day return correlation above this counts as the same bet
+correlation_top_n = 10          # "moves with" notes compare this many top ideas with each other
 
 # Alerts when a strong setup appears (sent by the pipeline after each ranking).
 [alerts]

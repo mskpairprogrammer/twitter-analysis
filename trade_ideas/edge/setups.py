@@ -169,6 +169,7 @@ class PlanResult:
     exit_px: float | None = None
     fill_date: str | None = None
     bars_held: int = 0
+    last_date: str | None = None  # the exit bar, or the last bar seen while still open (for earnings checks)
 
 
 def stop_exit(sign: int, stop: float, bar_open: object, after_fill_bar: bool) -> float:
@@ -212,6 +213,7 @@ def replay_plan(
     outcome = "Not triggered"
     exit_px: float | None = None
     fill_date: str | None = None
+    last_date: str | None = None
     held = 0
     for index, bar in enumerate(since.itertuples(index=False)):
         if pd.isna(bar.low) or pd.isna(bar.high):
@@ -225,15 +227,16 @@ def replay_plan(
         held = index - fill_index
         stop_hit = stop is not None and (bar.low <= stop if sign > 0 else bar.high >= stop)
         target_hit = held > 0 and target is not None and (bar.high >= target if sign > 0 else bar.low <= target)
+        day = str(bar.bar_date)
         if stop_hit:
             return PlanResult("Stopped out", stop_exit(sign, float(stop), getattr(bar, "open", None), held > 0),
-                              fill_date, held)
+                              fill_date, held, day)
         if target_hit:
-            return PlanResult("Target hit", float(target), fill_date, held)
-        outcome = "Open"
+            return PlanResult("Target hit", float(target), fill_date, held, day)
+        outcome, last_date = "Open", day
         if hold_for is not None and held >= hold_for:
-            return PlanResult("Timed out", float(bar.close), fill_date, held)
-    return PlanResult(outcome, exit_px, fill_date, held)
+            return PlanResult("Timed out", float(bar.close), fill_date, held, day)
+    return PlanResult(outcome, exit_px, fill_date, held, last_date)
 
 
 def annotate(

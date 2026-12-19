@@ -119,3 +119,49 @@ def upcoming(path: Path, symbols, start: date | None = None, days: int = 14) -> 
             (start.isoformat(), (start + timedelta(days)).isoformat(), *wanted),
         ).fetchall()
     return {symbol: day for symbol, day in rows}
+
+
+def fetched_ok(path: Path, start: date, end: date) -> set[str]:
+    """Days in ``[start, end]`` whose calendar was fetched successfully at least once."""
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        return {row[0] for row in db.execute(
+            "SELECT day FROM earnings_fetches WHERE status='ok' AND day BETWEEN ? AND ?",
+            (start.isoformat(), end.isoformat()),
+        )}
+
+
+def backfill(
+    path: Path, start: date, end: date, *, max_days: int = 30,
+    fetch: Callable[[str], list[tuple[str, str | None]]] = fetch_day, now: float | None = None,
+) -> dict[str, Any]:
+    """Fetch past weekdays in ``[start, end]`` that were never fetched successfully, newest first.
+
+    Unlike `refresh`, a past day that was fetched once is never fetched again (a past calendar doesn't
+    change), so this costs nothing once the window is filled. At most `max_days` requests per call, and it
+    stops after three failures in a row (the site is down or blocking: try again on the next run).
+    """
+    now = time.time() if now is None else now
+    have = fetched_ok(path, start, end)
+    missing = [d for d in reversed(_trading_days(start, (end - start).days)) if d not in have]
+    summary: dict[str, Any] = {"fetched": 0, "failed": {}, "missing": len(missing)}
+    streak = 0
+    for day in missing[:max(0, int(max_days))]:
+        try:
+            rows = fetch(day)
+        except Exception as error:  # noqa: BLE001 - never block callers
+            summary["failed"][day] = str(error)
+            streak += 1
+            if streak >= 3:
+                break
+            continue
+        streak = 0
+        with closing(medallion.connect(path)) as db:
+            ensure_schema(db)
+            db.execute("DELETE FROM earnings_calendar WHERE day=?", (day,))
+            db.executemany("INSERT OR REPLACE INTO earnings_calendar VALUES (?,?,?)", [(day, s, t) for s, t in rows])
+            db.execute("INSERT OR REPLACE INTO earnings_fetches VALUES (?,?,?)", (day, now, "ok"))
+            db.commit()
+        summary["fetched"] += 1
+    summary["missing"] -= summary["fetched"]
+    return summary
