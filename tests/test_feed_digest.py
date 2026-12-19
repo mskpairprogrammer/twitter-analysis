@@ -258,3 +258,42 @@ class PageTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AskGeminiRetryTests(unittest.TestCase):
+    class _Error(Exception):
+        def __init__(self, code):
+            super().__init__(f"{code} error")
+            self.code = code
+
+    def _ask(self, outcomes):
+        from unittest.mock import Mock
+
+        calls = []
+
+        def generate_content(**kwargs):
+            calls.append(kwargs)
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return Mock(text=outcome)
+
+        client = Mock()
+        client.models.generate_content.side_effect = generate_content
+        with patch("google.genai.Client", return_value=client), \
+                patch.object(feed_digest.extractors, "missing_key", return_value=None), \
+                patch.object(feed_digest, "_sleep", lambda seconds: None):
+            try:
+                return feed_digest.ask_gemini("gemini-test", {"posts": []}, 8), calls
+            except Exception as error:  # noqa: BLE001
+                return error, calls
+
+    def test_timeout_is_tried_again(self):
+        result, calls = self._ask([self._Error(504), '{"mood": "calm", "groups": []}'])
+        self.assertEqual(result.mood, "calm")
+        self.assertEqual(len(calls), 2)
+
+    def test_used_up_credits_fail_at_once(self):
+        result, calls = self._ask([self._Error(402), '{"mood": "calm", "groups": []}'])
+        self.assertIsInstance(result, self._Error)
+        self.assertEqual(len(calls), 1)

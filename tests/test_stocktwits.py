@@ -1605,6 +1605,7 @@ class PageTests(unittest.TestCase):
                     [
                         "rank", "source", "ticker", "url", "author", "thesis", "direction",
                         "created_at", "entry", "target", "stop", "score", "evidence", "safety_flags", "rationale",
+                        "moves_with",
                     ],
                 )
                 self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["NEWX", "OLDST", "NEWST"])
