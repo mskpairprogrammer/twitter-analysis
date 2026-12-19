@@ -20,7 +20,7 @@ from trade_ideas.core import settings
 PROJECT_DIR = settings.ROOT
 LOG_DIR = PROJECT_DIR / "logs"
 LOCK_FILE = LOG_DIR / "adhoc.lock"
-SCHEDULE_SCRIPT = PROJECT_DIR / "scripts" / "scripts\schedule_task.ps1"
+SCHEDULE_SCRIPT = PROJECT_DIR / "scripts" / "schedule_task.ps1"
 STALE_AFTER = timedelta(minutes=settings.get("adhoc.stale_run_minutes"))
 MAX_POSTS = 5000  # upper bounds accepted by the Admin forms
 MAX_SCROLLS = 2000
@@ -548,7 +548,7 @@ def delete_schedule() -> None:
 
 # ------------------------------------------------------- Stocktwits auto-sync schedule
 
-STOCKTWITS_SCHEDULE_SCRIPT = PROJECT_DIR / "scripts" / "scripts\schedule_stocktwits.ps1"
+STOCKTWITS_SCHEDULE_SCRIPT = PROJECT_DIR / "scripts" / "schedule_stocktwits.ps1"
 MIN_INTERVAL_MINUTES = 5
 MAX_INTERVAL_MINUTES = 1440
 
@@ -633,7 +633,7 @@ def delete_stocktwits_schedule() -> None:
 
 # ------------------------------------------------------- full pipeline schedule
 
-PIPELINE_SCHEDULE_SCRIPT = PROJECT_DIR / "scripts" / "scripts\schedule_pipeline.ps1"
+PIPELINE_SCHEDULE_SCRIPT = PROJECT_DIR / "scripts" / "schedule_pipeline.ps1"
 
 
 def pipeline_task_name() -> str:

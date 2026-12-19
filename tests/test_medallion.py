@@ -1379,3 +1379,43 @@ class MarketTimezoneTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GeminiConsolidatorRetryTests(unittest.TestCase):
+    class _Error(Exception):
+        def __init__(self, code: int) -> None:
+            super().__init__(f"{code} error")
+            self.code = code
+
+    def _consolidator(self, outcomes: list):
+        calls = []
+
+        def generate_content(**kwargs):
+            calls.append(kwargs)
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return Mock(text=outcome)
+
+        client = Mock()
+        client.models.generate_content.side_effect = generate_content
+        consolidator = combined_rankings.GeminiConsolidator("gemini-test", client=client)
+        consolidator.sleep = lambda seconds: None
+        return consolidator, calls
+
+    def test_timeout_is_tried_again(self):
+        consolidator, calls = self._consolidator([self._Error(504), '{"picks": []}'])
+        self.assertEqual(consolidator.rank([], [], 5), [])
+        self.assertEqual(len(calls), 2)
+
+    def test_used_up_credits_fail_at_once(self):
+        consolidator, calls = self._consolidator([self._Error(402), '{"picks": []}'])
+        with self.assertRaisesRegex(RuntimeError, "gemini:gemini-test: 402"):
+            consolidator.rank([], [], 5)
+        self.assertEqual(len(calls), 1)
+
+    def test_gives_up_after_three_busy_answers(self):
+        consolidator, calls = self._consolidator([self._Error(503), self._Error(504), self._Error(503)])
+        with self.assertRaisesRegex(RuntimeError, "503"):
+            consolidator.rank([], [], 5)
+        self.assertEqual(len(calls), 3)
