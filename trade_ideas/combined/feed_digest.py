@@ -24,6 +24,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -36,8 +37,11 @@ from trade_ideas.core import markets
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
 
+GEMINI_TRIES = 3  # attempts when Gemini is busy, times out or is rate-limited
+GEMINI_RETRY_PAUSE_S = 10
 PROMPT_VERSION = "1"  # part of the cache key: bump when PROMPT or the post format changes
 _LOCK = threading.Lock()
+_sleep = time.sleep  # tests replace it
 _CASHTAG = re.compile(r"\$([A-Za-z][A-Za-z0-9.]{0,9})\b")
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS feed_digests (
@@ -248,12 +252,22 @@ def ask_gemini(model: str, payload: dict[str, Any], max_groups: int) -> Digest:
     if missing := extractors.missing_key("gemini"):
         raise ValueError(f"Set {missing} in .env to summarize your feeds")
     client = genai.Client(http_options=types.HttpOptions(timeout=180_000))
-    response = client.models.generate_content(
-        model=model, contents=json.dumps(payload, separators=(",", ":"), ensure_ascii=False),
-        config=types.GenerateContentConfig(system_instruction=PROMPT.format(max_groups=max_groups),
-                                           response_mime_type="application/json", response_schema=Digest,
-                                           temperature=0.2),
-    )
+    for attempt in range(GEMINI_TRIES):
+        try:
+            response = client.models.generate_content(
+                model=model, contents=json.dumps(payload, separators=(",", ":"), ensure_ascii=False),
+                config=types.GenerateContentConfig(system_instruction=PROMPT.format(max_groups=max_groups),
+                                                   response_mime_type="application/json", response_schema=Digest,
+                                                   temperature=0.2),
+            )
+            break
+        except Exception as error:
+            # Busy, timed out (5xx such as 503 / 504) or rate-limited (429): usually fine a little later.
+            # Not 402 (prepaid credits used up) or other 4xx: those fail the same way again.
+            code = getattr(error, "code", None)
+            if not (isinstance(code, int) and (code >= 500 or code == 429)) or attempt == GEMINI_TRIES - 1:
+                raise
+            _sleep(GEMINI_RETRY_PAUSE_S * (attempt + 1))
     if not response.text:
         raise ValueError("Gemini returned no summary")
     return Digest.model_validate_json(response.text)
