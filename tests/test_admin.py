@@ -532,3 +532,11 @@ class AdminPageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScheduleScriptPathTests(unittest.TestCase):
+    def test_schedule_scripts_exist(self):
+        # The Admin page runs these with powershell -File; a wrong path fails only when you click Save.
+        for script in (admin_ops.SCHEDULE_SCRIPT, admin_ops.STOCKTWITS_SCHEDULE_SCRIPT,
+                       admin_ops.PIPELINE_SCHEDULE_SCRIPT):
+            self.assertTrue(script.is_file(), script)
