@@ -554,7 +554,7 @@ class EdgePageTests(unittest.TestCase):
                 db.executemany(
                     "INSERT OR REPLACE INTO price_bars (symbol,bar_date,open,high,low,close,volume) VALUES (?,?,?,?,?,?,?)",
                     [(r.symbol, r.bar_date, r.open, r.high, r.low, r.close, r.volume)
-                     for r in make_bars(f"T{i}", [100, 105, 110, 115, 120, 125, 130]).itertuples(index=False)],
+                     for r in make_bars(f"T{i}", [100 + 5 * day for day in range(13)]).itertuples(index=False)],
                 )
                 db.commit()
         with contextlib.closing(medallion.connect(path)) as db:

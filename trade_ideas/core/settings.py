@@ -199,6 +199,28 @@ def brief() -> dict[str, Any]:
         return dict(BRIEF_DEFAULTS)
 
 
+DIGEST_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "model": "",
+    "window_hours": 24,
+    "max_window_hours": 72,
+    "min_posts": 15,
+    "max_posts": 150,
+    "max_chars": 400,
+    "max_groups": 8,
+    "interval_market_minutes": 60,
+    "interval_minutes": 240,
+}
+
+
+def digest() -> dict[str, Any]:
+    """Feed summary settings with defaults (`[digest]` in config.toml)."""
+    try:
+        return {**DIGEST_DEFAULTS, **section("digest")}
+    except KeyError:
+        return dict(DIGEST_DEFAULTS)
+
+
 ASSISTANT_DEFAULTS: dict[str, Any] = {
     "enabled": True,
     "model": "",
@@ -250,8 +272,8 @@ def edge() -> dict[str, Any]:
         "max_symbols_per_refresh": 400,
         "download_workers": 12,
         "request_timeout_s": 6,
-        "horizons": [1, 3, 5, 20],
-        "scorecard_horizon": 5,
+        "horizons": [1, 3, 5, 10, 20],
+        "scorecard_horizon": 10,
         "min_calls": 5,
         "min_rr": 1.5,
         "near_entry_pct": 0.5,
@@ -283,9 +305,15 @@ def edge() -> dict[str, Any]:
         "auto_journal_top": 3,
     }
     try:
-        return {**defaults, **section("edge")}
+        merged = {**defaults, **section("edge")}
     except KeyError:
-        return defaults
+        merged = defaults
+    # The scoring horizon must be measured, or author records and verdicts come back empty.
+    horizon = int(merged["scorecard_horizon"])
+    measured = [int(h) for h in merged["horizons"]]
+    if horizon not in measured:
+        merged["horizons"] = sorted(measured + [horizon])
+    return merged
 
 
 SAFETY_DEFAULTS: dict[str, Any] = {
@@ -295,6 +323,8 @@ SAFETY_DEFAULTS: dict[str, Any] = {
     "hype_window_days": 3,
     "hype_new_author_days": 14,
     "hype_min_authors": 3,
+    "earnings_backfill_days": 180,
+    "earnings_backfill_per_run": 30,
 }
 RISK_DEFAULTS: dict[str, Any] = {
     "account_size": 25_000,
@@ -302,6 +332,7 @@ RISK_DEFAULTS: dict[str, Any] = {
     "atr_stop_multiple": 1.5,
     "max_open_positions": 8,
     "correlation_threshold": 0.7,
+    "correlation_top_n": 10,
 }
 ALERT_DEFAULTS: dict[str, Any] = {
     "enabled": True,
