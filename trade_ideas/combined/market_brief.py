@@ -10,7 +10,9 @@ Each brief is built in two steps and saved, so the Market brief page always has 
    regime (calm / choppy / stressed, with any side that has lost money in that state muted). For the top
    `why_symbols` trending names it also reads their most-engaged Stocktwits posts right now, and it puts
    candidates whose daily moves have tracked each other over the last `theme_days` sessions into theme
-   groups (average correlation of daily returns at least `theme_min_corr`).
+   groups (average correlation of daily returns at least `theme_min_corr`). For the `mood_symbols` busiest
+   names it reads Stocktwits' daily mood history, so each has how far its mood moved over `mood_days`
+   sessions and whether that agrees with the price move (see `mood_read`).
 2. **Write**: Gemini turns that snapshot into a short backdrop and a handful of ideas (stance, the signal
    behind it, what argues against it, and a plan with a trigger and a stop), using only the numbers given,
    plus one line per trending name on why people are talking about it, from those posts only, and a name
@@ -74,6 +76,10 @@ side is muted, don't give it high confidence; prefer the other stance, `watch` o
 `trending_posts` has, for some trending symbols, their most-engaged Stocktwits posts right now (`text`,
 `likes`). `themes` lists groups of candidate symbols whose daily moves have tracked each other lately
 (`corr`: average correlation of daily returns; `chg_5d_pct`: the group's average 5-day move).
+Per candidate, `mood` (when known) has the Stocktwits mood score now (0-100), `change`: how many points it
+moved over `days` sessions, and `vs_price`: `momentum` when the mood moved with the 5-day price move,
+`contrarian` when it moved against it (the crowd buying a falling stock or souring on a rising one). Treat
+momentum as support for trading with the trend and contrarian as a warning or a fade setup, and say which.
 
 Write:
 - `backdrop`: 2-3 sentences on the market (index trend, risk mood, this week's key events from the data).
@@ -223,6 +229,16 @@ def stocktwits_data(cfg: dict[str, Any], local_symbols: list[str], *, run: Calla
                 continue
             if posts := top_posts(page, int(cfg["why_posts"])):
                 out["trending_posts"][item["symbol"]] = posts
+        out["mood_history"] = {}
+        for symbol in list(out["sentiment"])[: int(cfg["mood_symbols"])]:
+            try:
+                found = await session.call("get_sentiment_history", symbol=symbol, zoom="1M")
+            except stocktwits_client.BudgetExceededError:
+                break
+            except stocktwits_client.StocktwitsError:
+                continue
+            if isinstance(found, dict) and found.get("series"):
+                out["mood_history"][symbol] = found["series"]
         return out
 
     return run(work)
@@ -267,6 +283,45 @@ def price_action(path: Path, symbols: list[str]) -> dict[str, dict[str, float | 
             "atr_pct": round(tech["atr_pct"], 1) if tech["atr_pct"] is not None else None,
         }
     return out
+
+
+def mood_change(series: list[dict[str, Any]] | None, now: float | None, moment: datetime,
+                days: int) -> dict[str, Any] | None:
+    """How far the mood moved: `now` (the live score) against the daily bucket `days` sessions back.
+
+    Only buckets that had closed before `moment` count (Stocktwits stamps each day at 23:59:59 New York
+    time, so today's unfinished bucket is never used). Returns ``{"then", "then_at", "change"}`` or None."""
+    if now is None or not series:
+        return None
+    done = []
+    for bucket in series:
+        try:
+            at = datetime.fromisoformat(str(bucket.get("time")).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if at.tzinfo and at < moment and bucket.get("value") is not None:
+            done.append((at, float(bucket["value"])))
+    done.sort()
+    if len(done) < int(days):
+        return None
+    at, then = done[-int(days)]
+    return {"then": round(then), "then_at": at.date().isoformat(), "change": round(float(now) - then)}
+
+
+def mood_read(change: float | None, price_5d_pct: float | None, *, min_move: float,
+              min_price_pct: float) -> dict[str, str] | None:
+    """Does the mood move agree with the price move? ``{"vs_price": momentum | contrarian, "text"}`` or None
+    when either move is too small to say (under `min_move` points or `min_price_pct` %)."""
+    if change is None or price_5d_pct is None or abs(change) < min_move or abs(price_5d_pct) < min_price_pct:
+        return None
+    mood_up, price_up = change > 0, price_5d_pct > 0
+    if mood_up and price_up:
+        return {"vs_price": "momentum", "text": "the crowd grew more bullish as the price rose"}
+    if not mood_up and not price_up:
+        return {"vs_price": "momentum", "text": "the crowd grew more bearish as the price fell"}
+    if mood_up:
+        return {"vs_price": "contrarian", "text": "the crowd grew more bullish while the price fell"}
+    return {"vs_price": "contrarian", "text": "the crowd grew more bearish while the price rose"}
 
 
 def themes(bars: pd.DataFrame, symbols: list[str], *, as_of: str, days: int, min_corr: float,
@@ -366,6 +421,38 @@ def regime_snapshot(view: dict[str, Any]) -> dict[str, Any]:
             "muted": dict(view["muted"])}
 
 
+def mood_row(st: dict[str, Any], symbol: str, price: dict[str, Any] | None, moment: datetime,
+             cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """A candidate's `mood`: score and bull/bear split now, the change over `mood_days`, and mood vs price."""
+    now = (st.get("sentiment") or {}).get(symbol) or {}
+    if now.get("score") is None:
+        return None
+    days = int(cfg["mood_days"])
+    moved = mood_change((st.get("mood_history") or {}).get(symbol), now.get("score"), moment, days)
+    bull = now.get("bullish_pct")
+    out: dict[str, Any] = {"score": now["score"], "days": days, "change": moved["change"] if moved else None,
+                           "since": moved["then_at"] if moved else None,
+                           "bullish_pct": round(float(bull)) if bull is not None else None}
+    read = mood_read(out["change"], (price or {}).get("chg_5d_pct"), min_move=float(cfg["mood_min_move"]),
+                     min_price_pct=float(cfg["mood_min_price_pct"]))
+    out["vs_price"], out["read"] = (read["vs_price"], read["text"]) if read else (None, None)
+    return out
+
+
+def latest_moods(path: Path) -> tuple[str | None, dict[str, dict[str, Any]]]:
+    """``(when, {symbol: mood})`` from the newest brief, for pages that show the crowd's mood without calling
+    Stocktwits. Empty when no brief has moods yet."""
+    brief = latest(path)
+    if not brief or not brief["snapshot"]:
+        return None, {}
+    moods = {}
+    for row in brief["snapshot"].get("candidates") or []:
+        if row.get("mood"):
+            moods[str(row["symbol"]).upper()] = row["mood"]
+            moods.setdefault(markets.market_of(str(row["symbol"])), row["mood"])
+    return brief["at"], moods
+
+
 def gather(path: Path, *, now: datetime | None = None, stocktwits: Callable[..., dict[str, Any]] | None = None,
            refresh_prices: bool = True) -> dict[str, Any]:
     """The snapshot a brief is written from (see the module docstring). Never raises for one bad source."""
@@ -376,7 +463,7 @@ def gather(path: Path, *, now: datetime | None = None, stocktwits: Callable[...,
     calls = local_calls(path, int(cfg["calls_days"]), today)
     busiest = sorted(calls, key=lambda m: -sum(v for side in calls[m].values() for v in side.values()))
     st: dict[str, Any] = {"trending": [], "watchlist": None, "mentions": [], "sentiment": {}, "watchlist_messages": 0,
-                          "trending_posts": {}}
+                          "trending_posts": {}, "mood_history": {}}
     try:
         st = (stocktwits or stocktwits_data)(cfg, busiest[:10])
     except Exception as error:  # noqa: BLE001 - the brief still works from stored data
@@ -418,6 +505,7 @@ def gather(path: Path, *, now: datetime | None = None, stocktwits: Callable[...,
             "price": prices.get(quoted),
             "earnings": upcoming.get(quoted),
             "gamma": levels.get(quoted),
+            "mood": mood_row(st, symbol, prices.get(quoted), moment, cfg),
         })
     groups: list[dict[str, Any]] = []
     try:
@@ -516,6 +604,7 @@ def checked(brief: Brief, snapshot: dict[str, Any]) -> Brief:
 def saved(snapshot: dict[str, Any]) -> dict[str, Any]:
     """The snapshot as stored: post texts dropped (strangers' words), how many were read per symbol kept."""
     out = dict(snapshot)
+    out.pop("mood_history", None)  # already boiled down into each candidate's `mood`
     if "trending_posts" in out:
         out["trending_posts_read"] = {s: len(p) for s, p in (out.pop("trending_posts") or {}).items()}
     return out
