@@ -127,7 +127,7 @@ def _side_of(stance: str) -> str | None:
     return {"long": "long", "short": "short"}.get(stance)
 
 
-def idea_card(idea: dict, row: dict | None, muted: dict[str, str] | None = None) -> None:
+def idea_card(idea: dict, row: dict | None, muted: dict[str, str] | None = None, why: str | None = None) -> None:
     icon, label = STANCES.get(idea["stance"], ("•", idea["stance"].title()))
     with st.container(border=True):
         top, right = st.columns([5, 1])
@@ -142,6 +142,8 @@ def idea_card(idea: dict, row: dict | None, muted: dict[str, str] | None = None)
         side = _side_of(idea["stance"])
         if muted and side in muted:
             st.warning(f"🔇 {side.title()}s are muted in today's market: {muted[side]}.")
+        if why:
+            st.caption(f"🔥 Trending on Stocktwits: {_md(why)}")
         if strip := data_strip(row):
             st.caption(strip)
 
@@ -153,7 +155,44 @@ def refresh_button(path: Path, slot) -> None:
         bg_ui.start(path, "market_brief")
 
 
-def tables(snapshot: dict) -> None:
+def why_lines(brief: dict | None) -> dict[str, str]:
+    """{symbol: why it's trending} from a saved brief (older briefs have none)."""
+    return {w["symbol"]: w["why"] for w in ((brief or {}).get("trending_why") or []) if w.get("symbol")}
+
+
+def trending_line(item: dict, why: str | None, row: dict | None) -> str:
+    """"**ORCL** +0.4% · 7 watchers · Stocktwits 60: earnings beat" for the trending section."""
+    symbol = str(item.get("symbol") or "")
+    parts = [f"**[{symbol}](https://stocktwits.com/symbol/{symbol})**"]
+    if item.get("change_pct") is not None:
+        parts.append(f"{float(item['change_pct']):+.1f}% today")
+    if (score := ((row or {}).get("stocktwits_sentiment") or {}).get("score")) is not None:
+        parts.append(f"Stocktwits {score}")
+    head = " · ".join(parts)
+    return f"{head}: {_md(why)}" if why else head
+
+
+def trending_section(brief: dict | None, snapshot: dict) -> None:
+    """🔥 Why it's trending: one line per trending name, written from its top Stocktwits posts."""
+    why = why_lines(brief)
+    trending = snapshot.get("trending") or []
+    if not trending:
+        return
+    rows = {r["symbol"]: r for r in snapshot.get("candidates", [])}
+    st.divider()
+    st.subheader("🔥 Why it's trending")
+    read = snapshot.get("trending_posts_read") or {}
+    explained = [t for t in trending if t.get("symbol") in why]
+    if not explained:
+        st.caption("No reasons for this brief: it was written before this was added, or Stocktwits posts couldn't "
+                   "be read. The full trending list is below.")
+        return
+    st.markdown("\n".join(f"- {trending_line(t, why[t['symbol']], rows.get(t['symbol']))}" for t in explained))
+    st.caption(f"From each name's most-engaged Stocktwits posts when the brief was written ({sum(read.values())} "
+               "posts read). These are what posters say, not checked facts.")
+
+
+def tables(snapshot: dict, why: dict[str, str] | None = None) -> None:
     rows = {r["symbol"]: r for r in snapshot.get("candidates", [])}
     with st.expander(f"🔥 Trending on Stocktwits ({len(snapshot.get('trending', []))})"):
         trending = pd.DataFrame(snapshot.get("trending", []))
@@ -162,10 +201,13 @@ def tables(snapshot: dict) -> None:
         else:
             trending["sentiment"] = trending["symbol"].map(
                 lambda s: (rows.get(s, {}).get("stocktwits_sentiment") or {}).get("score"))
+            if why:
+                trending["why"] = trending["symbol"].map(lambda s: why.get(s))
             st.dataframe(trending, hide_index=True, width="stretch", column_config={
                 "change_pct": st.column_config.NumberColumn("change", format="%+.2f%%"),
                 "price": st.column_config.NumberColumn(format="$%.2f"),
                 "sentiment": st.column_config.NumberColumn("Stocktwits score"),
+                "why": st.column_config.TextColumn("why it's trending"),
             })
     watchlist = snapshot.get("watchlist") or "watchlist"
     with st.expander(f"👀 What your {watchlist} is talking about ({snapshot.get('watchlist_messages', 0)} messages)"):
@@ -242,7 +284,7 @@ def digest_section(path: Path) -> None:
 
 
 def brief_section(path: Path, head, muted: dict[str, str] | None = None) -> dict | None:
-    """The newest (or chosen) Market brief: backdrop and idea cards. Returns its snapshot, or None."""
+    """The newest (or chosen) Market brief: backdrop and idea cards. Returns the brief (with its snapshot), or None."""
     cfg = settings.brief()
     past = market_brief.history(path)
     choices = [b for b in past if b["status"] == "ok"]
@@ -274,11 +316,12 @@ def brief_section(path: Path, head, muted: dict[str, str] | None = None) -> dict
     st.markdown(f"> {brief['brief']['backdrop']}")
     rows = {r["symbol"]: r for r in snapshot.get("candidates", [])}
     ideas = brief["brief"].get("ideas", [])
+    why = why_lines(brief["brief"])
     columns = st.columns(2)
     for index, idea in enumerate(ideas):
         with columns[index % 2]:
-            idea_card(idea, rows.get(idea["symbol"]), muted)
-    return snapshot
+            idea_card(idea, rows.get(idea["symbol"]), muted, why.get(idea["symbol"]))
+    return {**brief, "snapshot": snapshot}
 
 
 def main() -> None:
@@ -291,10 +334,12 @@ def main() -> None:
     bg_ui.show(path, "market_brief", "Reading Stocktwits and your data, then writing the brief…")
 
     muted = regime_section(path)
-    snapshot = brief_section(path, head, muted)
+    brief = brief_section(path, head, muted)
+    if brief is not None:
+        trending_section(brief["brief"], brief["snapshot"])
     digest_section(path)
-    if snapshot is not None:
-        tables(snapshot)
+    if brief is not None:
+        tables(brief["snapshot"], why_lines(brief["brief"]))
 
 
 main()

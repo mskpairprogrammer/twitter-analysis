@@ -37,6 +37,12 @@ class FakeSession:
             ], "more": False, "cursor": {"max": 1}}
         if tool == "get_sentiment":
             return {"score": 60, "label": "BULLISH", "bullish_pct": 70.0}
+        if tool == "get_symbol_messages":
+            return {"messages": [
+                {"body": f"${args['symbol']} $SPY", "likes": 50},  # tickers only: dropped
+                {"body": f"${args['symbol']} beat on cloud revenue and raised the full year guide", "likes": 2},
+                {"body": f"${args['symbol']} looks stretched here after a big run, taking profits", "likes": 9},
+            ]}
         raise AssertionError(tool)
 
 
@@ -51,7 +57,7 @@ class BriefTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "brief.db"
-        self.cfg = {**settings.BRIEF_DEFAULTS, "sentiment_symbols": 3}
+        self.cfg = {**settings.BRIEF_DEFAULTS, "sentiment_symbols": 3, "why_symbols": 1}
         patcher = patch.object(settings, "brief", side_effect=lambda: self.cfg)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -64,6 +70,35 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(out["mentions"][0], {"symbol": "MU", "messages": 3, "bullish": 1, "bearish": 1})
         # Sentiment for the busiest names first, capped at sentiment_symbols.
         self.assertEqual([a["symbol"] for t, a in session.calls if t == "get_sentiment"], ["MU", "NVDA", "ORCL"])
+        # Top posts for the first why_symbols trending names: real text only, most-liked first.
+        self.assertEqual([a for t, a in session.calls if t == "get_symbol_messages"],
+                         [{"symbol": "ORCL", "filter": "top", "limit": 20}])
+        self.assertEqual([p["likes"] for p in out["trending_posts"]["ORCL"]], [9, 2])
+
+    def test_top_posts_clip_long_text_and_keep_the_most_liked(self):
+        page = {"messages": [{"body": "word " * 200, "likes": 1}, {"body": "$A $B $C", "likes": 99},
+                             {"body": "short squeeze talk on $GME today", "likes": 5}, {"body": None}]}
+        posts = market_brief.top_posts(page, 5)
+        self.assertEqual([p["likes"] for p in posts], [5, 1])
+        self.assertLessEqual(len(posts[1]["text"]), market_brief.POST_CHARS)
+        self.assertEqual(market_brief.top_posts(page, 1), posts[:1])
+        self.assertEqual(market_brief.top_posts(None, 3), [])
+
+    def test_why_lines_only_for_names_whose_posts_were_read_and_posts_are_not_saved(self):
+        snap = {"notes": [], "candidates": [], "trending": [{"symbol": "ORCL"}, {"symbol": "RH"}],
+                "trending_posts": {"ORCL": [{"text": "beat and raise", "likes": 3}]}}
+        made = brief("MU").model_copy(update={"trending_why": [
+            market_brief.TrendingWhy(symbol="$orcl", why="  earnings beat,   raised guidance "),
+            market_brief.TrendingWhy(symbol="ORCL", why="a second line"),
+            market_brief.TrendingWhy(symbol="RH", why="made up: no posts were read")]})
+        seen = []
+        saved = market_brief.make(self.path, gather_fn=lambda _p: snap, ask=lambda m, s: seen.append(s) or made, now=NOW)
+        self.assertIn("trending_posts", seen[0])  # Gemini reads the posts ...
+        self.assertEqual(saved["brief"]["trending_why"], [{"symbol": "ORCL", "why": "earnings beat, raised guidance"}])
+        self.assertNotIn("trending_posts", saved["snapshot"])  # ... but they aren't stored
+        self.assertEqual(saved["snapshot"]["trending_posts_read"], {"ORCL": 1})
+        # Briefs saved before this change load with no why-lines.
+        self.assertEqual(market_brief.Brief.model_validate_json('{"backdrop": "x", "ideas": []}').trending_why, [])
 
     def gather(self, stocktwits):
         prices = {s: {"close": 100.0, "as_of": "2026-12-11", "chg_1d_pct": 1.0, "chg_5d_pct": -3.0, "vs_50d_pct": -5.0,
@@ -86,6 +121,7 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(snap["backdrop"]["market_regime"]["state"], "unknown")  # no index prices cached
         self.assertEqual(snap["backdrop"]["market_regime"]["muted"], {})
         self.assertEqual(snap["notes"], [])
+        self.assertEqual(list(snap["trending_posts"]), ["ORCL"])
 
     def test_gather_without_stocktwits_still_uses_your_data(self):
         def down(_cfg, _local):
@@ -144,6 +180,25 @@ class BriefTests(unittest.TestCase):
             self.assertIn("MU idea", text)
             self.assertTrue(any("X 29↑ 6↓" in c.value and "earnings 2026-12-17" in c.value for c in at.caption))
             self.assertTrue(any("Stocktwits unavailable" in w.value for w in at.warning))
+            self.assertTrue(any("No reasons for this brief" in c.value for c in at.caption))
+
+    def test_page_says_why_each_name_is_trending(self):
+        snap = {"notes": [], "mentions": [], "trending": [{"symbol": "MU", "change_pct": 3.2}, {"symbol": "RH", "change_pct": -22.6}],
+                "trending_posts": {"MU": [{"text": "x", "likes": 1}], "RH": [{"text": "y", "likes": 1}]},
+                "candidates": [{"symbol": "MU", "stocktwits_sentiment": {"score": 71, "label": "BULLISH"}}]}
+        made = brief("MU").model_copy(update={"trending_why": [
+            market_brief.TrendingWhy(symbol="MU", why="memory prices up, $200 target talk"),
+            market_brief.TrendingWhy(symbol="RH", why="guidance cut")]})
+        market_brief.make(self.path, gather_fn=lambda _p: snap, ask=lambda m, s: made)
+        page = str(ROOT / "trade_ideas" / "pages" / "combined" / "brief_page.py")
+        with patch.dict(os.environ, {"DB_PATH": str(self.path)}):
+            at = AppTest.from_file(page, default_timeout=30).run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        text = " ".join(m.value for m in at.markdown)
+        self.assertIn("Why it's trending", " ".join(h.value for h in at.subheader))
+        self.assertIn("+3.2% today · Stocktwits 71: memory prices up, \\$200 target talk", text)
+        self.assertIn("-22.6% today: guidance cut", text)
+        self.assertTrue(any("Trending on Stocktwits: memory prices up" in c.value for c in at.caption))  # on MU's card
 
 
     def test_page_mutes_longs_in_a_stressed_market(self):

@@ -7,9 +7,12 @@ Each brief is built in two steps and saved, so the Market brief page always has 
    your stored X / Stocktwits-feed / YouTube calls over the last `calls_days`, price action from daily
    bars (1-day and 5-day change, distance from the 50-day average and the 52-week high), and upcoming
    earnings. The market backdrop adds SPY, QQQ, the YouTube channel agreement panel and the market
-   regime (calm / choppy / stressed, with any side that has lost money in that state muted).
+   regime (calm / choppy / stressed, with any side that has lost money in that state muted). For the top
+   `why_symbols` trending names it also reads their most-engaged Stocktwits posts right now.
 2. **Write**: Gemini turns that snapshot into a short backdrop and a handful of ideas (stance, the signal
-   behind it, what argues against it, and a plan with a trigger and a stop), using only the numbers given.
+   behind it, what argues against it, and a plan with a trigger and a stop), using only the numbers given,
+   plus one line per trending name on why people are talking about it, from those posts only. The posts
+   themselves are not saved with the brief (only how many were read), since they can hold anything.
 
 If Stocktwits can't be reached (sign-in expired, rate limit), the brief is still written from your stored
 calls and prices, and says so. The pipeline refreshes it every `interval_market_minutes` while the US
@@ -36,6 +39,7 @@ from trade_ideas.core import markets
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
 
+POST_CHARS = 280  # each top post is clipped to this many characters before Gemini reads it
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS market_briefs (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -64,6 +68,8 @@ action and gamma, and which way YouTube channels agree on markets. Use walls as 
 `backdrop.market_regime` has today's market state (calm, choppy or stressed, from the index trend, the VIX
 and the 10-year yield) and `muted`: sides (long or short) whose past calls lost money in this state. When a
 side is muted, don't give it high confidence; prefer the other stance, `watch` or `avoid`, and say why.
+`trending_posts` has, for some trending symbols, their most-engaged Stocktwits posts right now (`text`,
+`likes`).
 
 Write:
 - `backdrop`: 2-3 sentences on the market (index trend, risk mood, this week's key events from the data).
@@ -80,6 +86,11 @@ Write:
     last close, the 50-day average, a % below), and when to exit. Never hold through earnings unless
     the stance is `event`, and then prefer defined-risk options.
   * `confidence`: low | medium | high. High only when 3+ independent signals agree with the trend.
+- `trending_why`: one entry per symbol in `trending_posts`: `symbol` as given, and `why`: under 15 words on
+  why people are talking about it, from those posts only (for example "earnings beat and raised guidance",
+  "valuation worries after the run", "short squeeze talk"). Say what the posters say, not whether it's true.
+  When the posts give no reason (jokes, tickers only), write "no clear reason in the posts". Never repeat
+  names, addresses or other details about private people, insults or links.
 Use only the data given; don't invent news, prices or levels. Plain language, no hype, no disclaimers."""
 
 
@@ -93,9 +104,15 @@ class Idea(BaseModel):
     confidence: Literal["low", "medium", "high"]
 
 
+class TrendingWhy(BaseModel):
+    symbol: str
+    why: str
+
+
 class Brief(BaseModel):
     backdrop: str
     ideas: list[Idea] = Field(default_factory=list)
+    trending_why: list[TrendingWhy] = Field(default_factory=list)  # older briefs have none
 
 
 def ensure_schema(db) -> None:
@@ -116,6 +133,22 @@ def _mentions(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             bulls[symbol] += message.get("sentiment") == "Bullish"
             bears[symbol] += message.get("sentiment") == "Bearish"
     return [{"symbol": s, "messages": n, "bullish": bulls[s], "bearish": bears[s]} for s, n in counts.most_common()]
+
+
+def top_posts(page: Any, keep: int) -> list[dict[str, Any]]:
+    """The posts worth reading from a `get_symbol_messages(filter="top")` page: text clipped to POST_CHARS,
+    with likes; posts that are only cashtags or a few words are dropped, most-liked first."""
+    import re
+
+    out = []
+    for message in (page or {}).get("messages") or []:
+        text = " ".join(str(message.get("body") or "").split())
+        words = re.sub(r"\$[A-Za-z][A-Za-z0-9.]{0,9}", "", text).split()
+        if len(words) < 4:
+            continue
+        clipped = text if len(text) <= POST_CHARS else text[: POST_CHARS - 1].rstrip() + "…"
+        out.append({"text": clipped, "likes": int(message.get("likes") or 0)})
+    return sorted(out, key=lambda p: -p["likes"])[: int(keep)]
 
 
 def stocktwits_data(cfg: dict[str, Any], local_symbols: list[str], *, run: Callable | None = None) -> dict[str, Any]:
@@ -164,6 +197,17 @@ def stocktwits_data(cfg: dict[str, Any], local_symbols: list[str], *, run: Calla
             if isinstance(found, dict):
                 out["sentiment"][symbol] = {"score": found.get("score"), "label": found.get("label"),
                                             "bullish_pct": found.get("bullish_pct")}
+        out["trending_posts"] = {}
+        for item in out["trending"][: int(cfg["why_symbols"])]:
+            try:
+                page = await session.call("get_symbol_messages", symbol=item["symbol"], filter="top",
+                                          limit=int(cfg["why_fetch"]))
+            except stocktwits_client.BudgetExceededError:
+                break
+            except stocktwits_client.StocktwitsError:
+                continue
+            if posts := top_posts(page, int(cfg["why_posts"])):
+                out["trending_posts"][item["symbol"]] = posts
         return out
 
     return run(work)
@@ -265,7 +309,8 @@ def gather(path: Path, *, now: datetime | None = None, stocktwits: Callable[...,
     notes: list[str] = []
     calls = local_calls(path, int(cfg["calls_days"]), today)
     busiest = sorted(calls, key=lambda m: -sum(v for side in calls[m].values() for v in side.values()))
-    st: dict[str, Any] = {"trending": [], "watchlist": None, "mentions": [], "sentiment": {}, "watchlist_messages": 0}
+    st: dict[str, Any] = {"trending": [], "watchlist": None, "mentions": [], "sentiment": {}, "watchlist_messages": 0,
+                          "trending_posts": {}}
     try:
         st = (stocktwits or stocktwits_data)(cfg, busiest[:10])
     except Exception as error:  # noqa: BLE001 - the brief still works from stored data
@@ -325,6 +370,7 @@ def gather(path: Path, *, now: datetime | None = None, stocktwits: Callable[...,
         "at": moment.isoformat(timespec="seconds"), "today": today.isoformat(), "notes": notes,
         "watchlist": st.get("watchlist"), "watchlist_messages": st.get("watchlist_messages", 0),
         "trending": st["trending"], "mentions": st["mentions"][:20],
+        "trending_posts": st.get("trending_posts") or {},
         "backdrop": {"prices": {s: prices.get(s) for s in BACKDROP},
                      "gamma": {s: levels[s] for s in BACKDROP if s in levels},
                      "your_calls": {m: calls.get(m, {}) for m in ("SPX", "NDX")},
@@ -370,6 +416,27 @@ def model_name() -> str:
     return extractors.resolve_settings("gemini", chosen or None)[1]
 
 
+def checked(brief: Brief, snapshot: dict[str, Any]) -> Brief:
+    """Keep only the why-lines for symbols whose posts were actually read (one each, first wins)."""
+    read = set((snapshot or {}).get("trending_posts") or {})
+    seen: set[str] = set()
+    kept = []
+    for line in brief.trending_why:
+        symbol = str(line.symbol).upper().lstrip("$")
+        if symbol in read and symbol not in seen and line.why.strip():
+            seen.add(symbol)
+            kept.append(TrendingWhy(symbol=symbol, why=" ".join(line.why.split())))
+    return brief.model_copy(update={"trending_why": kept})
+
+
+def saved(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """The snapshot as stored: post texts dropped (strangers' words), how many were read per symbol kept."""
+    out = dict(snapshot)
+    if "trending_posts" in out:
+        out["trending_posts_read"] = {s: len(p) for s, p in (out.pop("trending_posts") or {}).items()}
+    return out
+
+
 def make(path: Path, *, trigger: str = "manual", gather_fn: Callable[[Path], dict[str, Any]] | None = None,
          ask: Callable[[str, dict[str, Any]], Brief] = ask_gemini, now: datetime | None = None) -> dict[str, Any]:
     """Gather, write and save one brief; returns it as `load` would. A failure is saved too, then raised."""
@@ -380,7 +447,7 @@ def make(path: Path, *, trigger: str = "manual", gather_fn: Callable[[Path], dic
         snapshot: dict[str, Any] | None = None
         try:
             snapshot = (gather_fn or gather)(path)
-            brief = ask(model, snapshot)
+            brief = checked(ask(model, snapshot), snapshot)
             status, body, error = "ok", brief.model_dump_json(), None
         except Exception as failure:  # noqa: BLE001 - recorded, then re-raised for the caller
             status, body, error = "error", None, f"{type(failure).__name__}: {failure}"[:500]
@@ -388,7 +455,7 @@ def make(path: Path, *, trigger: str = "manual", gather_fn: Callable[[Path], dic
         with closing(medallion.connect(path)) as db:
             ensure_schema(db)
             db.execute("INSERT INTO market_briefs(at, status, trigger, model, snapshot, brief, error) VALUES (?,?,?,?,?,?,?)",
-                       (at, status, trigger, model, json.dumps(snapshot) if snapshot else None, body, error))
+                       (at, status, trigger, model, json.dumps(saved(snapshot)) if snapshot else None, body, error))
             db.commit()
         if error:
             raise RuntimeError(error)
