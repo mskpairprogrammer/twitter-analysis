@@ -683,11 +683,23 @@ def minutes_until_due(path: Path, *, market_open: bool, now: datetime | None = N
     return max(0.0, interval - age)
 
 
+def auto_due(path: Path, *, market_open: bool, running: bool, pipeline_running: bool,
+             now: datetime | None = None) -> bool:
+    """True when the open app should start a scheduled brief in the background: briefs and the app schedule are on,
+    one is due (failed attempts count, so a failing brief can't restart every few seconds), and neither a brief job
+    nor a pipeline run (which writes its own) is under way."""
+    cfg = settings.brief()
+    if not cfg["enabled"] or not cfg.get("app_schedule", True) or running or pipeline_running:
+        return False
+    return minutes_until_due(path, market_open=market_open, now=now) <= 0
+
+
 def job(path: Path, args: dict[str, Any], log: Callable[[str], None]) -> tuple[str, str]:
-    """🔄 Refresh now as a background job (see trade_ideas.core.bg_jobs)."""
+    """🔄 Refresh now (or the app's schedule, with args {"trigger": "auto"}) as a background job (see
+    trade_ideas.core.bg_jobs)."""
     log("Reading Stocktwits and your data, then writing the brief…")
     try:
-        make(path, trigger="manual")
+        make(path, trigger=str(args.get("trigger") or "manual"))
     except Exception as error:  # noqa: BLE001 - shown on the page
         return "error", f"Couldn't write a brief: {error}"
     return "success", "New brief written."

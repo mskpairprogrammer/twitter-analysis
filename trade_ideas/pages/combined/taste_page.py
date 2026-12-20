@@ -320,7 +320,7 @@ def leaders_section(path: Path) -> None:
         horizon = int(settings.edge()["scorecard_horizon"])
         if board.empty:
             st.caption(f"No author has 3 or more calls from the last {LEADER_DAYS} days whose {horizon}-day hold has "
-                       "closed yet (or prices are missing: Refresh price history on Signal lab).")
+                       "closed yet (or prices are missing: 🔄 Refresh all in the sidebar).")
             return
         st.caption(f"Calls posted in the last {LEADER_DAYS} days, each held {horizon} trading days "
                    f"({board.attrs.get('basis', 'excess vs benchmark')}, each call capped like the Author scorecard). "

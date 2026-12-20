@@ -1,4 +1,4 @@
-"""Single entrypoint: switch between the X scraper and Stocktwits (MCP) views.
+"""Single entrypoint: the sidebar switches between the Feeds, Combined, Edge and Settings groups of pages.
 
 Run with: streamlit run app.py
 """
@@ -14,16 +14,12 @@ from trade_ideas.core import settings
 from trade_ideas.core import usage
 from trade_ideas.ui import bg_ui
 from trade_ideas.ui import page_assistant
+from trade_ideas.ui import refresh_ui
 
 SOURCES: dict[str, list[st.Page]] = {
-    "X": [
+    "Feeds": [
         st.Page("trade_ideas/pages/x/dashboard.py", title="Feed", icon="📈", url_path="x"),
-        st.Page("trade_ideas/pages/x/Admin.py", title="Admin", icon="⚙️", url_path="x-admin"),
-    ],
-    "Stocktwits": [
-        st.Page("trade_ideas/pages/stocktwits/feed.py", title="Feed", icon="💬", url_path="stocktwits"),
         st.Page("trade_ideas/pages/stocktwits/pulse.py", title="Symbol pulse", icon="💓", url_path="stocktwits-pulse"),
-        st.Page("trade_ideas/pages/stocktwits/connection.py", title="Connection", icon="🔌", url_path="stocktwits-connection"),
     ],
     "Combined": [
         st.Page(
@@ -32,26 +28,54 @@ SOURCES: dict[str, list[st.Page]] = {
         st.Page("trade_ideas/pages/combined/combined_ideas.py", title="Combined ideas", icon="🧭", url_path="combined"),
         st.Page("trade_ideas/pages/combined/taste_page.py", title="For you", icon="⭐", url_path="for-you"),
         st.Page("trade_ideas/pages/combined/youtube_page.py", title="YouTube for you", icon="📺", url_path="youtube"),
-        st.Page("trade_ideas/pages/combined/automation_page.py", title="Automation", icon="⏱️", url_path="automation"),
-        st.Page("trade_ideas/pages/combined/chat_history_page.py", title="Chat history", icon="🗂️", url_path="chat-history"),
-        st.Page("trade_ideas/pages/combined/usage_page.py", title="App usage", icon="📊", url_path="usage"),
     ],
     "Edge": [
         st.Page("trade_ideas/pages/edge/setups_page.py", title="Setups", icon="🎯", url_path="edge-setups"),
         st.Page("trade_ideas/pages/edge/authors_page.py", title="Author scorecard", icon="🏆", url_path="edge-authors"),
         st.Page("trade_ideas/pages/edge/signal_lab_page.py", title="Signal lab", icon="🧪", url_path="edge-signal-lab"),
         st.Page("trade_ideas/pages/edge/confluence_page.py", title="Confluence", icon="🧩", url_path="edge-confluence"),
-        st.Page("trade_ideas/pages/edge/journal_page.py", title="Journal", icon="📓", url_path="edge-journal"),
-        st.Page("trade_ideas/pages/edge/trade_journal_page.py", title="Trade journal", icon="📒", url_path="edge-trade-journal"),
-        st.Page("trade_ideas/pages/edge/track_record_page.py", title="Track record", icon="📈", url_path="edge-track-record"),
+        st.Page("trade_ideas/pages/edge/trade_journal_page.py", title="Journal", icon="📒", url_path="edge-trade-journal"),
+    ],
+    "Settings": [
+        st.Page("trade_ideas/pages/x/Admin.py", title="X admin", icon="⚙️", url_path="x-admin"),
+        st.Page("trade_ideas/pages/stocktwits/connection.py", title="Stocktwits connection", icon="🔌",
+                url_path="stocktwits-connection"),
+        st.Page("trade_ideas/pages/combined/automation_page.py", title="Automation", icon="⏱️", url_path="automation"),
+        st.Page("trade_ideas/pages/combined/usage_page.py", title="App usage", icon="📊", url_path="usage"),
+        st.Page("trade_ideas/pages/combined/chat_history_page.py", title="Chat history", icon="🗂️", url_path="chat-history"),
     ],
 }
 SOURCE_LABELS = {
-    "X": "𝕏  X scraper",
-    "Stocktwits": "💬  Stocktwits",
+    "Feeds": "📰  Feeds",
     "Combined": "🧭  Combined",
     "Edge": "🎯  Edge",
+    "Settings": "⚙️  Settings",
 }
+# Pages that became a view of another page: old address -> (page's address, view key, view). Their old addresses
+# (bookmarks, links in alert emails) open the new page on the same view.
+MOVED: dict[str, tuple[str, str, str]] = {
+    "stocktwits": ("x", "feed_view", "Stocktwits"),
+    "edge-journal": ("edge-trade-journal", "journal_view", "Paper trades"),
+    "edge-track-record": ("edge-authors", "scorecard_view", "Track record"),
+}
+
+
+def _moved_page() -> None:  # never shown: main() sends these addresses on before any page runs
+    st.stop()
+
+
+MOVED_PAGES = [st.Page(_moved_page, title=f"Moved: {old}", url_path=old) for old in MOVED]
+
+
+def page_by_path(url_path: str) -> st.Page:
+    return next(p for pages in SOURCES.values() for p in pages if p.url_path == url_path)
+
+
+def redirect_moved(current: st.Page) -> None:
+    """An old page's address opens the page it moved into, on the same view."""
+    if current.url_path in MOVED:
+        target, key, view = MOVED[current.url_path]
+        st.switch_page(page_by_path(target), query_params={key: view})
 
 
 def source_of(page: st.Page) -> str:
@@ -85,6 +109,8 @@ def render_switcher(current: st.Page):
         for page in SOURCES[source]:
             if page.url_path not in hidden or page.url_path == current.url_path:
                 st.page_link(page)
+        refresh_ui.button(settings.database_path())
+        refresh_ui.brief_schedule(settings.database_path())
         slot = st.container()
         st.divider()
     return slot
@@ -93,7 +119,8 @@ def render_switcher(current: st.Page):
 def main() -> None:
     st.set_page_config(page_title="Trading Tips", page_icon="📈", layout="wide")
     st.session_state["_app_shell"] = True
-    current = st.navigation([page for pages in SOURCES.values() for page in pages], position="hidden")
+    current = st.navigation([page for pages in SOURCES.values() for page in pages] + MOVED_PAGES, position="hidden")
+    redirect_moved(current)
     slot = render_switcher(current)
     with st.sidebar:
         bg_ui.activity(settings.database_path())

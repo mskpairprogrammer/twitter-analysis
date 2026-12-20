@@ -113,7 +113,7 @@ def regime_section(path: Path) -> dict[str, str]:
         with st.expander(f"How your calls did in each market state ({view['horizon']}-day {view['basis'] or 'returns'})"):
             if scored.empty:
                 st.caption("No scored calls tagged with a market state yet: the index, VIX and 10-year yield need price "
-                           "history from before your calls (Refresh prices on Signal lab or Setups).")
+                           "history from before your calls (🔄 Refresh all in the sidebar loads it).")
             else:
                 st.caption("Each call is tagged with the state at the close before it was posted. Today's state is "
                            f"**{current.state}**. A side is muted when it has at least "
@@ -406,8 +406,30 @@ def digest_section(path: Path) -> None:
         count = int(group.get("posts") or 0)
         st.markdown(f"**{lean} {tickers}** · {group['lean']} · {count} post{'' if count == 1 else 's'}\n"
                     + "\n".join(f"- {point_line(p)}" for p in group["points"]))
-    st.caption("These are the posters' own views, not advice. Read the posts on the X and Stocktwits Feed pages "
+    st.caption("These are the posters' own views, not advice. Read the posts on the Feed page (X and Stocktwits tabs) "
                "before acting on any of them.")
+
+
+def _ago(stamp: str, now: datetime | None = None) -> str:
+    from datetime import timezone
+
+    minutes = max(0, int(((now or datetime.now(timezone.utc)) - datetime.fromisoformat(stamp.replace("Z", "+00:00")))
+                         .total_seconds() // 60))
+    return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60} min"
+
+
+def updated_line(at: str, model: str | None, wait: float, *, enabled: bool, in_app: bool,
+                 now: datetime | None = None) -> str:
+    """"🕒 Updated Sun Dec 20 03:05 PM (12 min ago) by gemini · next update in about 48 min, ..." for the brief."""
+    head = f"🕒 Updated {_when(at)} ({_ago(at, now)} ago)" + (f" by {model}" if model else "")
+    if not enabled:
+        nxt = "automatic briefs are off"
+    elif in_app:
+        nxt = (f"next update in about {wait:.0f} min, written in the background while the app is open"
+               if wait > 0 else "a new one is being written in the background")
+    else:
+        nxt = f"next automatic brief in about {wait:.0f} min (when the pipeline runs)"
+    return f"{head} · {nxt} · ideas to research, not trade instructions."
 
 
 def brief_section(path: Path, head, muted: dict[str, str] | None = None) -> dict | None:
@@ -419,7 +441,8 @@ def brief_section(path: Path, head, muted: dict[str, str] | None = None) -> dict
         head.caption("Trade ideas from your Stocktwits watchlist and trending list, checked against your own "
                      "X, Stocktwits and YouTube calls, prices and earnings dates.")
         failed = next((b for b in past if b["status"] == "error"), None)
-        st.info("No brief yet. Click **🔄 Refresh now**, or wait for the pipeline to write one."
+        st.info("No brief yet. The app writes one in the background when it's due (it takes a few minutes), or click "
+                "**🔄 Refresh now**."
                 + (f"\n\nLast attempt failed: {failed['error']}" if failed else ""))
         return None
     labels = {b["id"]: f"{_when(b['at'])} ({b['trigger']})" for b in choices}
@@ -432,9 +455,8 @@ def brief_section(path: Path, head, muted: dict[str, str] | None = None) -> dict
     snapshot = brief["snapshot"] or {}
     wait = market_brief.minutes_until_due(path, market_open=medallion.market_open())
     newest_failed = past[0] if past and past[0]["status"] == "error" else None
-    st.caption(f"Written {_when(brief['at'])} by {brief['model']} · "
-               + (f"next automatic brief in about {wait:.0f} min" if cfg["enabled"] else "automatic briefs are off")
-               + " (when the pipeline runs) · ideas to research, not trade instructions.")
+    st.caption(updated_line(brief["at"], brief["model"], wait, enabled=bool(cfg["enabled"]),
+                            in_app=bool(cfg.get("app_schedule", True))))
     if newest_failed:
         st.warning(f"The latest attempt ({_when(newest_failed['at'])}) failed: {newest_failed['error']}")
     for note in snapshot.get("notes", []):
@@ -451,6 +473,67 @@ def brief_section(path: Path, head, muted: dict[str, str] | None = None) -> dict
     return {**brief, "snapshot": snapshot}
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def _top_setups(db_path: str, version: tuple, ranking: str | None, journal: int) -> tuple[pd.DataFrame, str | None]:
+    del version, ranking, journal
+    from trade_ideas.pages.edge import setups_page
+
+    best, empty = setups_page.top_setups(Path(db_path), 3)
+    return best.drop(columns=["_verdict"], errors="ignore"), empty
+
+
+def _plan_key(path: Path) -> tuple[str | None, int]:
+    """What today's plan depends on besides prices: the latest ranking and the journal (open risk sizes it)."""
+    from trade_ideas.combined import combined_rankings
+    from trade_ideas.edge import edge_store
+
+    current = combined_rankings.latest(path)
+    trades = edge_store.journal(path)
+    return (f"{current.job_id}:{current.status}" if current.job_id else None,
+            hash(tuple(trades["status"])) + len(trades) if not trades.empty else 0)
+
+
+def _level(value) -> str:
+    return "—" if value is None or pd.isna(value) else f"{float(value):,.2f}"
+
+
+def plan_section(path: Path) -> None:
+    """🎯 Today's plan: the top 3 setups (take before careful, then state and rank) with entry, stop and size."""
+    from trade_ideas.edge import setups
+    from trade_ideas.pages.edge import _common
+
+    st.subheader("🎯 Today's plan")
+    try:
+        ranking, journal = _plan_key(path)
+        best, empty = _top_setups(str(path), _common.bars_version(path), ranking, journal)
+    except Exception as error:  # noqa: BLE001 - the plan must never break the start page
+        st.caption(f"Today's plan unavailable ({error}).")
+        return
+    if empty:
+        st.info(f"{empty} Click **🔄 Refresh all** in the sidebar to rank the latest ideas and load their prices.")
+        return
+    columns = st.columns(len(best))
+    for column, row in zip(columns, best.to_dict("records")):
+        plan = setups.evaluate(row["direction"], row["entry"], row["target"], row["stop"], row["price"])
+        side = plan.side or str(row["direction"] or "")
+        with column.container(border=True):
+            name = row["symbol"] if isinstance(row.get("symbol"), str) and row["symbol"] else row["ticker"]
+            st.markdown(f"**#{int(row['rank'])} {name}** · {side} · {row['state']}")
+            entry = plan.entry_px if plan.entry_px is not None else row["entry"]
+            stop = plan.stop_px if plan.stop_px is not None else row["stop"]
+            shares = row.get("shares")
+            st.markdown(f"Entry **{_level(entry)}** · Stop **{_level(stop)}**  \n"
+                        + ("Size **" + f"{int(shares):,}" + " shares**" if shares is not None and not pd.isna(shares)
+                           else "Size: needs an entry and a stop"))
+            st.caption(row["verdict"])
+    st.caption("From the latest consolidation and cached prices, sized like Setups (your risk per trade, under the "
+               "portfolio cap). Ideas to check, not instructions.")
+    try:
+        st.page_link("trade_ideas/pages/edge/setups_page.py", label="Open Setups to decide: take or pass", icon="🎯")
+    except Exception:  # noqa: BLE001 - outside the app shell (a page run on its own) there is no page to link
+        pass
+
+
 def main() -> None:
     st.title("🗞️ Market brief")
     path = settings.database_path()
@@ -460,6 +543,7 @@ def main() -> None:
         getattr(st, note[0])(note[1])
     bg_ui.show(path, "market_brief", "Reading Stocktwits and your data, then writing the brief…")
 
+    plan_section(path)
     muted = regime_section(path)
     market_lookalike_section(path)
     brief = brief_section(path, head, muted)
@@ -470,4 +554,5 @@ def main() -> None:
         tables(brief["snapshot"], why_lines(brief["brief"]))
 
 
-main()
+if __name__ == "__main__":
+    main()

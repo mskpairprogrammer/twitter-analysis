@@ -99,7 +99,7 @@ def automation_section(cfg: dict) -> None:
     st.markdown("#### ⏱️ Automatic runs")
     st.caption(
         "Stocktwits sync, classify and review now run as part of the single end-to-end pipeline "
-        "(X + Stocktwits + Gemini ranking), scheduled on Combined > Automation. It renews an expired "
+        "(X + Stocktwits + Gemini ranking), scheduled on Settings > Automation. It renews an expired "
         "sign-in from the saved browser session above."
     )
     try:

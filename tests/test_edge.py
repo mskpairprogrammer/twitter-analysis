@@ -702,11 +702,15 @@ class FlowJournalTests(unittest.TestCase):
             path = Path(directory) / "f.db"
             page = str(ROOT / "trade_ideas" / "pages" / "edge" / "trade_journal_page.py")
             with patch.dict(os.environ, {"DB_PATH": str(path)}):
-                at = AppTest.from_file(page, default_timeout=30).run(timeout=30)
+                at = AppTest.from_file(page, default_timeout=30)
+                at.query_params["journal_view"] = "Real trades"  # the Journal page's second view
+                at.run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 self.assertTrue(any("No trades yet" in i.value for i in at.info))
                 self.add_put(path, entry_price=0.85)
-                at = AppTest.from_file(page, default_timeout=30).run(timeout=30)
+                at = AppTest.from_file(page, default_timeout=30)
+                at.query_params["journal_view"] = "Real trades"
+                at.run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 table = at.dataframe[0].value
                 self.assertEqual(table.loc[0, "contract"], "sell 2 NVDA 125 put exp 2026-12-11")
@@ -720,7 +724,9 @@ class FlowJournalTests(unittest.TestCase):
             self.assertEqual((row.status, row.pnl, row.label), ("closed", 170.0, "textbook"))
             # Notes and the checklist are editable in the review form.
             with patch.dict(os.environ, {"DB_PATH": str(path)}):
-                at = AppTest.from_file(page, default_timeout=30).run(timeout=30)
+                at = AppTest.from_file(page, default_timeout=30)
+                at.query_params["journal_view"] = "Real trades"
+                at.run(timeout=30)
                 review_notes = [t for t in at.text_area if t.label == "Notes"][0]
                 review_notes.set_value("Waited for the second failure this time.")
                 next(s for s in at.selectbox if s.label == "Confirmation").set_value("double failure")

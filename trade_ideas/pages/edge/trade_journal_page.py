@@ -1,4 +1,5 @@
-"""Trade journal: real order-flow trades (stocks and options) with context, screenshots and your labels."""
+"""Journal: paper trades (setups you track, from Setups or by hand) and real order-flow trades (stocks and options)
+with context, screenshots and your labels, as two views of one page."""
 
 from __future__ import annotations
 
@@ -88,9 +89,20 @@ def _num(value) -> float | None:
 
 
 def main() -> None:
-    path = _common.page_setup("Trade journal", "📒")
+    from trade_ideas.pages.edge import journal_page
+    from trade_ideas.ui import views
+
+    path = _common.page_setup("Journal", "📒")
+    st.title("📒 Journal")
+    views.show({PAPER: lambda: journal_page.render(path), REAL: lambda: real_trades(path)}, key=VIEW_KEY)
+
+
+PAPER, REAL, VIEW_KEY = "Paper trades", "Real trades", "journal_view"
+
+
+def real_trades(path) -> None:
+    """Real order-flow trades, shown as the Journal page's **Real trades** view."""
     tz_name = settings.display_timezone()
-    st.title("📒 Trade journal")
     st.markdown(
         "Log your **real** trades, and setups you **passed** on, with the order-flow context at entry: support "
         "and its resting size, resistance, CVD and its trend, book imbalance, plus a chart screenshot. Each "
@@ -409,4 +421,5 @@ def _add_section(path, tz_name: str) -> None:
                     st.rerun()
 
 
-main()
+if __name__ == "__main__":
+    main()

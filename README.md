@@ -204,9 +204,9 @@ maximized.
 flowchart LR
     B[🗞️ Market brief<br/>backdrop + ideas] --> S[🎯 Setups<br/>at entry? flags? size?]
     S --> C{Checklist}
-    C -- Take --> J[📓 Journal / 📒 Trade journal]
+    C -- Take --> J[📒 Journal]
     C -- Pass --> P[Logged pass]
-    J --> R[📈 Track record + Signal lab<br/>does any of it work?]
+    J --> R[🏆 Track record + Signal lab<br/>does any of it work?]
     P --> R
     Y[⭐ For you · 📺 YouTube<br/>posts and videos you'd like] --> B
     Q[🤖 Assistant] -.-> B
@@ -217,9 +217,9 @@ flowchart LR
 1. **Market brief.** Read the backdrop and the ideas. Ask the 🤖 Assistant about anything unclear.
 2. **Combined ideas / Edge › Setups.** Prefer setups that are **At entry** or **Waiting**, have no flags
    and a sensible size. Then click **Take** or **Pass**.
-3. **Edge › Trade journal.** Log what you actually traded, with the checklist and a note. With Schwab
+3. **Edge › Journal › Real trades.** Log what you actually traded, with the checklist and a note. With Schwab
    connected, fills come in by themselves.
-4. **Edge › Track record and Signal lab.** After a few weeks, these show whether the ranking and your
+4. **Edge › Author scorecard › Track record, and Signal lab.** After a few weeks, these show whether the ranking and your
    signals beat a random pick. Until they do, treat the lists as reading material, not signals.
 5. **For you / YouTube for you.** Open a pick and like it yourself, or mark 👍 / 👎 to teach it faster.
 
@@ -264,7 +264,7 @@ The tool never types a password and never solves a CAPTCHA.
 | **X** | `python -m trade_ideas.x.x_trade_scraper --login` once, with Google, in the scraper's own Chrome profile. Expired logins are renewed from that session | A Google sign-in cookie in `x_browser_profile/` |
 | **Stocktwits** | Stocktwits › Connection: **Connect to Stocktwits** (approve in your browser) or **Sign in with saved browser** (renews by itself). If sign-in fails, sync falls back to reading the website | `stocktwits_oauth.json`, and optionally a Google cookie in `stocktwits_browser_profile/` |
 | **YouTube** | YouTube for you › accounts: sign in with each Google account. Read-only | Tokens in `youtube_tokens/` |
-| **Schwab** | Edge › Trade journal › 🔗 Schwab: open the Schwab sign-in, approve, paste back the address you land on. Lasts 7 days. Read-only: it never places orders | `schwab_tokens.json` |
+| **Schwab** | Edge › Journal › Real trades › 🔗 Schwab: open the Schwab sign-in, approve, paste back the address you land on. Lasts 7 days. Read-only: it never places orders | `schwab_tokens.json` |
 
 All of these are git-ignored. Schwab needs an app at [developer.schwab.com](https://developer.schwab.com)
 with the callback URL `https://127.0.0.1`, and its key and secret in `.env`.
@@ -293,29 +293,36 @@ flowchart LR
 
 ## Pages
 
-The sidebar has the section switcher, the **🤖 Assistant** button and **one date panel**, shared by
-every page and by the pipeline.
+The sidebar has the section switcher, the page links, **🔄 Refresh all**, the **🤖 Assistant** button and
+**one date panel**, shared by every page and by the pipeline.
+
+**🔄 Refresh all** runs every refresh in the order each needs, in the background: Gemini consolidation, prices
+with earnings and catalyst dates, price history for the scorecards, the Stocktwits attention check, then a new
+Market brief and feed summary. Each page's own refresh button still works for a quick single refresh. While the
+app is open it also writes a due Market brief in the background (hourly in market hours, `[brief] app_schedule`),
+so the brief page shows when it was last updated instead of making you wait for it.
 
 | Section | Page | What it's for |
 |---|---|---|
-| 🧭 **Combined** | Market brief | Home page: backdrop and ideas from your watchlist, trending list and own sources |
+| 📰 **Feeds** | Feed | Two tabs, **X** and **Stocktwits**, each with Gold · Top ideas · Trends · Silver · Bronze · Prices · Runs |
+| | Symbol pulse | Live price, sentiment and posts for any ticker |
+| 🧭 **Combined** | Market brief | Home page: today's top 3 setups (entry, stop, size), backdrop and ideas from your watchlist, trending list and own sources |
 | | Combined ideas | Ranked list, sentiment chart, Gemini scenario chat |
 | | For you | Posts you'd probably like, with the reason, plus ticker filters |
 | | YouTube for you | Market videos from your subscriptions, summaries, channel agreement and its history |
-| | Automation | Setup checklist, last run, schedule, alerts |
-| | Chat history | Saved Gemini and assistant chats, each with its own link |
-| 𝕏 **X** | Feed | Gold · Top ideas · Trends · Silver · Bronze · Prices · Runs |
-| | Admin | Scrape now, schedule, reset data |
-| 💬 **Stocktwits** | Feed | Same tabs as X |
-| | Symbol pulse | Live price, sentiment and posts for any ticker |
-| | Connection | Your account and sign-in |
-| 🎯 **Edge** | Setups | Live price check, flags, size, take or pass |
-| | Author scorecard | Whose calls actually worked (Follow / Fade) |
+| 🎯 **Edge** | Setups | Live price check and one take / careful / pass verdict per idea (its warnings folded under it), size, take or pass |
+| | Author scorecard | Two tabs: **Authors** (whose calls actually worked, Follow / Fade) and **Track record** (do the top-ranked ideas beat a random idea?) |
 | | Signal lab | Which signals predict returns; strategy backtest |
 | | Confluence | Tickers where several people, or all three sources, agree or disagree |
-| | Journal | Paper trades, exposure, decisions in hindsight, your edge versus the app's top picks |
-| | Trade journal | Real trades with order-flow context, checklist, notes, results; Schwab import and gamma levels |
-| | Track record | Do the top-ranked ideas beat a random idea? |
+| | Journal | Two tabs: **Paper trades** (exposure, decisions in hindsight, your edge versus the app's top picks) and **Real trades** (order-flow context, checklist, notes, results; Schwab import and gamma levels) |
+| ⚙️ **Settings** | X admin | Scrape now, schedule, reset data |
+| | Stocktwits connection | Your account and sign-in |
+| | Automation | Setup checklist, last run, schedule, alerts |
+| | App usage | Which pages and controls you use |
+| | Chat history | Saved Gemini and assistant chats, each with its own link |
+
+Old addresses of the merged pages still work: `/stocktwits`, `/edge-journal` and `/edge-track-record` open the
+page they moved into on the same tab.
 
 ---
 
@@ -367,7 +374,7 @@ python -m trade_ideas.core.settings brief                      # show one settin
 | Automation says the X login expired | `python -m trade_ideas.x.x_trade_scraper --login`, then sign in with Google |
 | Stocktwits sync: "sign-in expired" | Stocktwits › Connection › **Connect to Stocktwits** |
 | "Could not start worker / review … timed out" | Fixed: the worker launcher no longer imports the app. If it comes back, the PC is very busy (antivirus scans can slow Python start-up a lot) |
-| Schwab section says "sign-in needed" | The 7-day sign-in ran out: sign in again on Edge › Trade journal |
+| Schwab section says "sign-in needed" | The 7-day sign-in ran out: sign in again on Edge › Journal › Real trades |
 | No evidence scores or flags | Edge › Setups › **Refresh prices**, or wait for the next run |
 | Track record says "not enough data" | Normal at first: it needs about 30 top-10 ideas at least 5 trading days old |
 | For you says "Not trained yet" | Click **Collect my likes**. It needs 20 likes and some feed posts |

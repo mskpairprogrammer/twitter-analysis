@@ -421,9 +421,26 @@ def bronze_tab(start: str, end: str) -> None:
     render_table("bronze_tweets", x_links(bronze), caption=f"{len(bronze)} raw posts", column_config=X_COLUMNS)
 
 
+X_VIEW, ST_VIEW, VIEW_KEY = "X", "Stocktwits", "feed_view"
+
+
 def main() -> None:
+    """The Feed page: your X feed and your Stocktwits feed as two views."""
+    from trade_ideas.ui import views
+
     if not st.session_state.get("_app_shell"):
-        st.set_page_config(page_title="X Trading Tips", page_icon="📈", layout="wide")
+        st.set_page_config(page_title="Feed", page_icon="📈", layout="wide")
+    views.show({X_VIEW: x_feed, ST_VIEW: _stocktwits_feed}, key=VIEW_KEY)
+
+
+def _stocktwits_feed() -> None:
+    from trade_ideas.pages.stocktwits import feed
+
+    feed.render()
+
+
+def x_feed() -> None:
+    """The X feed, shown as the Feed page's **X** view."""
     feed_ui.header("📈 X trading tips", "Your X feed, read in a browser and classified by your LLM:")
     prepare_database()
     start, end, label = date_window.choose_period(db_path())

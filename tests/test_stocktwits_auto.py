@@ -89,7 +89,7 @@ class PipelineTests(unittest.TestCase):
             result, _ = self.run_pipeline(connected=False)
         self.assertFalse(result["ok"])
         self.assertEqual(result["steps"]["sync"]["status"], "error")
-        self.assertIn("Connection", result["steps"]["sync"]["detail"])
+        self.assertIn("Stocktwits connection", result["steps"]["sync"]["detail"])
         self.assertEqual(result["steps"]["classify"]["status"], "ok")
         self.assertEqual(result["steps"]["review"]["status"], "ok")
 
@@ -210,7 +210,7 @@ class ConnectionPageTests(unittest.TestCase):
         with patch.object(stocktwits_client, "is_connected", return_value=False):
             at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "stocktwits" / "connection.py")).run(timeout=30)
         self.assertEqual(len(at.exception), 0, at.exception)
-        self.assertTrue(any("Combined > Automation" in c.value for c in at.caption))
+        self.assertTrue(any("Settings > Automation" in c.value for c in at.caption))
 
 if __name__ == "__main__":
     unittest.main()

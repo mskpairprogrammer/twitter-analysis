@@ -238,6 +238,11 @@ def bronze_tab(start: str, end: str) -> None:
 
 
 def main() -> None:
+    render()
+
+
+def render() -> None:
+    """The Stocktwits feed, shown as the Feed page's **Stocktwits** view."""
     feed_ui.header(
         "💬 Stocktwits trading tips", "Your Stocktwits following feed, pulled over MCP and classified by your LLM:"
     )
@@ -266,4 +271,5 @@ def main() -> None:
         feed_ui.run_log(query("SELECT * FROM st_syncs ORDER BY sync_id DESC LIMIT 100"), key="st_syncs", noun="sync")
 
 
-main()
+if __name__ == "__main__":
+    main()

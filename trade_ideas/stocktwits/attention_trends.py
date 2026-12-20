@@ -110,6 +110,16 @@ def save(path: Path, rows: list[dict[str, Any]], at: datetime) -> int:
     return len(rows)
 
 
+def targets(now: pd.DataFrame | None, limit: int) -> list[str]:
+    """Tickers worth a Stocktwits check, from Signal lab's live attention table: unusual ones first, then the
+    busiest. Used by the 📡 Check Stocktwits button and by 🔄 Refresh all."""
+    if now is None or now.empty:
+        return []
+    unusual = now[~now["timing"].isin(["usual attention"])]["ticker"].tolist()
+    busiest = now.sort_values("mentions", ascending=False)["ticker"].tolist()
+    return list(dict.fromkeys(str(t).upper() for t in [*unusual, *busiest] if t))[:limit]
+
+
 def job(path: Path, args: dict[str, Any], log: Callable[[str], None], *, fetcher: Callable | None = None,
         now: datetime | None = None) -> tuple[str, str]:
     """📡 Check Stocktwits as a background job (see trade_ideas.core.bg_jobs): args = {"symbols": [...]}."""
