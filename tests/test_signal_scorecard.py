@@ -78,6 +78,37 @@ class SignalScorecardTests(unittest.TestCase):
         self.assertNotIn("ic_20d", card)
         self.assertTrue(scorecard.signal_scorecard(pd.DataFrame(), (5, 10, 20)).empty)
 
+    def test_calls_that_share_a_market_move_count_once_per_week(self):
+        # Within any week the detail score says nothing, but busy-detail weeks happen to be up weeks.
+        # Pooled, the 600 calls look like a strong signal; week by week there is none.
+        rng = np.random.default_rng(11)
+        order = scorecard.BUCKET_ORDER["detail_score"]
+        weeks = pd.date_range("2026-06-01", periods=12, freq="W-MON")
+        rows = []
+        for number, monday in enumerate(weeks):
+            shock = 4.0 if number % 2 else -4.0
+            for i in range(50):
+                level = int(rng.integers(2, 4)) if shock > 0 else int(rng.integers(0, 2))
+                ret = shock + rng.normal(0, 1)
+                rows.append({"detail_score": order[level], "call_date": (monday + pd.Timedelta(days=i % 5)).date()
+                             .isoformat(), **{f"ret_{h}d": ret for h in (5, 10, 20)},
+                             **{f"exc_{h}d": ret for h in (5, 10, 20)}})
+        calls = pd.DataFrame(rows)
+        pooled = scorecard._spearman(calls["detail_score"].map(order.index), calls["ret_10d"])
+        self.assertGreater(pooled, 0.5)
+        row = scorecard.signal_scorecard(calls, (5, 10, 20)).set_index("key").loc["detail_score"]
+        self.assertEqual(row["reads"], "Noisy")
+        self.assertLess(abs(row["ic_10d"]), 0.2)
+
+    def test_overlapping_holds_shrink_the_t_statistic(self):
+        calls = scored_calls()
+        x = calls["detail_score"].map(scorecard.BUCKET_ORDER["detail_score"].index)
+        ic5, t5 = scorecard._weekly_ic(x, calls["ret_5d"], calls["call_date"], 5)
+        ic20, t20 = scorecard._weekly_ic(x, calls["ret_5d"], calls["call_date"], 20)
+        self.assertEqual(ic5, ic20)  # the same weekly readings...
+        self.assertAlmostEqual(t20, t5 / 2)  # ...but a 20-day hold has a quarter as many independent ones
+        self.assertEqual(scorecard._weekly_ic(x[:20], calls["ret_5d"][:20], calls["call_date"][:20], 5), (None, None))
+
     def test_the_author_record_ic_uses_the_number(self):
         calls = scored_calls(slope=0.0)
         rng = np.random.default_rng(3)
@@ -126,6 +157,16 @@ class CrowdMoodTests(unittest.TestCase):
     def test_crowd_mood_is_listed_and_ordered(self):
         self.assertIn("crowd_mood", scorecard.FEATURES)
         self.assertEqual(scorecard.BUCKET_ORDER["crowd_mood"][-1], "crowd agrees")
+
+    def test_crowd_mood_never_stacks_on_confluence_in_the_evidence_score(self):
+        self.assertIn("crowd_mood", evidence.NOT_STACKED)
+        calls = pd.DataFrame({"source": ["x"], "author": ["me"], "ticker": ["AAA"], "direction": ["long"],
+                              "message_id": ["1"], "market_date": ["2026-12-10"]})
+        ev = evidence.Evidence(authors={("x", "someone"): (0.0, 30, 0.0)},
+                               effects={("crowd_mood", "no other calls"): 1.5, ("confluence", "alone"): 0.5},
+                               universe=pd.DataFrame(), scores=pd.DataFrame())
+        scored = evidence.score(ev, calls)
+        self.assertEqual(scored["evidence"].iloc[0], 0.5)  # confluence counts; crowd mood doesn't
 
 
 class AuthorRecordTests(unittest.TestCase):

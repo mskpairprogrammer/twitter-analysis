@@ -187,9 +187,11 @@ def scorecard_section(featured: pd.DataFrame, horizons: tuple[int, ...], basis_c
     st.subheader("Signal scorecard across holds")
     st.caption(
         "**Spread**: average return of a signal's best bucket minus its worst (buckets with at least 10 calls). "
-        "**IC**: rank correlation between the signal and the return; positive means more of it, better calls. "
-        "An IC of 0.05 is already useful on hundreds of calls. **Steady** means one sign at every hold and at "
-        f"least 2 standard errors from zero at each. Returns capped at ±{float(CFG['return_cap_pct']):g}%."
+        "**IC**: rank correlation between the signal and the return, measured week by week and averaged; "
+        "positive means more of it, better calls. **Steady** means one sign at every hold and at least 2 standard "
+        "errors from zero at each, counting weeks rather than calls (calls on the same days ride the same market "
+        "moves) and only non-overlapping holds. Weeks need at least 5 calls, and an IC shows after 4 such weeks. "
+        f"Returns capped at ±{float(CFG['return_cap_pct']):g}%."
     )
     card = card[card["feature"].isin(feature_filter)].drop(columns=["key"])
     if card.empty:
@@ -200,7 +202,7 @@ def scorecard_section(featured: pd.DataFrame, horizons: tuple[int, ...], basis_c
                 "**No signal is steady across every hold yet.**")
     config = {"calls": st.column_config.NumberColumn("calls"),
               "ic_t": st.column_config.NumberColumn(f"IC t ({horizon}d)", format="%+.1f",
-                                                    help="Standard errors from zero at the selected hold."),
+                                                    help="Standard errors from zero at the selected hold, from the weekly readings."),
               "best_bucket": f"best bucket ({horizon}d)", "reads": "reads"}
     for h in holds:
         config[f"spread_{h}d"] = st.column_config.NumberColumn(f"spread {h}d", format="%+.2f pp")
