@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from trade_ideas.combined import auto_pipeline
@@ -36,6 +37,15 @@ class FakeSession:
             ], "more": False, "cursor": {"max": 1}}
         if tool == "get_sentiment":
             return {"score": 60, "label": "BULLISH", "bullish_pct": 70.0}
+        if tool == "get_sentiment_history":
+            days = [f"2026-12-{d:02d}T23:59:59-05:00" for d in (7, 8, 9, 10, 11, 14)]  # the 14th isn't over at NOW
+            return {"series": [{"time": t, "value": v} for t, v in zip(days, (40, 45, 44, 50, 52, 99))]}
+        if tool == "get_symbol_messages":
+            return {"messages": [
+                {"body": f"${args['symbol']} $SPY", "likes": 50},  # tickers only: dropped
+                {"body": f"${args['symbol']} beat on cloud revenue and raised the full year guide", "likes": 2},
+                {"body": f"${args['symbol']} looks stretched here after a big run, taking profits", "likes": 9},
+            ]}
         raise AssertionError(tool)
 
 
@@ -50,7 +60,7 @@ class BriefTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "brief.db"
-        self.cfg = {**settings.BRIEF_DEFAULTS, "sentiment_symbols": 3}
+        self.cfg = {**settings.BRIEF_DEFAULTS, "sentiment_symbols": 3, "why_symbols": 1, "mood_symbols": 2}
         patcher = patch.object(settings, "brief", side_effect=lambda: self.cfg)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -63,6 +73,58 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(out["mentions"][0], {"symbol": "MU", "messages": 3, "bullish": 1, "bearish": 1})
         # Sentiment for the busiest names first, capped at sentiment_symbols.
         self.assertEqual([a["symbol"] for t, a in session.calls if t == "get_sentiment"], ["MU", "NVDA", "ORCL"])
+        # Top posts for the first why_symbols trending names: real text only, most-liked first.
+        self.assertEqual([a for t, a in session.calls if t == "get_symbol_messages"],
+                         [{"symbol": "ORCL", "filter": "top", "limit": 20}])
+        self.assertEqual([p["likes"] for p in out["trending_posts"]["ORCL"]], [9, 2])
+        # Mood history for the first mood_symbols names that have a mood.
+        self.assertEqual([a for t, a in session.calls if t == "get_sentiment_history"],
+                         [{"symbol": "MU", "zoom": "1M"}, {"symbol": "NVDA", "zoom": "1M"}])
+        self.assertEqual(list(out["mood_history"]), ["MU", "NVDA"])
+
+    def test_mood_change_uses_closed_days_only(self):
+        series = [{"time": f"2026-12-{d:02d}T23:59:59-05:00", "value": v}
+                  for d, v in ((8, 30), (9, 41), (10, 47), (11, 50), (12, 55), (14, 90))]
+        moved = market_brief.mood_change(series, 72, NOW, 5)  # NOW is Dec 14 10 AM New York: the 14th isn't over
+        self.assertEqual(moved, {"then": 30, "then_at": "2026-12-08", "change": 42})
+        self.assertIsNone(market_brief.mood_change(series, 72, NOW, 6))  # not enough closed days
+        self.assertIsNone(market_brief.mood_change(series, None, NOW, 5))
+        self.assertIsNone(market_brief.mood_change([], 72, NOW, 5))
+
+    def test_mood_read_says_momentum_or_contrarian(self):
+        read = lambda change, price: market_brief.mood_read(change, price, min_move=8, min_price_pct=2.0)
+        self.assertEqual(read(15, 4.0)["vs_price"], "momentum")
+        self.assertEqual(read(-15, -4.0)["vs_price"], "momentum")
+        self.assertEqual(read(15, -4.0), {"vs_price": "contrarian", "text": "the crowd grew more bullish while the price fell"})
+        self.assertEqual(read(-15, 4.0)["text"], "the crowd grew more bearish while the price rose")
+        self.assertIsNone(read(5, -4.0))  # mood barely moved
+        self.assertIsNone(read(15, 1.0))  # price barely moved
+        self.assertIsNone(read(None, 4.0))
+
+    def test_top_posts_clip_long_text_and_keep_the_most_liked(self):
+        page = {"messages": [{"body": "word " * 200, "likes": 1}, {"body": "$A $B $C", "likes": 99},
+                             {"body": "short squeeze talk on $GME today", "likes": 5}, {"body": None}]}
+        posts = market_brief.top_posts(page, 5)
+        self.assertEqual([p["likes"] for p in posts], [5, 1])
+        self.assertLessEqual(len(posts[1]["text"]), market_brief.POST_CHARS)
+        self.assertEqual(market_brief.top_posts(page, 1), posts[:1])
+        self.assertEqual(market_brief.top_posts(None, 3), [])
+
+    def test_why_lines_only_for_names_whose_posts_were_read_and_posts_are_not_saved(self):
+        snap = {"notes": [], "candidates": [], "trending": [{"symbol": "ORCL"}, {"symbol": "RH"}],
+                "trending_posts": {"ORCL": [{"text": "beat and raise", "likes": 3}]}}
+        made = brief("MU").model_copy(update={"trending_why": [
+            market_brief.TrendingWhy(symbol="$orcl", why="  earnings beat,   raised guidance "),
+            market_brief.TrendingWhy(symbol="ORCL", why="a second line"),
+            market_brief.TrendingWhy(symbol="RH", why="made up: no posts were read")]})
+        seen = []
+        saved = market_brief.make(self.path, gather_fn=lambda _p: snap, ask=lambda m, s: seen.append(s) or made, now=NOW)
+        self.assertIn("trending_posts", seen[0])  # Gemini reads the posts ...
+        self.assertEqual(saved["brief"]["trending_why"], [{"symbol": "ORCL", "why": "earnings beat, raised guidance"}])
+        self.assertNotIn("trending_posts", saved["snapshot"])  # ... but they aren't stored
+        self.assertEqual(saved["snapshot"]["trending_posts_read"], {"ORCL": 1})
+        # Briefs saved before this change load with no why-lines.
+        self.assertEqual(market_brief.Brief.model_validate_json('{"backdrop": "x", "ideas": []}').trending_why, [])
 
     def gather(self, stocktwits):
         prices = {s: {"close": 100.0, "as_of": "2026-12-11", "chg_1d_pct": 1.0, "chg_5d_pct": -3.0, "vs_50d_pct": -5.0,
@@ -82,7 +144,17 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(rows["MU"]["earnings"], "2026-12-17")
         self.assertEqual(rows["RH"]["trending"]["change_pct"], -22.6)
         self.assertEqual(snap["backdrop"]["your_calls"]["SPX"], {"youtube": {"bullish": 1, "bearish": 6}})
+        self.assertEqual(snap["backdrop"]["market_regime"]["state"], "unknown")  # no index prices cached
+        self.assertEqual(snap["backdrop"]["market_regime"]["muted"], {})
         self.assertEqual(snap["notes"], [])
+        self.assertEqual(list(snap["trending_posts"]), ["ORCL"])
+        self.assertEqual(snap["themes"], [])  # no cached bars: no groups
+        # MU: mood 60 now vs 40 five closed days back (Dec 7), price -3% over 5 days: the crowd is buying the dip.
+        self.assertEqual(rows["MU"]["mood"], {"score": 60, "days": 5, "change": 20, "since": "2026-12-07",
+                                              "bullish_pct": 70, "vs_price": "contrarian",
+                                              "read": "the crowd grew more bullish while the price fell"})
+        self.assertIsNone(rows["RH"]["mood"])  # no mood looked up
+        self.assertNotIn("mood_history", snap)
 
     def test_gather_without_stocktwits_still_uses_your_data(self):
         def down(_cfg, _local):
@@ -141,6 +213,119 @@ class BriefTests(unittest.TestCase):
             self.assertIn("MU idea", text)
             self.assertTrue(any("X 29↑ 6↓" in c.value and "earnings 2026-12-17" in c.value for c in at.caption))
             self.assertTrue(any("Stocktwits unavailable" in w.value for w in at.warning))
+            self.assertTrue(any("No reasons for this brief" in c.value for c in at.caption))
+
+    def test_themes_group_names_that_move_together_using_only_past_closes(self):
+        import numpy as np
+
+        days = pd.bdate_range("2026-09-01", periods=80).strftime("%Y-%m-%d").tolist()
+        rng = np.random.default_rng(7)
+        common, other = rng.normal(0, 0.02, 80), rng.normal(0, 0.02, 80)
+        series = {"NVDA": common + rng.normal(0, 0.004, 80), "AVGO": common + rng.normal(0, 0.004, 80),
+                  "MU": common + rng.normal(0, 0.004, 80), "XOM": other, "RH": rng.normal(0, 0.02, 80)}
+        rows = []
+        for symbol, moves in series.items():
+            close = 100 * np.cumprod(1 + moves)
+            rows += [{"symbol": symbol, "bar_date": d, "close": c} for d, c in zip(days, close)]
+        bars = pd.DataFrame(rows)
+        found = market_brief.themes(bars, list(series), as_of=days[-1], days=60, min_corr=0.6, max_groups=4)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(sorted(found[0]["tickers"]), ["AVGO", "MU", "NVDA"])
+        self.assertGreater(found[0]["corr"], 0.8)
+        # A crash after as_of can't change the groups or the 5-day move.
+        later = pd.concat([bars, pd.DataFrame([{"symbol": "NVDA", "bar_date": "2026-12-31", "close": 1.0}])])
+        self.assertEqual(market_brief.themes(later, list(series), as_of=days[-1], days=60, min_corr=0.6, max_groups=4),
+                         found)
+        self.assertEqual(market_brief.themes(bars, ["NVDA"], as_of=days[-1], days=60, min_corr=0.6, max_groups=4), [])
+        self.assertEqual(market_brief.themes(bars, list(series), as_of=days[-1], days=60, min_corr=0.99, max_groups=4), [])
+
+    def test_theme_notes_follow_the_computed_groups(self):
+        snap = {"notes": [], "candidates": [], "themes": [{"tickers": ["NVDA", "MU"], "corr": 0.8, "chg_5d_pct": 4.0},
+                                                          {"tickers": ["XLE", "XOM"], "corr": 0.7, "chg_5d_pct": -1.0}]}
+        made = brief("MU").model_copy(update={"theme_notes": [
+            market_brief.ThemeNote(tickers=["MU", "$NVDA"], name="AI  memory", summary="Chips led the week."),
+            market_brief.ThemeNote(tickers=["TSLA", "RIVN"], name="EVs", summary="not a computed group")]})
+        saved = market_brief.make(self.path, gather_fn=lambda _p: snap, ask=lambda m, s: made, now=NOW)
+        self.assertEqual(saved["brief"]["theme_notes"], [
+            {"tickers": ["NVDA", "MU"], "name": "AI memory", "summary": "Chips led the week."},
+            {"tickers": ["XLE", "XOM"], "name": "Moving together", "summary": ""}])
+
+    def test_page_flags_mood_against_price_and_latest_moods_reads_the_brief(self):
+        mood = {"score": 60, "days": 5, "change": 20, "since": "2026-12-07", "bullish_pct": 70,
+                "vs_price": "contrarian", "read": "the crowd grew more bullish while the price fell"}
+        snap = {"notes": [], "mentions": [], "trending": [{"symbol": "MU", "change_pct": -1.5}],
+                "candidates": [{"symbol": "MU", "stocktwits_sentiment": {"score": 60, "label": "BULLISH"}, "mood": mood,
+                                "price": {"close": 90.0, "chg_1d_pct": -1.5, "chg_5d_pct": -4.0, "vs_50d_pct": -3.0,
+                                          "from_52w_high_pct": -20.0}}]}
+        market_brief.make(self.path, gather_fn=lambda _p: snap, ask=lambda m, s: brief("MU"))
+        at, moods = market_brief.latest_moods(self.path)
+        self.assertEqual(moods["MU"], mood)
+        page = str(ROOT / "trade_ideas" / "pages" / "combined" / "brief_page.py")
+        with patch.dict(os.environ, {"DB_PATH": str(self.path)}):
+            app = AppTest.from_file(page, default_timeout=30).run()
+        self.assertEqual(len(app.exception), 0, app.exception)
+        captions = [c.value for c in app.caption]
+        self.assertTrue(any("Stocktwits mood 60 ↑20 in 5d · 70% bull / 30% bear" in c for c in captions), captions)
+        self.assertTrue(any("Mood and price disagree" in c and "(mood +20 in 5d)" in c and "contrarian" in c
+                            for c in captions), captions)
+
+    def test_page_shows_theme_groups_with_one_summary(self):
+        snap = {"notes": [], "mentions": [], "trending": [{"symbol": "NVDA", "change_pct": 2.0}, {"symbol": "RH", "change_pct": -9.0}],
+                "trending_posts": {"NVDA": [{"text": "x", "likes": 1}], "RH": [{"text": "y", "likes": 1}]},
+                "themes": [{"tickers": ["NVDA", "MU"], "corr": 0.81, "chg_5d_pct": 4.2}], "candidates": []}
+        made = brief("MU").model_copy(update={
+            "trending_why": [market_brief.TrendingWhy(symbol="NVDA", why="new chip orders"),
+                             market_brief.TrendingWhy(symbol="RH", why="guidance cut")],
+            "theme_notes": [market_brief.ThemeNote(tickers=["NVDA", "MU"], name="AI chips", summary="Both up on demand.")]})
+        market_brief.make(self.path, gather_fn=lambda _p: snap, ask=lambda m, s: made)
+        page = str(ROOT / "trade_ideas" / "pages" / "combined" / "brief_page.py")
+        with patch.dict(os.environ, {"DB_PATH": str(self.path)}):
+            at = AppTest.from_file(page, default_timeout=30).run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        text = " ".join(m.value for m in at.markdown)
+        self.assertIn("**AI chips** · [NVDA](https://stocktwits.com/symbol/NVDA) +2.0% / [MU]", text)
+        self.assertIn("move together (0.81) · 5d +4.2%: Both up on demand.", text)
+        self.assertIn("Posts say: NVDA: new chip orders", text)
+        self.assertIn("-9.0% today: guidance cut", text)  # not in a group: its own line
+        self.assertNotIn("+2.0% today", text)  # NVDA is under its group, not a separate row
+
+    def test_page_says_why_each_name_is_trending(self):
+        snap = {"notes": [], "mentions": [], "trending": [{"symbol": "MU", "change_pct": 3.2}, {"symbol": "RH", "change_pct": -22.6}],
+                "trending_posts": {"MU": [{"text": "x", "likes": 1}], "RH": [{"text": "y", "likes": 1}]},
+                "candidates": [{"symbol": "MU", "stocktwits_sentiment": {"score": 71, "label": "BULLISH"}}]}
+        made = brief("MU").model_copy(update={"trending_why": [
+            market_brief.TrendingWhy(symbol="MU", why="memory prices up, $200 target talk"),
+            market_brief.TrendingWhy(symbol="RH", why="guidance cut")]})
+        market_brief.make(self.path, gather_fn=lambda _p: snap, ask=lambda m, s: made)
+        page = str(ROOT / "trade_ideas" / "pages" / "combined" / "brief_page.py")
+        with patch.dict(os.environ, {"DB_PATH": str(self.path)}):
+            at = AppTest.from_file(page, default_timeout=30).run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        text = " ".join(m.value for m in at.markdown)
+        self.assertIn("What's trending and why", " ".join(h.value for h in at.subheader))
+        self.assertIn("+3.2% today · Stocktwits 71: memory prices up, \\$200 target talk", text)
+        self.assertIn("-22.6% today: guidance cut", text)
+        self.assertTrue(any("Trending on Stocktwits: memory prices up" in c.value for c in at.caption))  # on MU's card
+
+
+    def test_page_mutes_longs_in_a_stressed_market(self):
+        from trade_ideas.edge import regime
+
+        stats = regime.by_state(pd.DataFrame({"market_state": "stressed", "direction": 1,
+                                              "exc_10d": [-3.0, -2.0, -4.0, 1.0] * 6}), "exc_10d")
+        view = {"regime": regime.Regime("2026-12-11", "down", "stressed", vix=31.0, state="stressed"),
+                "stats": stats, "muted": regime.muted_sides(stats, "stressed"), "signals": pd.DataFrame(),
+                "horizon": 10, "basis": "excess vs benchmark"}
+        market_brief.make(self.path, gather_fn=lambda _p: {"notes": [], "candidates": []},
+                          ask=lambda m, s: brief("MU"))
+        page = str(ROOT / "trade_ideas" / "pages" / "combined" / "brief_page.py")
+        with patch.dict(os.environ, {"DB_PATH": str(self.path)}), \
+                patch.object(market_brief, "regime_view", return_value=view):
+            at = AppTest.from_file(page, default_timeout=30).run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        warnings = [w.value for w in at.warning]
+        self.assertTrue(any("Longs muted" in w and "-2.00% over 24 calls" in w for w in warnings), warnings)
+        self.assertTrue(any("Longs are muted in today's market" in w for w in warnings), warnings)
 
 
 if __name__ == "__main__":

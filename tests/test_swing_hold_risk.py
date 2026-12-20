@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 
 from trade_ideas.combined import auto_pipeline
+from trade_ideas.core import catalysts
 from trade_ideas.core import earnings
 from trade_ideas.core import market_data
 from trade_ideas.core import medallion
@@ -176,10 +177,13 @@ class BackfillTests(TempDb):
                 patch.object(auto_pipeline.market_data, "refresh_intraday", return_value={"fetched": 0, "failed": {}}), \
                 patch.object(auto_pipeline.earnings, "refresh", side_effect=refresh), \
                 patch.object(auto_pipeline, "backfill_earnings",
-                             return_value={"fetched": 4, "failed": {}, "missing": 9}):
+                             return_value={"fetched": 4, "failed": {}, "missing": 9}), \
+                patch.object(catalysts, "refresh", return_value={"fetched": 2, "failed": {"S&P 500 changes": "x"}}) as other:
             detail = auto_pipeline.run_prices(self.path, "2026-12-10", "2026-12-17")
         self.assertEqual(seen["days"], hold_risk.earnings_window_days())
         self.assertIn("4 past earnings days (9 still to fetch)", detail)
+        self.assertIn("2 catalyst lists (1 failed)", detail)
+        self.assertEqual(other.call_args.kwargs["days"], hold_risk.hold_calendar_days())
 
 
 class PlanBacktestTests(unittest.TestCase):

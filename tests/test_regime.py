@@ -98,6 +98,90 @@ class AlignmentTests(unittest.TestCase):
         self.assertIn("vol_regime", scorecard.FEATURES)
 
 
+class MarketStateTests(unittest.TestCase):
+    def test_state_rules(self):
+        self.assertEqual(regime.market_state("up", "normal", "normal", "steady"), "calm")
+        self.assertEqual(regime.market_state("up", "calm", "normal", "unknown"), "calm")  # no rates data: not a jump
+        self.assertEqual(regime.market_state("up", "calm", "normal", "jump"), "choppy")
+        self.assertEqual(regime.market_state("up", "stressed", "normal", "steady"), "stressed")
+        self.assertEqual(regime.market_state("chop", "normal", "spike", "steady"), "stressed")
+        self.assertEqual(regime.market_state("down", "normal", "normal", "jump"), "stressed")
+        self.assertEqual(regime.market_state("down", "normal", "normal", "steady"), "choppy")
+        self.assertEqual(regime.market_state("unknown", "unknown", "unknown", "jump"), "unknown")
+        self.assertEqual(regime.market_state("unknown", "normal", "normal", "steady"), "unknown")
+        self.assertEqual(regime.market_state("unknown", "stressed", "unknown", "unknown"), "stressed")
+
+    def test_table_reads_the_ten_year_yield(self):
+        spy, vix = rising(), bars("VIX", [14.0] * 80)
+        steady = bars("TNX", [4.0] * 80)
+        table = regime.table(pd.concat([spy, vix, steady]))
+        self.assertEqual(table["state"].iloc[-1], "calm")
+        self.assertEqual(table["rates_change_bp"].iloc[-1], 0.0)
+        self.assertTrue(table["rates_change_bp"].iloc[:20].isna().all())  # needs rates_days of history
+        jumping = bars("TNX", [4.0] * 60 + [4.0 + 0.02 * i for i in range(1, 21)])  # +40 bp in 20 sessions
+        table = regime.table(pd.concat([spy, vix, jumping]))
+        self.assertAlmostEqual(table["rates_change_bp"].iloc[-1], 40.0)
+        self.assertEqual(table["state"].iloc[-1], "choppy")
+        times_ten = bars("TNX", [40.0] * 60 + [40.0 + 0.2 * i for i in range(1, 21)])  # an older feed: 42.5 = 4.25%
+        self.assertAlmostEqual(regime.table(pd.concat([spy, vix, times_ten]))["rates_change_bp"].iloc[-1], 40.0)
+        self.assertTrue(regime.table(pd.concat([spy, vix]))["rates"].isna().all())
+        self.assertEqual(regime.symbols(), ["SPY", "VIX", "TNX"])
+
+    def test_stressed_vix_and_summary(self):
+        table = regime.table(pd.concat([falling(), bars("VIX", [30.0] * 80), bars("TNX", [4.0] * 80)]))
+        state = regime.as_of(table, "2099-01-01")
+        self.assertEqual(state.state, "stressed")
+        self.assertIn("10-year yield 4.00% (+0 bp in 20 days)", state.summary())
+
+    def test_state_tag_uses_the_close_before_the_call(self):
+        vix = bars("VIX", [14.0] * 79 + [40.0])
+        table = regime.table(pd.concat([rising(), vix]))
+        last = table["bar_date"].iloc[-1]
+        self.assertEqual(regime.state_tag(table, [last, "2099-01-01"]), ["calm", "stressed"])
+        self.assertEqual(regime.state_tag(pd.DataFrame(), ["2099-01-01"]), ["unknown"])
+
+
+def tagged(state, direction, returns):
+    return pd.DataFrame({"market_state": state, "direction": direction, "exc_10d": returns})
+
+
+class ByStateTests(unittest.TestCase):
+    def setUp(self):
+        losing_longs = tagged("stressed", 1, [-3.0, -2.0, -4.0, 1.0] * 6)  # 24 calls, mean -2%
+        winning_shorts = tagged("stressed", -1, [2.0, 3.0, -1.0] * 8)
+        calm_longs = tagged("calm", 1, [1.0, 2.0, -1.0] * 8)
+        self.outcomes = pd.concat([losing_longs, winning_shorts, calm_longs, tagged("unknown", 1, [9.0])],
+                                  ignore_index=True)
+
+    def test_by_state_counts_each_side(self):
+        stats = regime.by_state(self.outcomes, "exc_10d").set_index(["state", "side"])
+        self.assertEqual(stats.loc[("stressed", "long"), "n"], 24)
+        self.assertAlmostEqual(stats.loc[("stressed", "long"), "avg_return_pct"], -2.0)
+        self.assertAlmostEqual(stats.loc[("stressed", "long"), "hit_rate"], 0.25)
+        self.assertEqual(stats.loc[("choppy", "long"), "n"], 0)
+        self.assertEqual(int(stats["n"].sum()), 72)  # the unknown-state call is left out
+        self.assertTrue(regime.by_state(pd.DataFrame(), "exc_10d").empty)
+
+    def test_muted_sides(self):
+        stats = regime.by_state(self.outcomes, "exc_10d")
+        muted = regime.muted_sides(stats, "stressed")
+        self.assertEqual(list(muted), ["long"])
+        self.assertIn("-2.00% over 24 calls", muted["long"])
+        self.assertEqual(regime.muted_sides(stats, "calm"), {})
+        self.assertEqual(regime.muted_sides(stats, "unknown"), {})
+        few = regime.by_state(tagged("stressed", 1, [-3.0] * 5 + [-2.0] * 5), "exc_10d")
+        self.assertEqual(regime.muted_sides(few, "stressed"), {})  # too few calls to mute
+
+    def test_signals_by_state(self):
+        outcomes = self.outcomes.assign(ret_10d=self.outcomes["exc_10d"], source="x")
+        table = regime.signals_by_state(outcomes, 10)
+        row = table[(table["feature"] == "Source") & (table["bucket"] == "x")].iloc[0]
+        self.assertEqual(row["stressed_n"], 48)
+        self.assertEqual(row["calm_n"], 24)
+        self.assertTrue(pd.isna(row["choppy_n"]))
+        self.assertTrue(regime.signals_by_state(pd.DataFrame(), 10).empty)
+
+
 class SafetyFlagTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

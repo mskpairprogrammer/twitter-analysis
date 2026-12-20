@@ -4,7 +4,8 @@ An idea alerts once (keyed by source and post id) when all of these hold:
 
 * it is in the latest Gemini ranking at rank <= `alerts.min_rank`;
 * the post states an entry and a stop or target, and it is a stock idea (not options);
-* its author's measured record is positive ("Follow", or a positive shrunk average) when
+* its author's measured record is positive ("Follow", or at least `min_calls` scored calls with a shrunk
+  average above both zero and the average call) when
   `require_follow_author` is on (or, with `taste_min` set and your taste proven to beat random calls
   by taste_edge.py, the post matches your taste at least that well and has positive evidence);
 * it has no serious safety flag (penny stock, thin volume, earnings soon, stale, hype);
@@ -103,13 +104,16 @@ def candidates(path: Path, *, ev: evidence.Evidence | None = None) -> pd.DataFra
         return frame
     if cfg["require_follow_author"]:
         ev = evidence.build(path) if ev is None else ev
+        min_calls = int(settings.edge()["min_calls"])
         good = []
         for source, author in zip(frame["source"], frame["author"]):
             key = (source, edge_store.author_key(author))
             shrunk, n, _ = ev.authors.get(key, (0.0, 0, 0.0))
-            # Shrinkage pulls a thin record toward the average call, so "above zero" would pass a
-            # one-call author with a loss whenever the average is positive. Require beating the average.
-            good.append(ev.verdicts.get(key) == "Follow" or (n > 0 and shrunk > ev.global_mean))
+            # Shrinkage pulls a thin record toward the average call, so one lucky call can beat the
+            # average, and when the average itself is negative a losing record can too. Without a Follow
+            # verdict, require enough scored calls and a shrunk record that beats both the average and zero.
+            good.append(ev.verdicts.get(key) == "Follow"
+                        or (n >= min_calls and shrunk > max(ev.global_mean, 0.0)))
         good = [g or t for g, t in zip(good, _taste_ok(path, frame, cfg))]
         frame = frame[good].reset_index(drop=True)
     if frame.empty:
@@ -224,6 +228,14 @@ def delivery_channels() -> dict[str, Callable[[str, str], bool]]:
     return channels
 
 
+def _deliver(deliver: Callable[[str, str], bool], title: str, body: str) -> bool:
+    """One channel's delivery; a channel that raises counts as not delivered."""
+    try:
+        return bool(deliver(title, body))
+    except Exception:  # noqa: BLE001 - one broken channel must not stop the others or the record
+        return False
+
+
 def send(path: Path, *, ev: evidence.Evidence | None = None,
          channels: dict[str, Callable[[str, str], bool]] | None = None) -> list[str]:
     """Find new alert-worthy ideas, deliver them, and record them so they never repeat."""
@@ -238,7 +250,9 @@ def send(path: Path, *, ev: evidence.Evidence | None = None,
     messages = [message_for(r) for r in frame.itertuples(index=False)]
     title = f"{len(messages)} strong setup{'s' if len(messages) > 1 else ''} not yet triggered"
     body = "\n".join(messages)
-    delivered = [name for name, deliver in channels.items() if deliver(title, body)]
+    delivered = [name for name, deliver in channels.items() if _deliver(deliver, title, body)]
+    if not delivered:
+        return []  # nothing went out: leave the ideas unrecorded so the next run tries again
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         db.executemany(
@@ -282,7 +296,9 @@ def send_confluence(path: Path, *, channels: dict[str, Callable[[str, str], bool
         channels = delivery_channels()
     messages = [confluence_message(row) for row in fresh]
     title = "All 3 sources agree: " + ", ".join(f"{r.ticker} {r.consensus.lower()}" for r in fresh)
-    delivered = [name for name, deliver in channels.items() if deliver(title[:120], "\n".join(messages))]
+    delivered = [name for name, deliver in channels.items() if _deliver(deliver, title[:120], "\n".join(messages))]
+    if not delivered:
+        return []  # nothing went out: the next run tries again
     with closing(medallion.connect(path)) as db:
         db.executemany(
             "INSERT INTO confluence_alerts (market, direction, message, channels, at) VALUES (?, ?, ?, ?, ?)",
