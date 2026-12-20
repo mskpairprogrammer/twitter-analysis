@@ -263,7 +263,7 @@ class PriceSignalTests(unittest.TestCase):
         level = rng.integers(0, 4, n)
         frame = pd.DataFrame({"momentum": [price_signals.MOMENTUM_ORDER[i] for i in level],
                               "stock_vol": rng.choice(price_signals.vol_labels(self.CFG), n),
-                              "call_date": "2026-12-01"})
+                              "call_date": [CALENDAR[i % len(CALENDAR)] for i in range(n)]})  # IC is weekly
         for h in (5, 10, 20):
             frame[f"ret_{h}d"] = level + rng.normal(0, 2, n)
         card = scorecard.signal_scorecard(frame, (5, 10, 20), basis="raw").set_index("key")
