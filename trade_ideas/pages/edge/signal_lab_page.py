@@ -190,7 +190,8 @@ def scorecard_section(featured: pd.DataFrame, horizons: tuple[int, ...], basis_c
         "**IC**: rank correlation between the signal and the return, measured week by week and averaged; "
         "positive means more of it, better calls. **Steady** means one sign at every hold and at least 2 standard "
         "errors from zero at each, counting weeks rather than calls (calls on the same days ride the same market "
-        "moves) and only non-overlapping holds. Weeks need at least 5 calls, and an IC shows after 4 such weeks. "
+        "moves) and only non-overlapping holds. Weeks need at least 5 calls, and an IC shows after 4 such weeks; "
+        "**No IC yet** means that hasn't happened, or every call falls in one bucket. "
         f"Returns capped at ±{float(CFG['return_cap_pct']):g}%."
     )
     card = card[card["feature"].isin(feature_filter)].drop(columns=["key"])

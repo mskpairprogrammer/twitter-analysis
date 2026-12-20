@@ -71,6 +71,13 @@ class SignalScorecardTests(unittest.TestCase):
         self.assertLessEqual(card.loc["detail_score", "spread_10d"], 15.0 + 1)
         self.assertEqual(card.loc["detail_score", "reads"], "Steady")  # the IC ignores "not reviewed"
 
+    def test_an_ordered_signal_with_one_bucket_has_no_ic_yet(self):
+        calls = scored_calls()
+        calls["sources"] = "this source only"  # every call alone: nothing to rank
+        row = scorecard.signal_scorecard(calls, (5, 10, 20)).set_index("key").loc["sources"]
+        self.assertEqual(row["reads"], "No IC yet")
+        self.assertTrue(pd.isna(row["ic_10d"]))
+
     def test_missing_holds_are_skipped_and_empty_input_is_safe(self):
         calls = scored_calls().drop(columns=["ret_20d", "exc_20d"])
         card = scorecard.signal_scorecard(calls, (5, 10, 20))
