@@ -49,6 +49,37 @@ def _window_tickers(db_path: str, source: str | None, days: int, version: tuple)
     return taste.window_tickers(Path(db_path), source=source, days=days)
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _moods(db_path: str) -> tuple[str | None, dict]:
+    """The crowd's mood per ticker from the newest Market brief (no Stocktwits call on page load)."""
+    from trade_ideas.combined import market_brief
+
+    try:
+        return market_brief.latest_moods(Path(db_path))
+    except Exception:  # noqa: BLE001 - the mood line is context and must never break the page
+        return None, {}
+
+
+def mood_line(tickers: list[str], moods: dict, at: str | None) -> str:
+    """Like "Crowd mood on Stocktwits (Market brief, Dec 19 03:00 PM): MU 72 ↑15 in 5d ⚖️ against the price move"."""
+    parts = []
+    for ticker in tickers:
+        mood = moods.get(str(ticker).upper())
+        if not mood or mood.get("score") is None:
+            continue
+        text = f"{ticker} {mood['score']}"
+        if (change := mood.get("change")) is not None:
+            text += f" {'↑' if change > 0 else '↓' if change < 0 else '→'}{abs(change)} in {mood.get('days', 5)}d"
+        if mood.get("vs_price") == "contrarian":
+            text += " ⚖️ against the price move"
+        elif mood.get("vs_price") == "momentum":
+            text += " 📈 with the price move"
+        parts.append(text)
+    if not parts:
+        return ""
+    return f"Crowd mood on Stocktwits (Market brief, {_when(at)}): " + " · ".join(parts)
+
+
 def _version(path: Path) -> tuple:
     with closing(medallion.connect(path)) as db:
         taste_rerank.ensure_schema(db)
@@ -160,7 +191,7 @@ def _train(path: Path) -> None:
     _suggestions.clear()
 
 
-def suggestion_card(path: Path, item: dict, index: int) -> None:
+def suggestion_card(path: Path, item: dict, index: int, moods: tuple[str | None, dict] = (None, {})) -> None:
     with st.container(border=True):
         head, score = st.columns([5, 1])
         who = f"@{item['author']}" if item["source"] == "x" else item["author"]
@@ -173,6 +204,8 @@ def suggestion_card(path: Path, item: dict, index: int) -> None:
             st.caption(_plain(f"✨ Gemini: {item['rerank_reason']}"))
         if item["reasons"]:
             st.caption(_plain("Why: " + " · ".join(item["reasons"])))
+        if line := mood_line(item.get("tickers") or [], moods[1], moods[0]):
+            st.caption(line)
         if item["because"]:
             liked = item["because"]
             with st.expander(f"Because you liked a post by {liked['author']}"):
@@ -312,8 +345,9 @@ def main() -> None:
         if not picks:
             st.info("No new feed posts in that window that you haven't liked or dismissed"
                     + (f" mentioning {', '.join(only)}." if only else ", outside your hidden tickers."))
+        moods = _moods(str(path))
         for index, item in enumerate(picks):
-            suggestion_card(path, item, index)
+            suggestion_card(path, item, index, moods)
     with saved:
         st.caption(f"Your {len(good)} newest likes: posts you 👍 here and likes collected from X and Stocktwits. "
                    "A 👍 here can be removed; a like on X or Stocktwits changes only there.")

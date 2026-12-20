@@ -41,6 +41,19 @@ def _calls(side: dict | None) -> str:
     return f"{side['bullish']}↑ {side['bearish']}↓" if side else "—"
 
 
+def mood_text(mood: dict | None) -> str:
+    """"mood 72 ↑15 in 5d · 74% bull / 26% bear" from a candidate's `mood` (empty when unknown)."""
+    if not mood or mood.get("score") is None:
+        return ""
+    text = f"mood {mood['score']}"
+    if (change := mood.get("change")) is not None:
+        arrow = "↑" if change > 0 else "↓" if change < 0 else "→"
+        text += f" {arrow}{abs(change)} in {mood.get('days', 5)}d"
+    if (bull := mood.get("bullish_pct")) is not None:
+        text += f" · {bull}% bull / {100 - bull}% bear"
+    return text
+
+
 def data_strip(row: dict | None) -> str:
     """One line of the numbers behind an idea, from the brief's snapshot."""
     if not row:
@@ -51,7 +64,8 @@ def data_strip(row: dict | None) -> str:
                      f"vs 50d {_pct(price['vs_50d_pct'])} · from high {_pct(price['from_52w_high_pct'])}")
     if sentiment := row.get("stocktwits_sentiment"):
         label = str(sentiment.get("label") or "").replace("_", " ").lower()
-        parts.append(f"Stocktwits {sentiment.get('score')} ({label})")
+        moved = mood_text(row.get("mood"))
+        parts.append(f"Stocktwits {moved}" if moved else f"Stocktwits {sentiment.get('score')} ({label})")
     calls = row.get("your_calls") or {}
     named = {"x": "X", "stocktwits": "feed", "youtube": "YouTube"}
     if calls:
@@ -144,8 +158,22 @@ def idea_card(idea: dict, row: dict | None, muted: dict[str, str] | None = None,
             st.warning(f"🔇 {side.title()}s are muted in today's market: {muted[side]}.")
         if why:
             st.caption(f"🔥 Trending on Stocktwits: {_md(why)}")
+        mood_flag((row or {}).get("mood"))
         if strip := data_strip(row):
             st.caption(strip)
+
+
+VS_PRICE = {"momentum": ("📈", "Mood and price agree"), "contrarian": ("⚖️", "Mood and price disagree")}
+
+
+def mood_flag(mood: dict | None) -> None:
+    """One line when the crowd's mood moved clearly with (momentum) or against (contrarian) the price."""
+    if not mood or not mood.get("vs_price"):
+        return
+    icon, label = VS_PRICE[mood["vs_price"]]
+    tail = ("a momentum setup if you trade with the trend" if mood["vs_price"] == "momentum"
+            else "a contrarian setup: the crowd and the chart can't both be right")
+    st.caption(f"{icon} **{label}**: {mood['read']} (mood {mood['change']:+d} in {mood['days']}d). That is {tail}.")
 
 
 def refresh_button(path: Path, slot) -> None:
@@ -166,8 +194,12 @@ def trending_line(item: dict, why: str | None, row: dict | None) -> str:
     parts = [f"**[{symbol}](https://stocktwits.com/symbol/{symbol})**"]
     if item.get("change_pct") is not None:
         parts.append(f"{float(item['change_pct']):+.1f}% today")
-    if (score := ((row or {}).get("stocktwits_sentiment") or {}).get("score")) is not None:
+    if moved := mood_text((row or {}).get("mood")):
+        parts.append(f"Stocktwits {moved.split(' · ')[0]}")
+    elif (score := ((row or {}).get("stocktwits_sentiment") or {}).get("score")) is not None:
         parts.append(f"Stocktwits {score}")
+    if ((row or {}).get("mood") or {}).get("vs_price") == "contrarian":
+        parts.append("⚖️ mood vs price")
     head = " · ".join(parts)
     return f"{head}: {_md(why)}" if why else head
 

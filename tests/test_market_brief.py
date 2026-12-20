@@ -37,6 +37,9 @@ class FakeSession:
             ], "more": False, "cursor": {"max": 1}}
         if tool == "get_sentiment":
             return {"score": 60, "label": "BULLISH", "bullish_pct": 70.0}
+        if tool == "get_sentiment_history":
+            days = [f"2026-12-{d:02d}T23:59:59-05:00" for d in (7, 8, 9, 10, 11, 14)]  # the 14th isn't over at NOW
+            return {"series": [{"time": t, "value": v} for t, v in zip(days, (40, 45, 44, 50, 52, 99))]}
         if tool == "get_symbol_messages":
             return {"messages": [
                 {"body": f"${args['symbol']} $SPY", "likes": 50},  # tickers only: dropped
@@ -57,7 +60,7 @@ class BriefTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "brief.db"
-        self.cfg = {**settings.BRIEF_DEFAULTS, "sentiment_symbols": 3, "why_symbols": 1}
+        self.cfg = {**settings.BRIEF_DEFAULTS, "sentiment_symbols": 3, "why_symbols": 1, "mood_symbols": 2}
         patcher = patch.object(settings, "brief", side_effect=lambda: self.cfg)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -74,6 +77,29 @@ class BriefTests(unittest.TestCase):
         self.assertEqual([a for t, a in session.calls if t == "get_symbol_messages"],
                          [{"symbol": "ORCL", "filter": "top", "limit": 20}])
         self.assertEqual([p["likes"] for p in out["trending_posts"]["ORCL"]], [9, 2])
+        # Mood history for the first mood_symbols names that have a mood.
+        self.assertEqual([a for t, a in session.calls if t == "get_sentiment_history"],
+                         [{"symbol": "MU", "zoom": "1M"}, {"symbol": "NVDA", "zoom": "1M"}])
+        self.assertEqual(list(out["mood_history"]), ["MU", "NVDA"])
+
+    def test_mood_change_uses_closed_days_only(self):
+        series = [{"time": f"2026-12-{d:02d}T23:59:59-05:00", "value": v}
+                  for d, v in ((8, 30), (9, 41), (10, 47), (11, 50), (12, 55), (14, 90))]
+        moved = market_brief.mood_change(series, 72, NOW, 5)  # NOW is Dec 14 10 AM New York: the 14th isn't over
+        self.assertEqual(moved, {"then": 30, "then_at": "2026-12-08", "change": 42})
+        self.assertIsNone(market_brief.mood_change(series, 72, NOW, 6))  # not enough closed days
+        self.assertIsNone(market_brief.mood_change(series, None, NOW, 5))
+        self.assertIsNone(market_brief.mood_change([], 72, NOW, 5))
+
+    def test_mood_read_says_momentum_or_contrarian(self):
+        read = lambda change, price: market_brief.mood_read(change, price, min_move=8, min_price_pct=2.0)
+        self.assertEqual(read(15, 4.0)["vs_price"], "momentum")
+        self.assertEqual(read(-15, -4.0)["vs_price"], "momentum")
+        self.assertEqual(read(15, -4.0), {"vs_price": "contrarian", "text": "the crowd grew more bullish while the price fell"})
+        self.assertEqual(read(-15, 4.0)["text"], "the crowd grew more bearish while the price rose")
+        self.assertIsNone(read(5, -4.0))  # mood barely moved
+        self.assertIsNone(read(15, 1.0))  # price barely moved
+        self.assertIsNone(read(None, 4.0))
 
     def test_top_posts_clip_long_text_and_keep_the_most_liked(self):
         page = {"messages": [{"body": "word " * 200, "likes": 1}, {"body": "$A $B $C", "likes": 99},
@@ -123,6 +149,12 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(snap["notes"], [])
         self.assertEqual(list(snap["trending_posts"]), ["ORCL"])
         self.assertEqual(snap["themes"], [])  # no cached bars: no groups
+        # MU: mood 60 now vs 40 five closed days back (Dec 7), price -3% over 5 days: the crowd is buying the dip.
+        self.assertEqual(rows["MU"]["mood"], {"score": 60, "days": 5, "change": 20, "since": "2026-12-07",
+                                              "bullish_pct": 70, "vs_price": "contrarian",
+                                              "read": "the crowd grew more bullish while the price fell"})
+        self.assertIsNone(rows["RH"]["mood"])  # no mood looked up
+        self.assertNotIn("mood_history", snap)
 
     def test_gather_without_stocktwits_still_uses_your_data(self):
         def down(_cfg, _local):
@@ -217,6 +249,25 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(saved["brief"]["theme_notes"], [
             {"tickers": ["NVDA", "MU"], "name": "AI memory", "summary": "Chips led the week."},
             {"tickers": ["XLE", "XOM"], "name": "Moving together", "summary": ""}])
+
+    def test_page_flags_mood_against_price_and_latest_moods_reads_the_brief(self):
+        mood = {"score": 60, "days": 5, "change": 20, "since": "2026-12-07", "bullish_pct": 70,
+                "vs_price": "contrarian", "read": "the crowd grew more bullish while the price fell"}
+        snap = {"notes": [], "mentions": [], "trending": [{"symbol": "MU", "change_pct": -1.5}],
+                "candidates": [{"symbol": "MU", "stocktwits_sentiment": {"score": 60, "label": "BULLISH"}, "mood": mood,
+                                "price": {"close": 90.0, "chg_1d_pct": -1.5, "chg_5d_pct": -4.0, "vs_50d_pct": -3.0,
+                                          "from_52w_high_pct": -20.0}}]}
+        market_brief.make(self.path, gather_fn=lambda _p: snap, ask=lambda m, s: brief("MU"))
+        at, moods = market_brief.latest_moods(self.path)
+        self.assertEqual(moods["MU"], mood)
+        page = str(ROOT / "trade_ideas" / "pages" / "combined" / "brief_page.py")
+        with patch.dict(os.environ, {"DB_PATH": str(self.path)}):
+            app = AppTest.from_file(page, default_timeout=30).run()
+        self.assertEqual(len(app.exception), 0, app.exception)
+        captions = [c.value for c in app.caption]
+        self.assertTrue(any("Stocktwits mood 60 ↑20 in 5d · 70% bull / 30% bear" in c for c in captions), captions)
+        self.assertTrue(any("Mood and price disagree" in c and "(mood +20 in 5d)" in c and "contrarian" in c
+                            for c in captions), captions)
 
     def test_page_shows_theme_groups_with_one_summary(self):
         snap = {"notes": [], "mentions": [], "trending": [{"symbol": "NVDA", "change_pct": 2.0}, {"symbol": "RH", "change_pct": -9.0}],

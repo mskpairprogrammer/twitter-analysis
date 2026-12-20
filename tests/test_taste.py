@@ -354,6 +354,27 @@ class TrainingTests(TempDb):
             self.assertNotIn("\\$MU weekly chart breakout", shown(reopened))
             self.assertIn("\\$AAA weekly chart breakout", shown(reopened))
 
+    def test_for_you_cards_show_the_crowd_mood_from_the_latest_brief(self):
+        import os
+        from streamlit.testing.v1 import AppTest
+        from trade_ideas.combined import market_brief
+
+        self.taste_world()
+        taste.train(self.path)
+        an_hour_ago = (NOW - datetime.now(timezone.utc)).total_seconds() / 86400 + 1 / 24
+        self.add_st(3002, "chartguy", "$MU weekly chart breakout", an_hour_ago, symbols=["MU"])
+        mood = {"score": 60, "days": 5, "change": 20, "vs_price": "contrarian", "read": "x", "bullish_pct": 70}
+        market_brief.make(self.path, gather_fn=lambda _p: {"notes": [], "candidates": [{"symbol": "MU", "mood": mood}]},
+                          ask=lambda m, s: market_brief.Brief(backdrop="b", ideas=[]))
+        root = Path(__file__).resolve().parents[1]
+        with patch.dict(os.environ, {"DB_PATH": str(self.path)}):
+            app = AppTest.from_file(str(root / "app.py"), default_timeout=60).run()
+            app.switch_page("trade_ideas/pages/combined/taste_page.py").run()
+            self.assertFalse(app.exception, app.exception)
+            captions = [c.value for c in app.caption]
+            self.assertTrue(any("Crowd mood on Stocktwits (Market brief" in c and "MU 60 ↑20 in 5d ⚖️ against the price move" in c
+                                for c in captions), captions)
+
     def test_for_you_good_picks_and_hidden_tabs_can_undo(self):
         import os
         from streamlit.testing.v1 import AppTest
