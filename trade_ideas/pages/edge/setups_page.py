@@ -88,6 +88,7 @@ def main() -> None:
     open_risk = built["open_risk"]
     for note in built["notes"]:
         st.caption(note)
+    st.session_state.pop("setups_catalyst_failed", None)  # shown once (in the catalysts note), then cleared
     together = hold_risk.moves_with_summary(list(frame["moves_with"]))
     if together:
         st.warning(together)
@@ -568,7 +569,8 @@ def _catalysts(path, frame: pd.DataFrame) -> tuple[dict, str | None]:
     except Exception:  # noqa: BLE001 - catalysts must never break the page
         return {}, None
     missing = [name for name, ok in (("IPO lock-up dates", saved["lockup"]), ("S&P 500 changes", saved["index"])) if not ok]
-    failed = st.session_state.pop("setups_catalyst_failed", None)
+    # Read, not popped: build() also runs for the Market brief's plan, which must not swallow Setups' message.
+    failed = st.session_state.get("setups_catalyst_failed")
     note = None
     if missing and catalysts.config()["enabled"]:
         note = (f"Catalysts: {' and '.join(missing)} aren't saved yet, so a blank **catalysts in hold** cell doesn't "
