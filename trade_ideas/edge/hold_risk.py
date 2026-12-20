@@ -284,11 +284,13 @@ def suggested_stop(bars: pd.DataFrame | None, entry: float) -> float | None:
 
 
 def short_check(side: str | None, entry: float | None, stop: float | None, bars: pd.DataFrame | None, *,
-                cfg: dict[str, Any] | None = None, open_risk: float | None = None) -> ShortCheck | None:
+                cfg: dict[str, Any] | None = None, open_risk: float | None = None,
+                held_shares: int | None = None) -> ShortCheck | None:
     """Warn on a short against a strong uptrend or with no stop, with a stop level and its size and $ risk.
 
     None for longs. `entry` defaults to the last close; the size comes from ``risk.position_size`` (so the
-    portfolio cap applies when `open_risk` is given)."""
+    portfolio cap applies when `open_risk` is given). For a trade you already hold, `held_shares` gives the
+    $ risk of those shares to that stop instead of a new size."""
     from trade_ideas.edge import risk  # here: risk is the sizing layer, imported only when a short needs it
 
     if side != "short":
@@ -301,10 +303,16 @@ def short_check(side: str | None, entry: float | None, stop: float | None, bars:
     reasons = uptrend_reasons(bars)
     has_stop = stop is not None and not pd.isna(stop) and float(stop) > entry
     level = float(stop) if has_stop else suggested_stop(bars, entry)
-    size = risk.position_size("short", entry, level, None, cfg, open_risk=open_risk) if level else None
-    shares, dollars = (size.shares, size.risk_dollars) if size else (0, 0.0)
-    sizing = (f"{shares:,} shares risk ${dollars:,.0f}" if shares else
-              "the portfolio risk cap leaves no room for it" if size and "cap" in size.note else "")
+    held = None if held_shares is None or pd.isna(held_shares) or int(held_shares) <= 0 else int(held_shares)
+    if held and level:
+        size = None
+        shares, dollars = held, round(held * abs(level - entry), 2)
+        sizing = f"your {shares:,} shares risk ${dollars:,.0f}"
+    else:
+        size = risk.position_size("short", entry, level, None, cfg, open_risk=open_risk) if level else None
+        shares, dollars = (size.shares, size.risk_dollars) if size else (0, 0.0)
+        sizing = (f"{shares:,} shares risk ${dollars:,.0f}" if shares else
+                  "the portfolio risk cap leaves no room for it" if size and "cap" in size.note else "")
     suggestion = ("Set a stop before entering." if not level else
                   f"A stop just above the recent high at {level:,.2f} would mean {sizing}." if sizing else
                   f"A stop just above the recent high would be {level:,.2f}.")

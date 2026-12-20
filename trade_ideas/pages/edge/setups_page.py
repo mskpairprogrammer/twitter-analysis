@@ -85,13 +85,15 @@ def main() -> None:
     frame = safety.flag_frame(path, frame.drop(columns=["safety_flags"], errors="ignore"), bars=bars, quotes=quotes)
     frame["atr_pct"] = [(technicals.get(s or "") or {}).get("atr_pct") for s in frame["symbol"]]
     open_risk = _exposure(path)  # $ already at risk in open trades: new sizes fit under the portfolio cap
+    shorts = _short_checks(frame, bars, open_risk)
     sizes = []
-    for row in frame.itertuples(index=False):
+    for row, short in zip(frame.itertuples(index=False), shorts):
         plan = setups.evaluate(row.direction, row.entry, row.target, row.stop, None)
-        sizes.append(risk.position_size(plan.side, plan.entry_px, plan.stop_px, row.atr_pct, open_risk=open_risk).shares
-                     if plan.side and plan.entry_px else None)
+        stop, label = _sizing_stop(plan.stop_px, short)
+        sizes.append(risk.position_size(plan.side, plan.entry_px, stop, row.atr_pct, open_risk=open_risk,
+                                        stop_label=label).shares if plan.side and plan.entry_px else None)
     frame["shares"] = sizes
-    frame["short_risk"] = _short_risk(frame, bars, open_risk)
+    frame["short_risk"] = [c.note if c is not None and c.warn else "" for c in shorts]
     frame["moves_with"] = _moves_with(path, frame)
     together = hold_risk.moves_with_summary(list(frame["moves_with"]))
     if together:
@@ -188,7 +190,8 @@ def main() -> None:
     checks = risk.checklist(row, regime=spy, flags=row["safety_flags"] or "", author_verdict=verdict,
                             uptrend=hold_risk.uptrend_reasons(symbol_bars) if not symbol_bars.empty else None)
     short = hold_risk.short_check(parsed.side, parsed.entry_px, parsed.stop_px, symbol_bars, open_risk=open_risk)
-    size = risk.position_size(parsed.side, parsed.entry_px, parsed.stop_px, row["atr_pct"], open_risk=open_risk)
+    stop, label = _sizing_stop(parsed.stop_px, short)
+    size = risk.position_size(parsed.side, parsed.entry_px, stop, row["atr_pct"], open_risk=open_risk, stop_label=label)
     left, right = st.columns([3, 2])
     with left:
         st.markdown("**Would I take this?**")
@@ -244,19 +247,26 @@ def _moves_with(path, frame: pd.DataFrame) -> list[str]:
         return [""] * len(frame)
 
 
-def _short_risk(frame: pd.DataFrame, bars: pd.DataFrame, open_risk: float) -> list[str]:
-    """The short-into-strength / no-stop warning per idea ("" for longs and safe shorts)."""
+def _short_checks(frame: pd.DataFrame, bars: pd.DataFrame, open_risk: float) -> list:
+    """``hold_risk.short_check`` per idea (None for longs, or when the check fails)."""
     by_symbol = {s: g for s, g in bars.groupby("symbol")} if not bars.empty else {}
-    notes = []
+    checks = []
     for row in frame.itertuples(index=False):
         plan = setups.evaluate(row.direction, row.entry, row.target, row.stop, None)
         try:
-            check = hold_risk.short_check(plan.side, plan.entry_px, plan.stop_px, by_symbol.get(row.symbol),
-                                          open_risk=open_risk)
+            checks.append(hold_risk.short_check(plan.side, plan.entry_px, plan.stop_px, by_symbol.get(row.symbol),
+                                                open_risk=open_risk))
         except Exception:  # noqa: BLE001 - a warning must never break the page
-            check = None
-        notes.append(check.note if check is not None and check.warn else "")
-    return notes
+            checks.append(None)
+    return checks
+
+
+def _sizing_stop(post_stop: float | None, short) -> tuple[float | None, str]:
+    """The stop a size uses: the post's, or for a short without one the stop the short check suggests, so the
+    size column, the size on the take/pass panel and the short-risk warning all agree."""
+    if post_stop is None and short is not None and short.stop_source == "suggested" and short.stop:
+        return float(short.stop), "suggested"
+    return post_stop, "post"
 
 
 def _exposure(path) -> float:

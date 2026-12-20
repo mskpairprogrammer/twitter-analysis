@@ -279,6 +279,13 @@ class ShortIntoStrengthTests(unittest.TestCase):
         self.assertIn("with no stop", check.note)
         self.assertIn(f"{check.shares:,} shares risk ${check.risk_dollars:,.0f}", check.note)
 
+    def test_a_held_short_reports_the_risk_of_the_shares_you_hold(self):
+        check = hold_risk.short_check("short", 112.0, None, self.new_listing(), cfg=self.cfg, held_shares=40)
+        per_share = round(115.0 * 1.01, 2) - 112.0
+        self.assertEqual(check.shares, 40)
+        self.assertAlmostEqual(check.risk_dollars, round(40 * per_share, 2))
+        self.assertIn(f"your 40 shares risk ${40 * per_share:,.0f}", check.note)
+
     def test_a_short_into_strength_with_a_stop_still_warns_and_shows_its_risk(self):
         check = hold_risk.short_check("short", 112.0, 118.0, self.new_listing(), cfg=self.cfg)
         self.assertTrue(check.warn)

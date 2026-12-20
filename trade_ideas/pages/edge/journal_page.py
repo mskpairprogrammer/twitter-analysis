@@ -195,7 +195,7 @@ def _short_warnings(entries: pd.DataFrame, bars: pd.DataFrame) -> list[tuple[str
         symbol_bars = bars[bars["symbol"] == row.ticker] if not bars.empty else bars
         try:  # sized without the portfolio cap: this trade's own risk is already part of the open risk
             check = hold_risk.short_check("short", float(row.entry), None if pd.isna(row.stop) else float(row.stop),
-                                          symbol_bars)
+                                          symbol_bars, held_shares=getattr(row, "shares", None))
         except Exception:  # noqa: BLE001 - a warning must never break the page
             continue
         if check is not None and check.warn:
