@@ -53,7 +53,9 @@ def main() -> None:
         e1.metric("Open + watching", summary["open"], help=f"Limit: {RISK['max_open_positions']} ([risk] max_open_positions)")
         e2.metric("Long / short", f"{summary['long']} / {summary['short']}")
         e3.metric("$ at risk to stops", f"${summary['risk_dollars']:,.0f}",
-                  help=f"Sized at {RISK['risk_per_trade_pct']:g}% of ${RISK['account_size']:,.0f} per trade.")
+                  help=f"Trades marked open only ({summary['in_position']}): the shares saved with each, else sized at "
+                       f"{RISK['risk_per_trade_pct']:g}% of ${RISK['account_size']:,.0f}. A trade with no stop counts at "
+                       f"a {RISK['atr_stop_multiple']:g} ATR stop. Watching entries aren't money at risk.")
         cap = float(RISK.get("max_portfolio_risk_pct", 6.0))
         e3.caption(f"Cap {cap:g}% of the account: ${risk.risk_room(summary['risk_dollars']):,.0f} of room left.")
         e4.metric("Separate bets", summary["bets"],
@@ -107,17 +109,21 @@ def main() -> None:
         labels = [f"#{r.id} {r.ticker} {r.side} ({r.status})" for r in evaluated.itertuples(index=False)]
         pick = st.selectbox("Entry", labels, key="journal_pick")
         row = evaluated.iloc[labels.index(pick)]
-        c1, c2, _ = st.columns([2, 2, 3])
+        c1, c2, c3, _ = st.columns([2, 2, 2, 1])
         status = c1.selectbox("Status", ["watching", "open", "closed"],
                               index=["watching", "open", "closed"].index(row["status"]), key="journal_status")
         exit_price = c2.number_input("Exit price (when closing)", min_value=0.0, value=0.0, key="journal_exit")
+        held = row.get("shares")
+        shares = c3.number_input("Shares held", min_value=0, step=1, key=f"journal_shares_{int(row['id'])}",
+                                 value=0 if held is None or pd.isna(held) else int(held),
+                                 help="Sets this trade's $ at risk and beta weight. 0 = size it from the stop.")
         notes = st.text_area("Notes", value=row["notes"] or "", key=f"journal_notes_{int(row['id'])}",
                              placeholder="Your own thoughts on this trade")
         b1, b2, _ = st.columns([1, 1, 4])
         if b1.button("Save", key="journal_save"):
             edge_store.update_trade(
                 path, int(row["id"]), status=status, notes=notes,
-                exit_price=exit_price if status == "closed" and exit_price > 0 else None,
+                exit_price=exit_price if status == "closed" and exit_price > 0 else None, shares=int(shares),
             )
             st.rerun()
         if b2.button("Delete", key="journal_delete"):

@@ -399,6 +399,67 @@ class RiskTests(TempDb):
         self.assertEqual(summary["bets"], 2)
         self.assertIsNone(summary["beta_net_pct"])
 
+    def test_watching_entries_are_not_money_at_risk(self):
+        cfg = {**self.cfg, "max_open_positions": 8, "max_portfolio_risk_pct": 6.0}  # $600 cap
+        watching = pd.DataFrame({"ticker": [f"T{i}" for i in range(6)], "side": ["long"] * 6, "entry": [100.0] * 6,
+                                 "stop": [95.0] * 6, "status": ["watching"] * 6})
+        summary = risk.exposure(watching, pd.DataFrame(), cfg)
+        self.assertEqual((summary["open"], summary["in_position"], summary["risk_dollars"]), (6, 0, 0.0))
+        self.assertEqual(risk.position_size("long", 50.0, 48.0, None, cfg, open_risk=summary["risk_dollars"]).shares, 50)
+
+    def test_an_open_trade_without_a_stop_is_never_zero_risk(self):
+        cfg = {**self.cfg, "max_open_positions": 8}
+        trades = pd.DataFrame({"ticker": ["ANT"], "side": ["short"], "entry": [112.0], "stop": [np.nan],
+                               "status": ["open"]})
+        no_prices = risk.exposure(trades, pd.DataFrame(), cfg)
+        self.assertEqual(no_prices["risk_dollars"], 100.0)  # a full trade's budget without an ATR
+        self.assertIn("No stop on ANT", " ".join(no_prices["warnings"]))
+        bars = daily("ANT", [112.0] * 20, highs=[113.12] * 20, lows=[110.88] * 20)  # ATR 2% of price
+        with_atr = risk.exposure(trades, bars, cfg)
+        # 2 ATR stop = $4.48 a share; that stop sizes the trade at 22 shares.
+        self.assertAlmostEqual(with_atr["risk_dollars"], 22 * 4.48, places=1)
+        self.assertEqual(with_atr["no_stop"], ["ANT"])
+
+    def test_saved_shares_set_the_risk_and_the_beta_weight(self):
+        trades = pd.DataFrame({"ticker": ["AAA"], "side": ["long"], "entry": [100.0], "stop": [95.0],
+                               "status": ["open"], "shares": [5]})
+        self.assertEqual(risk.exposure(trades, pd.DataFrame(), self.cfg)["risk_dollars"], 25.0)  # 5 x $5, not 20 x $5
+        self.assertEqual(risk.beta_net_pct(trades, {"AAA": 2.0}, self.cfg), 10.0)  # 5 x $100 x 2 of $10,000
+
+    def test_a_long_and_a_short_that_move_together_are_two_bets(self):
+        base = list(np.cumprod(1 + np.random.default_rng(7).normal(0, 0.02, 40)) * 100)
+        bars = pd.concat([daily("AAA", base), daily("BBB", [b * 2 for b in base])])
+        trades = pd.DataFrame({"ticker": ["AAA", "BBB"], "side": ["long", "short"], "entry": [100.0, 200.0],
+                               "stop": [95.0, 210.0], "status": ["open", "open"]})
+        summary = risk.exposure(trades, bars, {**self.cfg, "max_open_positions": 8})
+        self.assertEqual((summary["pairs"], summary["clusters"], summary["bets"]), ([], [], 2))
+
+    def test_taking_a_trade_journals_it_open_with_its_shares(self):
+        auto = edge_store.add_trade(self.path, ticker="AAA", side="long", entry=100, target=110, stop=95,
+                                    url="https://x.com/a/status/1", notes="auto: Gemini rank 1")
+        self.assertEqual(edge_store.journal(self.path)["status"][0], "watching")
+        risk.log_decision(self.path, decision="take", ticker="AAA", side="long", entry=100, target=110, stop=95,
+                          shares=20, checks=[], url="https://x.com/a/status/1")
+        journal = edge_store.journal(self.path)
+        self.assertEqual((len(journal), int(journal["id"][0])), (1, auto))  # the watched pick is opened, not doubled
+        self.assertEqual((journal["status"][0], int(journal["shares"][0])), ("open", 20))
+        edge_store.update_trade(self.path, auto, shares=15)
+        self.assertEqual(int(edge_store.journal(self.path)["shares"][0]), 15)
+
+    def test_an_older_journal_gets_the_shares_column(self):
+        with contextlib.closing(medallion.connect(self.path)) as db:
+            db.execute("DROP TABLE IF EXISTS trade_journal")
+            db.execute("CREATE TABLE trade_journal (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, "
+                       "source TEXT, author TEXT, ticker TEXT NOT NULL, side TEXT NOT NULL, entry REAL NOT NULL, "
+                       "target REAL, stop REAL, url TEXT, thesis TEXT, status TEXT NOT NULL DEFAULT 'watching', "
+                       "notes TEXT, closed_at TEXT, exit_price REAL)")
+            db.execute("CREATE TABLE IF NOT EXISTS author_prefs (source TEXT, author TEXT, tier TEXT, updated_at TEXT)")
+            db.execute("INSERT INTO trade_journal (created_at,ticker,side,entry) VALUES ('2026-12-01','OLD','long',10)")
+            db.commit()
+        journal = edge_store.journal(self.path)
+        self.assertEqual(journal["ticker"].tolist(), ["OLD"])
+        self.assertTrue(pd.isna(journal["shares"][0]))
+
     def test_checklist_and_decisions_are_replayed_in_hindsight(self):
         row = pd.Series({"direction": "long", "entry": "100", "target": "110", "stop": "95", "price": 99.8, "atr_pct": 2.0})
         checks = dict(risk.checklist(row, regime={"dist_sma50_pct": 3.0}, flags="", author_verdict="Fade"))

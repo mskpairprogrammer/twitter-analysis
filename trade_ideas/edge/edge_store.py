@@ -15,7 +15,7 @@ TIERS = ("tier1", "normal", "muted")
 TIER_LABELS = {"tier1": "⭐ Tier 1", "normal": "Normal", "muted": "🔇 Muted"}
 JOURNAL_COLUMNS = [
     "id", "created_at", "source", "author", "ticker", "side", "entry", "target", "stop",
-    "url", "thesis", "status", "notes", "closed_at", "exit_price",
+    "url", "thesis", "status", "notes", "closed_at", "exit_price", "shares",
 ]
 
 _SCHEMA = """
@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS trade_journal (
     status     TEXT NOT NULL DEFAULT 'watching' CHECK (status IN ('watching', 'open', 'closed')),
     notes      TEXT,
     closed_at  TEXT,
-    exit_price REAL
+    exit_price REAL,
+    shares     INTEGER
 );
 """
 
@@ -54,10 +55,13 @@ def ensure_schema(database) -> None:
     present = database.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('author_prefs','trade_journal')"
     ).fetchone()[0]
-    if present == 2:
-        return
-    database.executescript(_SCHEMA)
-    database.commit()
+    if present != 2:
+        database.executescript(_SCHEMA)
+        database.commit()
+    # Journals made before shares were saved get the column (empty: sized from the stop until set).
+    if "shares" not in {row[1] for row in database.execute("PRAGMA table_info(trade_journal)")}:
+        database.execute("ALTER TABLE trade_journal ADD COLUMN shares INTEGER")
+        database.commit()
 
 
 # ------------------------------------------------------------------ author tiers
@@ -113,6 +117,7 @@ def add_trade(
     thesis: str | None = None,
     notes: str | None = None,
     status: str = "watching",
+    shares: int | None = None,
 ) -> int:
     symbol = setups.normalize_symbol(ticker)
     if symbol is None:
@@ -126,25 +131,35 @@ def add_trade(
         raise ValueError("target must be beyond entry in the trade direction")
     if stop is not None and (entry - stop) * sign <= 0:
         raise ValueError("stop must be on the losing side of entry")
+    if status not in ("watching", "open"):
+        raise ValueError("a new trade is watching or open")
+    if shares is not None and int(shares) < 0:
+        raise ValueError("shares can't be negative")
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         if url:
             duplicate = db.execute(
-                "SELECT id FROM trade_journal WHERE url=? AND ticker=? AND status!='closed'", (url, symbol)
+                "SELECT id, status FROM trade_journal WHERE url=? AND ticker=? AND status!='closed'", (url, symbol)
             ).fetchone()
             if duplicate:
+                if status == "open" and duplicate[1] == "watching":
+                    # Taking an idea that was only being watched (an auto-journaled pick, say) opens it.
+                    db.execute("UPDATE trade_journal SET status='open', shares=COALESCE(?, shares) WHERE id=?",
+                               (shares, duplicate[0]))
+                    db.commit()
                 return int(duplicate[0])
         cursor = db.execute(
-            "INSERT INTO trade_journal (created_at,source,author,ticker,side,entry,target,stop,url,thesis,status,notes) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (medallion.utc_now(), source, author, symbol, side, entry, target, stop, url, thesis, status, notes),
+            "INSERT INTO trade_journal (created_at,source,author,ticker,side,entry,target,stop,url,thesis,status,notes,"
+            "shares) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (medallion.utc_now(), source, author, symbol, side, entry, target, stop, url, thesis, status, notes,
+             None if shares is None else int(shares)),
         )
         db.commit()
         return int(cursor.lastrowid)
 
 
 def update_trade(path: Path, trade_id: int, *, status: str | None = None, notes: str | None = None,
-                 exit_price: float | None = None) -> None:
+                 exit_price: float | None = None, shares: int | None = None) -> None:
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         if status is not None:
@@ -157,6 +172,10 @@ def update_trade(path: Path, trade_id: int, *, status: str | None = None, notes:
             )
         if notes is not None:
             db.execute("UPDATE trade_journal SET notes=? WHERE id=?", (notes, trade_id))
+        if shares is not None:
+            if int(shares) < 0:
+                raise ValueError("shares can't be negative")
+            db.execute("UPDATE trade_journal SET shares=? WHERE id=?", (int(shares), trade_id))
         db.commit()
 
 

@@ -271,7 +271,8 @@ def _exposure(path) -> float:
     room = risk.risk_room(summary["risk_dollars"])
     beta = f", beta-weighted net {summary['beta_net_pct']:+.0f}% of the account" if summary["beta_net_pct"] is not None else ""
     line = (f"{summary['open']} open/watching trades ({summary['long']} long, {summary['short']} short) in "
-            f"{summary['bets']} separate bets{beta}; ${summary['risk_dollars']:,.0f} at risk, ${room:,.0f} of room "
+            f"{summary['bets']} separate bets{beta}; ${summary['risk_dollars']:,.0f} at risk in the "
+            f"{summary['in_position']} marked open, ${room:,.0f} of room "
             f"left under the {float(RISK.get('max_portfolio_risk_pct', 6.0)):g}% portfolio cap.")
     if summary["warnings"]:
         st.warning("**Exposure:** " + " ".join(summary["warnings"]) + " " + line)
