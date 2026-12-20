@@ -481,6 +481,7 @@ Every chat on **Combined ideas** is saved in the database (`chat_conversations`,
 - **When the gate passes:**
   - Combined ideas re-orders only within runs of ideas whose evidence falls in the same `[taste] tie_tier_pct` (0.5%) tier, best taste first. Ranks are kept as Gemini gave them.
   - With `[alerts] taste_min` > 0, an idea whose author isn't proven can still alert when taste ≥ `taste_min`% and its evidence is positive. Every other alert rule still applies.
+- **🏅 Best authors over the last 30 days** (`trade_ideas/edge/leaders.py`, an expander near the top of For you). Calls posted in the last 30 days, scored like the Author scorecard (`[edge] scorecard_horizon` hold, excess vs the benchmark, capped at `return_cap_pct`). A call counts only once its hold has closed. Authors with 3 or more such calls, ranked by average return, then hit rate, with their best call and their all-time verdict beside it.
 
 ## Fully automatic pipeline (no clicks)
 
