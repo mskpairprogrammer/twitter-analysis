@@ -12,6 +12,7 @@ import pandas as pd
 
 from trade_ideas.core import settings
 from trade_ideas.edge import evidence
+from trade_ideas.edge import price_signals
 from trade_ideas.edge import scorecard
 from trade_ideas.edge import strategy
 
@@ -217,6 +218,65 @@ class AuthorRecordTests(unittest.TestCase):
         self.assertEqual(strategy.trading_calendar(bars, "SPY"), ["2026-12-01", "2026-12-02"])
         self.assertEqual(strategy.trading_calendar(bars, "QQQ"), ["2026-12-01", "2026-12-02", "2026-12-06"])
         self.assertEqual(strategy.trading_calendar(pd.DataFrame(), "SPY"), [])
+
+
+
+def price_bars(symbol: str, closes: list[float], spread: float = 1.0, start: str = "2026-11-02") -> pd.DataFrame:
+    days = [d.date().isoformat() for d in pd.bdate_range(start, periods=len(closes))]
+    return pd.DataFrame({"symbol": symbol, "bar_date": days, "close": closes,
+                         "high": [c + spread for c in closes], "low": [c - spread for c in closes]})
+
+
+class PriceSignalTests(unittest.TestCase):
+    CFG = {"momentum_days": 20, "momentum_strong_pct": 5.0, "stock_vol_low_pct": 2.0, "stock_vol_high_pct": 4.0}
+
+    def setUp(self):
+        patcher = patch.object(settings, "edge", return_value={**settings.edge(), **self.CFG})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_momentum_is_signed_by_the_call_and_read_from_the_close_before(self):
+        # 21 flat closes at 100, then a jump to 110 on the 22nd session (2026-12-01).
+        bars = price_bars("AAA", [100.0] * 21 + [110.0] * 5)
+        prices = price_signals.table(bars)
+        jump_day = bars["bar_date"].iloc[21]
+        next_day = bars["bar_date"].iloc[22]
+        momentum, _ = price_signals.tag(prices, ["AAA", "AAA", "AAA"], [jump_day, next_day, next_day], [1, 1, -1])
+        # On the jump day itself the last close before it is still flat: the jump doesn't count yet.
+        self.assertEqual(momentum, ["with", "strongly with", "strongly against"])
+
+    def test_daily_range_buckets_and_unknowns(self):
+        quiet = price_signals.table(price_bars("Q", [100.0] * 30, spread=0.5))   # ATR 1%
+        wild = price_signals.table(price_bars("W", [100.0] * 30, spread=3.0))    # ATR 6%
+        day = "2026-12-14"
+        self.assertEqual(price_signals.tag(quiet, ["Q"], [day], [1])[1], ["under 2%"])
+        self.assertEqual(price_signals.tag(wild, ["W"], [day], [1])[1], ["over 4%"])
+        self.assertEqual(price_signals.tag(quiet, ["NOPE"], [day], [1]), (["unknown"], ["unknown"]))
+        self.assertEqual(price_signals.tag(quiet, ["Q"], ["2026-11-02"], [1]), (["unknown"], ["unknown"]))
+        self.assertEqual(price_signals.tag(quiet, ["Q"], ["2027-03-01"], [1]), (["unknown"], ["unknown"]))  # stale
+        self.assertEqual(price_signals.tag(None, ["Q"], [day], [1]), (["unknown"], ["unknown"]))
+        self.assertEqual(price_signals.vol_labels(self.CFG), ["under 2%", "2-4%", "over 4%"])
+
+    def test_add_features_tags_price_signals_and_the_scorecard_orders_them(self):
+        prices = price_signals.table(price_bars("AAA", [100.0 + i for i in range(30)]))
+        calls = pd.DataFrame([call("2026-12-14", "me", 1), call("2026-12-14", "you", -1)])
+        tagged = scorecard.add_features(calls, calls, pd.DataFrame(), prices=prices)
+        self.assertEqual(list(tagged["momentum"]), ["strongly with", "strongly against"])
+        self.assertEqual(list(tagged["stock_vol"]), ["under 2%", "under 2%"])
+        untagged = scorecard.add_features(calls, calls, pd.DataFrame())
+        self.assertEqual(set(untagged["momentum"]), {"unknown"})
+        rng = np.random.default_rng(1)
+        n = 300
+        level = rng.integers(0, 4, n)
+        frame = pd.DataFrame({"momentum": [price_signals.MOMENTUM_ORDER[i] for i in level],
+                              "stock_vol": rng.choice(price_signals.vol_labels(self.CFG), n),
+                              "call_date": [CALENDAR[i % len(CALENDAR)] for i in range(n)]})  # IC is weekly
+        for h in (5, 10, 20):
+            frame[f"ret_{h}d"] = level + rng.normal(0, 2, n)
+        card = scorecard.signal_scorecard(frame, (5, 10, 20), basis="raw").set_index("key")
+        self.assertEqual(card.loc["momentum", "reads"], "Steady")
+        self.assertIn(card.loc["stock_vol", "reads"], ("Noisy", "Steady"))  # ordered, so it gets an IC
+        self.assertFalse(pd.isna(card.loc["stock_vol", "ic_10d"]))
 
 
 if __name__ == "__main__":

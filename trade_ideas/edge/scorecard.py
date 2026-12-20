@@ -29,6 +29,7 @@ from trade_ideas.edge import basis
 from trade_ideas.edge import edge_store
 from trade_ideas.core import markets
 from trade_ideas.core import medallion
+from trade_ideas.edge import price_signals
 from trade_ideas.edge import regime
 from trade_ideas.core import settings
 from trade_ideas.edge import setups
@@ -527,6 +528,8 @@ FEATURES = {
     "basis": "What the call is based on",
     "iv_rv": "Implied vs realized volatility",
     "crowd_mood": "Other authors' lean on the market (prior 3 days)",
+    "momentum": "Call vs the stock's own recent move",
+    "stock_vol": "Stock's daily range (ATR % of price)",
     "author_record": "Author's record so far (calls closed before this one)",
 }
 
@@ -545,6 +548,7 @@ BUCKET_ORDER = {
     "vix_spike": ["normal", "spike"],
     "iv_rv": ["IV below realized", "IV near realized", "IV above realized"],
     "crowd_mood": ["crowd against", "crowd split", "crowd agrees"],
+    "momentum": price_signals.MOMENTUM_ORDER,
     "author_record": ["losing record", "about flat", "winning record"],
 }
 # Features whose IC is measured on a number rather than on bucket order (same calls as the ordered buckets).
@@ -566,12 +570,13 @@ def _bucket_rr(rr: float | None) -> str:
 
 def add_features(
     calls: pd.DataFrame, universe: pd.DataFrame, scores: pd.DataFrame, regimes: pd.DataFrame | None = None,
-    vols: pd.DataFrame | None = None,
+    vols: pd.DataFrame | None = None, prices: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Tag each call with signals known at call time: detail score, plan, R:R, confluence, velocity,
     the market regime and VIX spike from the close before the call (`regimes` from `regime.table`),
     what the post says the call rests on (`basis`), and the ticker's implied vs realized volatility
-    from the newest option snapshot before the call's day (`vols` from `vol.table`).
+    from the newest option snapshot before the call's day (`vols` from `vol.table`), and the stock's own
+    recent move and daily range from the close before the call (`prices` from `price_signals.table`).
 
     Agreement counts calls from the 3 days before and from earlier the same day. A same-day call
     counts only when both posts have a time and the other one came first, so a call made later that
@@ -590,6 +595,7 @@ def add_features(
     from trade_ideas.edge import vol  # here, not at the top: vol is optional context
 
     out["iv_rv"] = vol.tag(vols, out["ticker"], out["call_date"])
+    out["momentum"], out["stock_vol"] = price_signals.tag(prices, out["ticker"], out["call_date"], out["direction"])
     spike = float(settings.edge()["velocity_spike"])
     score_map = {(r.source, r.message_id): r for r in scores.itertuples(index=False)} if not scores.empty else {}
     detail, plan, rr_bucket = [], [], []
@@ -808,7 +814,7 @@ def signal_scorecard(outcomes: pd.DataFrame, horizons: tuple[int, ...] = SCORECA
         if feature not in outcomes or outcomes[feature].isna().all():
             continue
         row: dict[str, Any] = {"feature": title, "key": feature}
-        order = BUCKET_ORDER.get(feature)
+        order = price_signals.vol_labels() if feature == "stock_vol" else BUCKET_ORDER.get(feature)
         numeric = NUMERIC_FEATURES.get(feature)
         signs, strong, counts, best = [], [], [], None
         main_t = None

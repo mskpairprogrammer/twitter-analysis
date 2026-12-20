@@ -9,6 +9,7 @@ import streamlit as st
 
 from trade_ideas.edge import evidence
 from trade_ideas.core import market_data
+from trade_ideas.edge import price_signals
 from trade_ideas.edge import regime
 from trade_ideas.edge import scorecard
 from trade_ideas.edge import strategy
@@ -35,7 +36,7 @@ def _featured_outcomes(db_path: str, version: tuple, horizons: tuple[int, ...]) 
         vols = vol.table(path)
     except Exception:  # noqa: BLE001 - option data is optional; calls are then tagged n/a
         vols = pd.DataFrame()
-    featured = scorecard.add_features(outcomes, universe, scores, regime.table(bars), vols)
+    featured = scorecard.add_features(outcomes, universe, scores, regime.table(bars), vols, price_signals.table(bars))
     # The author's record as it stood at each call (only calls already closed), for the scorecard.
     return strategy.add_author_record(featured, strategy.trading_calendar(bars, BENCHMARK))
 
@@ -214,7 +215,7 @@ def scorecard_section(featured: pd.DataFrame, horizons: tuple[int, ...], basis_c
 MIN_TRUSTED_TRADES = 30
 MIN_TRUSTED_WEEKS = 12
 STRATEGY_FEATURES = ["source", "with_market", "vol_regime", "confluence", "sources", "velocity",
-                     "detail_score", "plan", "rr_bucket", "vix_spike", "basis", "iv_rv"]
+                     "detail_score", "plan", "rr_bucket", "vix_spike", "basis", "iv_rv", "momentum", "stock_vol"]
 
 
 def strategy_tab(featured: pd.DataFrame, bars: pd.DataFrame, horizons: tuple[int, ...]) -> None:
