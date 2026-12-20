@@ -18,6 +18,10 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parents[2]  # project folder (trade_ideas/core/settings.py)
 load_dotenv(ROOT / ".env")  # does not override variables that are already set
 
+from trade_ideas.core import env_crypto  # noqa: E402
+
+env_crypto.decrypt_environ()  # .env values stored as dpapi:... (python -m trade_ideas.core.env_crypto) become plain here
+
 try:  # Verify HTTPS with the Windows certificate store, like browsers do, instead of requests' own list:
     # antivirus that scans HTTPS (e.g. Norton Web/Mail Shield) re-signs sites with a root only Windows trusts.
     import truststore
