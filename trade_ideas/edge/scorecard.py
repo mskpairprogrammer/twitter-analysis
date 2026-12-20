@@ -790,7 +790,8 @@ def signal_scorecard(outcomes: pd.DataFrame, horizons: tuple[int, ...] = SCORECA
       the feature, better calls.
     * ``reads``: ``Steady`` when the IC has one sign at every hold and is at least 2 standard errors from
       zero at each, counting weeks (not calls) and only non-overlapping holds; ``Noisy`` otherwise; ``No order`` for features whose buckets have none (spread only);
-      ``Too few calls`` below twice `min_bucket`.
+      ``No IC yet`` for an ordered feature with no IC at any hold (all its calls in one bucket, or too few
+      weeks with enough calls); ``Too few calls`` below twice `min_bucket`.
     Single-call returns are capped at ±`cap` % (default: the edge setting ``return_cap_pct``)."""
     cfg = settings.edge()
     cap = float(cfg["return_cap_pct"] if cap is None else cap)
@@ -847,13 +848,15 @@ def signal_scorecard(outcomes: pd.DataFrame, horizons: tuple[int, ...] = SCORECA
             row["reads"] = "Too few calls"
         elif not order:
             row["reads"] = "No order"
+        elif not signs:
+            row["reads"] = "No IC yet"  # ordered, but every call sits in one bucket or too few weeks have enough calls
         elif signs and len(signs) == len(horizons) and len(set(signs)) == 1 and all(strong):
             row["reads"] = "Steady"
         else:
             row["reads"] = "Noisy"
         rows.append(row)
     frame = pd.DataFrame(rows, columns=cols)
-    rank = {"Steady": 0, "Noisy": 1, "No order": 2, "Too few calls": 3}
+    rank = {"Steady": 0, "Noisy": 1, "No IC yet": 2, "No order": 3, "Too few calls": 4}
     strength = pd.to_numeric(frame[f"ic_{main}d"], errors="coerce").abs() if f"ic_{main}d" in frame else 0
     frame = frame.assign(_r=frame["reads"].map(rank), _s=strength).sort_values(["_r", "_s"], ascending=[True, False])
     return frame.drop(columns=["_r", "_s"]).reset_index(drop=True)
