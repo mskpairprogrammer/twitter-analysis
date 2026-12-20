@@ -334,6 +334,11 @@ Two tabs.
 - **🔄 Refresh price history** if the page says prices are missing.
 - **Holding period** (10 days is the swing default), **Min scored calls**, **Source**, **Return basis** (vs SPY,
   or raw).
+- **Source › YouTube**: a YouTube call counts under the person who gave the view when the video's summary
+  names them, so a guest's TV interviews and their own channel make one record; otherwise under the channel.
+  A video is scored once its holding period has passed. Older summaries don't name speakers: **🗣️ Find
+  speakers** asks the summary model to name them from the saved summary, title and description (no
+  re-summarizing). Other spellings of a name go in `[youtube] speaker_aliases` in config.toml.
 - Verdicts: **Follow** (beats the average call and keeps doing so recently), **Fade** (consistently loses),
   **Neutral**, or **Insufficient data**.
 - Tab **🎯 Stated trade plans**: tick **Compute trade-plan backtest** to replay every posted entry, target and
