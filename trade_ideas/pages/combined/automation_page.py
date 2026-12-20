@@ -1,4 +1,4 @@
-"""Combined > Automation: schedule and watch the end-to-end pipeline (auto_pipeline.py)."""
+"""Settings > Automation: schedule and watch the end-to-end pipeline (auto_pipeline.py)."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def setup_checklist() -> None:
         (
             stocktwits_browser.has_session(),
             "Stocktwits saved browser session",
-            "Stocktwits > Connection > **Sign in with saved browser**, so expired Stocktwits sign-ins renew "
+            "Settings > Stocktwits connection > **Sign in with saved browser**, so expired Stocktwits sign-ins renew "
             "themselves.",
         ),
         (

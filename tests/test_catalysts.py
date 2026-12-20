@@ -165,9 +165,12 @@ class SetupsPageTests(unittest.TestCase):
             at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "trade_ideas/pages/edge/setups_page.py"),
                                    default_timeout=60).run()
         self.assertEqual(len(at.exception), 0, at.exception)
+        self.assertIn("catalyst in the hold", at.dataframe[0].value["why"].iloc[0])  # folded into the verdict
+        self.assertTrue(any("Inside the planned hold: joins the S&P 500" in m.value for m in at.markdown))
+        with patch.dict(os.environ, {"DB_PATH": str(path)}), patch.object(safety, "hype_tickers", return_value={}):
+            at.checkbox(key="setups_each_warning").check().run()
         cell = at.dataframe[0].value["catalysts"].iloc[0]
         self.assertTrue(cell.startswith("joins the S&P 500"), cell)
-        self.assertTrue(any("Inside the planned hold: joins the S&P 500" in w.value for w in at.warning))
         self.assertTrue(any("aren't saved yet" in c.value for c in at.caption))  # nothing was fetched
 
 

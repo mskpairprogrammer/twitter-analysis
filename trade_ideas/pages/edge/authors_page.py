@@ -1,4 +1,5 @@
-"""Author scorecard: fast, plain-English author backtests, trade-plan replay, and Star/Mute tiers."""
+"""Author scorecard: fast, plain-English author backtests, trade-plan replay, and Star/Mute tiers, with the
+Track record (does a high rank beat a random idea?) as a second view."""
 
 from __future__ import annotations
 
@@ -55,8 +56,19 @@ def _plan_outcomes(db_path: str, version: tuple) -> pd.DataFrame:
 
 
 def main() -> None:
+    from trade_ideas.pages.edge import track_record_page
+    from trade_ideas.ui import views
+
     path = _common.page_setup("Author scorecard", "🏆")
     st.title("🏆 Author scorecard")
+    views.show({AUTHORS: lambda: authors(path), TRACK: lambda: track_record_page.render(path)}, key=VIEW_KEY)
+
+
+AUTHORS, TRACK, VIEW_KEY = "Authors", "Track record", "scorecard_view"
+
+
+def authors(path: Path) -> None:
+    """Which accounts make money, shown as the Author scorecard page's **Authors** view."""
     st.markdown(
         "**Find out which X & Stocktwits accounts actually make money — and mute the noisy ones:**\n"
         "1. Click **🔄 Refresh price history** (downloads all tickers in parallel in a few seconds).\n"
@@ -298,4 +310,5 @@ def main() -> None:
         st.rerun()
 
 
-main()
+if __name__ == "__main__":
+    main()

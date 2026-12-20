@@ -130,10 +130,10 @@ class AppShellTests(unittest.TestCase):
         self.assertIn("🤖 Assistant", [b.label for b in at.sidebar.button])
         self.assertEqual(len(at.chat_input), 0)  # closed until asked for
         page = at.session_state["assistant_pages"]["edge-trade-journal"]
-        self.assertEqual(page["title"], "Trade journal")
+        self.assertEqual(page["title"], "Journal")
         self.assertTrue(page["script"].replace("\\", "/").endswith("trade_ideas/pages/edge/trade_journal_page.py"))
-        self.assertIn("# 📒 Trade journal", page["shown"])
-        self.assertIn("No trades yet", page["shown"])
+        self.assertIn("# 📒 Journal", page["shown"])
+        self.assertIn("Nothing journaled yet", page["shown"])  # the Paper trades view opens first
 
     def test_panel_opens_follows_pages_and_closes(self):
         at = self.open("trade_ideas/pages/edge/setups_page.py")
@@ -143,7 +143,7 @@ class AppShellTests(unittest.TestCase):
         self.assertIn("🤖 Hide assistant", [b.label for b in at.sidebar.button])
         at.session_state["assistant_chat"] = {"id": None, "messages": [
             {"role": "user", "text": "Why?", "page": "Setups"}, {"role": "assistant", "text": "Because."}]}
-        at.switch_page("trade_ideas/pages/edge/journal_page.py").run()
+        at.switch_page("trade_ideas/pages/edge/trade_journal_page.py").run()
         self.assertEqual(len(at.exception), 0, at.exception)
         self.assertEqual(at.chat_input(key="assistant_input").placeholder, "Ask about Journal")
         self.assertIn("Because.", [m.value for m in at.markdown])

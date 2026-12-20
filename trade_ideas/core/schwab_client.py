@@ -5,7 +5,7 @@ Nothing here places or changes orders. One-time setup:
 1. Create an app at https://developer.schwab.com (both "Accounts and Trading Production" and "Market Data
    Production"), with the callback URL `https://127.0.0.1` (or whatever you put in SCHWAB_CALLBACK_URL).
 2. Put its key and secret in `.env` as SCHWAB_APP_KEY / SCHWAB_APP_SECRET.
-3. Edge > Trade journal > Schwab > Sign in: Schwab's page opens, you log in and approve, and the browser
+3. Edge > Journal > Real trades > Schwab > Sign in: Schwab's page opens, you log in and approve, and the browser
    then lands on an address that won't load (https://127.0.0.1/?code=...). Paste that address back.
 
 Schwab's access token lasts 30 minutes and is refreshed automatically; the refresh token lasts 7 days, after
@@ -120,7 +120,7 @@ def access_token(*, post=requests.post, now: float | None = None) -> str:
     tokens = _load()
     moment = time.time() if now is None else now
     if not tokens.get("refresh_token") or moment - float(tokens.get("refresh_obtained_at", 0)) > REFRESH_LIFETIME_S:
-        raise NotSignedIn("Schwab sign-in expired (it lasts 7 days): sign in again on Edge > Trade journal")
+        raise NotSignedIn("Schwab sign-in expired (it lasts 7 days): sign in again on Edge > Journal (Real trades)")
     if moment < float(tokens.get("obtained_at", 0)) + float(tokens.get("expires_in", 1800)) - 60:
         return str(tokens["access_token"])
     fresh = _token_request({"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]}, post=post)
@@ -134,7 +134,7 @@ def get(path: str, params: dict[str, Any] | None = None, *, session=requests) ->
     response = session.get(API + path, params=params or {}, timeout=TIMEOUT_S,
                            headers={"Authorization": f"Bearer {access_token()}", "Accept": "application/json"})
     if response.status_code == 401:
-        raise NotSignedIn("Schwab rejected the sign-in: sign in again on Edge > Trade journal")
+        raise NotSignedIn("Schwab rejected the sign-in: sign in again on Edge > Journal (Real trades)")
     if response.status_code != 200:
         raise SchwabError(f"Schwab {path} failed ({response.status_code}): {response.text[:200]}")
     return response.json()

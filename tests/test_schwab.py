@@ -240,11 +240,17 @@ class ImportTests(unittest.TestCase):
 class PageTests(unittest.TestCase):
     PAGE = str(Path(__file__).resolve().parents[1] / "trade_ideas" / "pages" / "edge" / "trade_journal_page.py")
 
+    def open(self) -> AppTest:
+        """The Journal page on its Real trades view (where the Schwab section is)."""
+        at = AppTest.from_file(self.PAGE, default_timeout=30)
+        at.query_params["journal_view"] = "Real trades"
+        return at.run(timeout=30)
+
     def run_page(self, path: Path, state: dict):
 
         with patch.dict(os.environ, {"DB_PATH": str(path), **KEYS}), \
                 patch.object(schwab_client, "status", return_value=state):
-            at = AppTest.from_file(self.PAGE, default_timeout=30).run(timeout=30)
+            at = self.open()
         self.assertEqual(len(at.exception), 0, at.exception)
         return at
 
@@ -265,7 +271,7 @@ class PageTests(unittest.TestCase):
             with patch.dict(os.environ, {"DB_PATH": str(path), **KEYS}), \
                     patch.object(schwab_client, "status", return_value=signed_in), \
                     patch.object(schwab_import, "run", return_value=counts):
-                at = AppTest.from_file(self.PAGE, default_timeout=30).run(timeout=30)
+                at = self.open()
                 at.button(key="tj_schwab_import").click().run(timeout=30)
             self.assertEqual(len(at.exception), 0, at.exception)
             self.assertTrue(any("2 added, 1 matched" in s.value for s in at.success))

@@ -22,6 +22,7 @@ from trade_ideas.edge import risk
 from trade_ideas.edge import safety
 from trade_ideas.core import settings
 from trade_ideas.edge import setups
+from trade_ideas.edge import verdict
 from trade_ideas.edge import vol
 from trade_ideas.pages.edge import _common
 
@@ -61,7 +62,8 @@ def main() -> None:
     )
     current = combined_rankings.latest(path)
     if current.job_id is None or current.status == "error":
-        st.info("Run **Consolidate with Gemini** on the Combined ideas page first.")
+        st.info("No ranked ideas yet. Click **🔄 Refresh all** in the sidebar (it consolidates with Gemini first, then "
+                "loads prices), or **Consolidate with Gemini** on Combined ideas.")
         return
     ideas, _ = combined_rankings.items_frame(path, current.job_id)
     if ideas.empty:
@@ -79,47 +81,20 @@ def main() -> None:
     _common.show_refresh_result("setups")
     _regime(path)
 
-    bars = market_data.load_bars(path, symbols)
-    technicals = {s: market_data.technicals(g) for s, g in bars.groupby("symbol")} if not bars.empty else {}
-    quotes = market_data.quotes(path, symbols)
-    try:  # options data from the daily Schwab snapshot (empty without Schwab: the columns stay blank)
-        vols = vol.latest(path, [s for s in symbols if s])
-    except Exception:  # noqa: BLE001 - option data must never break the page
-        vols = {}
-    frame = setups.annotate(ideas, quotes, technicals, vols)
-    # Live flags (prices and earnings change after the ranking was made).
-    frame = safety.flag_frame(path, frame.drop(columns=["safety_flags"], errors="ignore"), bars=bars, quotes=quotes)
-    frame["atr_pct"] = [(technicals.get(s or "") or {}).get("atr_pct") for s in frame["symbol"]]
-    open_risk = _exposure(path)  # $ already at risk in open trades: new sizes fit under the portfolio cap
-    shorts = _short_checks(frame, bars, open_risk)
-    sizes = []
-    for row, short in zip(frame.itertuples(index=False), shorts):
-        plan = setups.evaluate(row.direction, row.entry, row.target, row.stop, None)
-        stop, label = _sizing_stop(plan.stop_px, short)
-        sizes.append(risk.position_size(plan.side, plan.entry_px, stop, row.atr_pct, open_risk=open_risk,
-                                        stop_label=label).shares if plan.side and plan.entry_px else None)
-    frame["shares"] = sizes
-    frame["short_risk"] = [c.note if c is not None and c.warn else "" for c in shorts]
-    past = _odds_history(str(path), _common.bars_version(path))
-    chances = [odds.estimate(past, setups.evaluate(r.direction, r.entry, r.target, r.stop, None).side,
-                             None if pd.isna(r.rr) else float(r.rr), None if pd.isna(r.stop_atr) else float(r.stop_atr))
-               for r in frame.itertuples(index=False)]
-    frame["target_first"] = [None if o.target is None else round(o.target * 100, 0) for o in chances]
-    frame["exp_r"] = [o.expected_r for o in chances]
-    frame["odds_note"] = [o.note() for o in chances]
-    upcoming = _catalysts(path, frame)
-    frame["catalysts"] = [catalysts.note(upcoming.get(s or "")) for s in frame["symbol"]]
-    frame["moves_with"] = _moves_with(path, frame)
-    shapes = _fractal_columns(path, frame, bars)
-    for column, values in shapes.items():
-        if column != "_detail":
-            frame[column] = values
-    detail = shapes["_detail"]
+    exposure = exposure_summary(path)
+    _show_exposure(exposure)
+    built = build(path, ideas, exposure=exposure)
+    frame, bars, quotes, past, detail = built["frame"], built["bars"], built["quotes"], built["past"], built["detail"]
+    open_risk = built["open_risk"]
+    for note in built["notes"]:
+        st.caption(note)
+    st.session_state.pop("setups_catalyst_failed", None)  # shown once (in the catalysts note), then cleared
     together = hold_risk.moves_with_summary(list(frame["moves_with"]))
     if together:
         st.warning(together)
     if not quotes:
-        st.warning("No cached prices yet — click **Refresh prices** to validate these setups.")
+        st.warning("No cached prices yet — click **🔄 Refresh prices** above or **🔄 Refresh all** in the sidebar to "
+                   "validate these setups.")
 
     states = sorted(frame["state"].dropna().unique(), key=lambda s: setups.STATE_ORDER.get(s, 99))
     left, right = st.columns([3, 2])
@@ -138,15 +113,26 @@ def main() -> None:
         "Hide flagged ideas", value=False, key="setups_hide_flagged",
         help="Penny stocks, thin volume, earnings within the hold, stale setups and possible hype.",
     )
+    each_warning = right.checkbox(
+        "Show each warning as a column", value=False, key="setups_each_warning",
+        help="The verdict folds the safety, short-risk, catalyst and moves-with warnings into one line (listed under "
+             "why). Tick this to see each one in its own column too.",
+    )
     view = frame[frame["state"].isin(chosen)]
     if only_rr:
         view = view[view["rr"].fillna(0) >= float(CFG["min_rr"])]
     if hide_flagged:
         view = view[view["flag_count"] == 0]
-    view = view.sort_values("state", key=lambda s: s.map(lambda v: setups.STATE_ORDER.get(v, 99)), kind="stable")
+    view = view.assign(_call=[verdict.ORDER[v.call] for v in view["_verdict"]],
+                       _state=view["state"].map(lambda v: setups.STATE_ORDER.get(v, 99)))
+    view = view.sort_values(["_call", "_state"], kind="stable").drop(columns=["_call", "_state"])
+    counts = pd.Series([v.call for v in view["_verdict"]]).value_counts()
+    st.caption(" · ".join(f"{verdict.ICONS[c]} {int(counts.get(c, 0))} {verdict.LABELS[c].lower()}"
+                          for c in (verdict.TAKE, verdict.CAREFUL, verdict.PASS)))
 
+    warnings = ["safety_flags", "short_risk", "catalysts", "moves_with"] if each_warning else []
     shown = view[
-        ["rank", "source", "ticker", "direction", "state", "evidence", "safety_flags", "short_risk", "catalysts", "moves_with",
+        ["rank", "verdict", "why", "source", "ticker", "direction", "state", "evidence", *warnings,
          "price", "entry",
          "target", "stop", "rr", "target_first", "exp_r", "shares", "lookalikes", "measured_move", "mm_first",
          "ipo_path", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
@@ -160,6 +146,12 @@ def main() -> None:
         column_config={
             "author": _common.AUTHOR_LINK,
             "url": _common.POST_LINK,
+            "verdict": st.column_config.TextColumn(
+                "verdict", width="medium",
+                help="One line per idea. ⛔ Pass: not actionable now (extended, invalidated, target hit, bad levels) or "
+                     "similar past plans lost money. ⚠️ Careful: actionable with at least one warning (listed under "
+                     "why; the take/pass panel shows each in full). ✅ Take: actionable with nothing against it."),
+            "why": st.column_config.TextColumn("why", help="The warnings behind a Careful or Pass verdict."),
             "price": st.column_config.NumberColumn(format="$%.2f"),
             "rr": st.column_config.NumberColumn("R:R", format="%.2f"),
             "target_first": st.column_config.NumberColumn(
@@ -248,9 +240,9 @@ def main() -> None:
         st.warning("This idea has no parseable entry level, so it can't be journaled automatically.")
         return
     spy = market_data.technicals(bars[bars["symbol"] == "SPY"]) if not bars.empty else {}
-    verdict = scorecard_verdicts(path).get((row["source"], edge_store.author_key(row["author"])))
+    author = scorecard_verdicts(path).get((row["source"], edge_store.author_key(row["author"])))
     symbol_bars = bars[bars["symbol"] == row["symbol"]] if not bars.empty else bars
-    checks = risk.checklist(row, regime=spy, flags=row["safety_flags"] or "", author_verdict=verdict,
+    checks = risk.checklist(row, regime=spy, flags=row["safety_flags"] or "", author_verdict=author,
                             uptrend=hold_risk.uptrend_reasons(symbol_bars) if not symbol_bars.empty else None)
     short = hold_risk.short_check(parsed.side, parsed.entry_px, parsed.stop_px, symbol_bars, open_risk=open_risk)
     stop, label = _sizing_stop(parsed.stop_px, short)
@@ -269,14 +261,7 @@ def main() -> None:
             st.caption("No odds: the idea needs both a target and a stop, and past plans to compare with.")
         st.metric("Position size", f"{size.shares:,} shares", help=size.note)
         st.caption(size.note)
-        if short is not None and short.warn:
-            st.error(short.note)
-        if row["safety_flags"]:
-            st.warning(row["safety_flags"])
-        if row["moves_with"]:
-            st.warning(f"Moves with {row['moves_with']}: adding it raises the size of one bet.")
-        if row["catalysts"]:
-            st.warning(f"Inside the planned hold: {row['catalysts']}. Any of these can gap the stock past the stop.")
+    _verdict_panel(row["_verdict"])
     _fractal_panel(detail.get(row["symbol"]) or {}, parsed.side)
     reason = st.text_input("Why? (kept with the decision, so you can review your own calls later)",
                            key="setups_reason")
@@ -297,6 +282,87 @@ def main() -> None:
                 f"Took {row['symbol']} {parsed.side} @ {parsed.entry_px:g} ({size.shares} shares) — it's in the Journal."
                 if decision == "take" else f"Logged a pass on {row['symbol']}. The Journal will show if passing was right."
             )
+
+
+def _verdict_panel(judged: verdict.Verdict) -> None:
+    """The take/pass panel's verdict: one line, with every warning behind it folded underneath."""
+    box = {verdict.TAKE: st.success, verdict.CAREFUL: st.warning, verdict.PASS: st.error}[judged.call]
+    box(f"**{judged.headline}**", icon=judged.icon)
+    if judged.reasons:
+        with st.expander(f"Why: {len(judged.reasons)} warning{'' if len(judged.reasons) == 1 else 's'}"):
+            for name, text in judged.reasons:
+                st.markdown(f"- **{name.capitalize()}.** {text}")
+
+
+def build(path, ideas: pd.DataFrame, *, exposure: dict | None = None, fractals: bool = True) -> dict:
+    """The Setups frame for the ideas of the latest consolidation: live state, safety flags, size, odds, catalysts,
+    correlated bets, fractal columns (optional: the Market brief's top 3 skips them) and one verdict per idea.
+
+    Draws nothing, so the Market brief can use it too. Returns frame, bars, quotes, past (odds history), detail
+    (the take/pass panel's fractal detail), open_risk and notes (captions the page shows)."""
+    symbols = _common.symbols_of(ideas) + ["SPY", "QQQ"]
+    bars = market_data.load_bars(path, symbols)
+    technicals = {s: market_data.technicals(g) for s, g in bars.groupby("symbol")} if not bars.empty else {}
+    quotes = market_data.quotes(path, symbols)
+    try:  # options data from the daily Schwab snapshot (empty without Schwab: the columns stay blank)
+        vols = vol.latest(path, [s for s in symbols if s])
+    except Exception:  # noqa: BLE001 - option data must never break the page
+        vols = {}
+    frame = setups.annotate(ideas, quotes, technicals, vols)
+    # Live flags (prices and earnings change after the ranking was made).
+    frame = safety.flag_frame(path, frame.drop(columns=["safety_flags"], errors="ignore"), bars=bars, quotes=quotes)
+    frame["atr_pct"] = [(technicals.get(s or "") or {}).get("atr_pct") for s in frame["symbol"]]
+    exposure = exposure if exposure is not None else exposure_summary(path)
+    open_risk = float(exposure["risk_dollars"]) if exposure else 0.0  # new sizes fit under the portfolio cap
+    shorts = _short_checks(frame, bars, open_risk)
+    sizes = []
+    for row, short in zip(frame.itertuples(index=False), shorts):
+        plan = setups.evaluate(row.direction, row.entry, row.target, row.stop, None)
+        stop, label = _sizing_stop(plan.stop_px, short)
+        sizes.append(risk.position_size(plan.side, plan.entry_px, stop, row.atr_pct, open_risk=open_risk,
+                                        stop_label=label).shares if plan.side and plan.entry_px else None)
+    frame["shares"] = sizes
+    frame["short_risk"] = [c.note if c is not None and c.warn else "" for c in shorts]
+    past = _odds_history(str(path), _common.bars_version(path))
+    chances = [odds.estimate(past, setups.evaluate(r.direction, r.entry, r.target, r.stop, None).side,
+                             None if pd.isna(r.rr) else float(r.rr), None if pd.isna(r.stop_atr) else float(r.stop_atr))
+               for r in frame.itertuples(index=False)]
+    frame["target_first"] = [None if o.target is None else round(o.target * 100, 0) for o in chances]
+    frame["exp_r"] = [o.expected_r for o in chances]
+    frame["odds_note"] = [o.note() for o in chances]
+    upcoming, note = _catalysts(path, frame)
+    notes = [note] if note else []
+    frame["catalysts"] = [catalysts.note(upcoming.get(s or "")) for s in frame["symbol"]]
+    frame["moves_with"] = _moves_with(path, frame)
+    detail: dict = {}
+    if fractals:
+        shapes = _fractal_columns(path, frame, bars)
+        for column, values in shapes.items():
+            if column != "_detail":
+                frame[column] = values
+        detail = shapes["_detail"]
+    judged = verdict.frame(frame, min_rr=float(CFG["min_rr"]))
+    frame["verdict"] = [v.line for v in judged]
+    frame["why"] = [v.why for v in judged]
+    frame["_verdict"] = judged
+    return {"frame": frame, "bars": bars, "quotes": quotes, "past": past, "detail": detail, "open_risk": open_risk,
+            "notes": notes}
+
+
+def top_setups(path, n: int = 3) -> tuple[pd.DataFrame, str | None]:
+    """(today's best `n` setups, why there are none) for the Market brief: verdict take before careful, then state
+    and rank, from the latest consolidation and cached prices (no download)."""
+    current = combined_rankings.latest(path)
+    if current.job_id is None or current.status == "error":
+        return pd.DataFrame(), "No ranked ideas yet."
+    ideas, _ = combined_rankings.items_frame(path, current.job_id)
+    if ideas.empty:
+        return pd.DataFrame(), "The latest consolidation has no ideas."
+    frame = build(path, ideas, fractals=False)["frame"]
+    best = verdict.top(frame, list(frame["_verdict"]), n)
+    if best.empty:
+        return best, "None of the latest ideas is actionable right now (all extended, invalidated or passed)."
+    return best, None
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -495,20 +561,22 @@ def _refresh_catalysts(path) -> None:
         st.session_state["setups_catalyst_failed"] = failed
 
 
-def _catalysts(path, frame: pd.DataFrame) -> dict:
-    """``{symbol: [Catalyst]}`` inside a full plan hold, from the cache; notes what isn't saved yet."""
+def _catalysts(path, frame: pd.DataFrame) -> tuple[dict, str | None]:
+    """(``{symbol: [Catalyst]}`` inside a full plan hold, from the cache; a note on what isn't saved yet)."""
     try:
         found = catalysts.in_hold(path, [s for s in frame["symbol"] if s])
         saved = catalysts.coverage(path)
     except Exception:  # noqa: BLE001 - catalysts must never break the page
-        return {}
+        return {}, None
     missing = [name for name, ok in (("IPO lock-up dates", saved["lockup"]), ("S&P 500 changes", saved["index"])) if not ok]
-    failed = st.session_state.pop("setups_catalyst_failed", None)
+    # Read, not popped: build() also runs for the Market brief's plan, which must not swallow Setups' message.
+    failed = st.session_state.get("setups_catalyst_failed")
+    note = None
     if missing and catalysts.config()["enabled"]:
-        st.caption(f"Catalysts: {' and '.join(missing)} aren't saved yet, so a blank **catalysts in hold** cell doesn't "
-                   "rule them out. Click **🔄 Refresh prices** to fetch them."
-                   + (f" Last try failed: {'; '.join(f'{k}: {v}' for k, v in list(failed.items())[:3])}." if failed else ""))
-    return found
+        note = (f"Catalysts: {' and '.join(missing)} aren't saved yet, so a blank **catalysts in hold** cell doesn't "
+                "rule them out. Click **🔄 Refresh prices** (or **🔄 Refresh all**) to fetch them."
+                + (f" Last try failed: {'; '.join(f'{k}: {v}' for k, v in list(failed.items())[:3])}." if failed else ""))
+    return found, note
 
 
 def _moves_with(path, frame: pd.DataFrame) -> list[str]:
@@ -543,25 +611,33 @@ def _sizing_stop(post_stop: float | None, short) -> tuple[float | None, str]:
     return post_stop, "post"
 
 
-def _exposure(path) -> float:
-    """Show the open book's exposure and return the $ it already has at risk to stops."""
+def exposure_summary(path) -> dict | None:
+    """The open book's exposure (risk.exposure plus the room left and a one-line description), or None when the
+    journal is empty."""
     trades = edge_store.journal(path)
     if trades.empty:
-        return 0.0
+        return None
     live = trades[trades["status"] != "closed"]
     benchmark = str(settings.edge().get("benchmark") or "SPY").upper()
     bars = market_data.load_bars(path, [*live["ticker"].unique(), benchmark]) if not live.empty else live
     summary = risk.exposure(trades, bars)
     room = risk.risk_room(summary["risk_dollars"])
     beta = f", beta-weighted net {summary['beta_net_pct']:+.0f}% of the account" if summary["beta_net_pct"] is not None else ""
-    line = (f"{summary['open']} open/watching trades ({summary['long']} long, {summary['short']} short) in "
-            f"{summary['bets']} separate bets{beta}; ${summary['risk_dollars']:,.0f} at risk in the "
-            f"{summary['in_position']} marked open, ${room:,.0f} of room "
-            f"left under the {float(RISK.get('max_portfolio_risk_pct', 6.0)):g}% portfolio cap.")
-    if summary["warnings"]:
-        st.warning("**Exposure:** " + " ".join(summary["warnings"]) + " " + line)
-    elif summary["open"]:
-        st.caption("Exposure: " + line)
-    return float(summary["risk_dollars"])
+    summary["line"] = (f"{summary['open']} open/watching trades ({summary['long']} long, {summary['short']} short) in "
+                       f"{summary['bets']} separate bets{beta}; ${summary['risk_dollars']:,.0f} at risk in the "
+                       f"{summary['in_position']} marked open, ${room:,.0f} of room "
+                       f"left under the {float(RISK.get('max_portfolio_risk_pct', 6.0)):g}% portfolio cap.")
+    return summary
 
-main()
+
+def _show_exposure(summary: dict | None) -> None:
+    if not summary:
+        return
+    if summary["warnings"]:
+        st.warning("**Exposure:** " + " ".join(summary["warnings"]) + " " + summary["line"])
+    elif summary["open"]:
+        st.caption("Exposure: " + summary["line"])
+
+
+if __name__ == "__main__":
+    main()

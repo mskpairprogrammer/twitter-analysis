@@ -44,6 +44,19 @@ def raw_message(message_id, username="alice", body="$SPY up", created_at="2026-1
     }
 
 
+
+FEED_VIEWS = {"trade_ideas/pages/x/dashboard.py": "X", "trade_ideas/pages/stocktwits/feed.py": "Stocktwits"}
+
+
+def open_page(at, page: str):
+    """Switch an app.py AppTest to `page`; the X and Stocktwits feeds are views of the one Feed page."""
+    if page in FEED_VIEWS:
+        at.switch_page("trade_ideas/pages/x/dashboard.py")
+        at.query_params["feed_view"] = FEED_VIEWS[page]
+        return at
+    at.query_params.pop("feed_view", None)
+    return at.switch_page(page)
+
 class FakeSession:
     """Serves following-feed pages by `max` cursor and records every call."""
 
@@ -1899,7 +1912,7 @@ class PageTests(unittest.TestCase):
                     stocktwits_store.extractors, "build_extractor", return_value=BlockingExtractor()
                 ), patch.object(stocktwits_analysis, "_spawn", side_effect=threaded_worker_process):
                     at = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
-                    at.switch_page("trade_ideas/pages/stocktwits/feed.py").run(timeout=30)
+                    open_page(at, "trade_ideas/pages/stocktwits/feed.py").run(timeout=30)
                     self.assertEqual(len(at.exception), 0, at.exception)
                     next(button for button in at.button if button.label.startswith("Classify all")).click()
                     at.run(timeout=30)
@@ -1913,7 +1926,7 @@ class PageTests(unittest.TestCase):
                     while stocktwits_analysis.status(db_path).state == "running" and time.monotonic() < deadline:
                         time.sleep(0.01)
                     connected.return_value = True
-                    at.switch_page("trade_ideas/pages/stocktwits/feed.py").run(timeout=30)
+                    open_page(at, "trade_ideas/pages/stocktwits/feed.py").run(timeout=30)
                     self.assertEqual(len(at.exception), 0, at.exception)
                     self.assertEqual(stocktwits_analysis.status(db_path).state, "completed")
                     with closing(medallion.connect(db_path)) as db:
@@ -1942,12 +1955,12 @@ class PageTests(unittest.TestCase):
                 stocktwits_client, "is_connected", return_value=True
             ):
                 at = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
-                at.switch_page("trade_ideas/pages/x/dashboard.py").run(timeout=30)
+                open_page(at, "trade_ideas/pages/x/dashboard.py").run(timeout=30)
                 x_metrics = [m.label for m in at.metric]
                 x_tabs = [t.label for t in at.tabs]
                 x_buttons = [b.label for b in at.button if "sync" in b.key or "refresh_prices" in b.key]
                 x_selects = [s.label for s in at.selectbox]
-                at.switch_page("trade_ideas/pages/stocktwits/feed.py").run(timeout=30)
+                open_page(at, "trade_ideas/pages/stocktwits/feed.py").run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 st_metrics = [m.label for m in at.metric]
                 st_tabs = [t.label for t in at.tabs]
@@ -1955,8 +1968,9 @@ class PageTests(unittest.TestCase):
                 st_selects = [s.label for s in at.selectbox]
         self.assertEqual(x_metrics, ["🥉 Raw posts", "🥈 Analyzed", "💡 Trading tips", "Bullish", "Bearish"])
         self.assertEqual(st_metrics, x_metrics)
-        self.assertEqual(st_tabs, x_tabs)
-        self.assertEqual(x_tabs[-2:], ["💲 Prices", "⚙️ Runs"])
+        views = set(FEED_VIEWS.values())  # the Feed page's own X / Stocktwits tabs
+        self.assertEqual([t for t in st_tabs if t not in views], [t for t in x_tabs if t not in views])
+        self.assertEqual([t for t in x_tabs if t not in views][-2:], ["💲 Prices", "⚙️ Runs"])
         self.assertEqual(st_buttons, x_buttons)
         self.assertEqual(st_selects, x_selects)
 
@@ -1974,14 +1988,14 @@ class PageTests(unittest.TestCase):
                 at.sidebar.radio[0].set_value("Last 30 days").run(timeout=30)
                 for page in ("trade_ideas/pages/stocktwits/feed.py", "trade_ideas/pages/combined/combined_ideas.py", "trade_ideas/pages/x/dashboard.py"):
                     with self.subTest(page=page):
-                        at.switch_page(page).run(timeout=30)
+                        open_page(at, page).run(timeout=30)
                         self.assertEqual(len(at.exception), 0, at.exception)
                         radios = [r for r in at.sidebar.radio if r.label == "Period"]
                         self.assertEqual(len(radios), 1)
                         self.assertEqual(radios[0].value, "Last 30 days")
                 next(d for d in at.sidebar.date_input if d.label == "Created from").set_value(date(2026, 11, 1))
                 at.run(timeout=30)
-                at.switch_page("trade_ideas/pages/stocktwits/feed.py").run(timeout=30)
+                open_page(at, "trade_ideas/pages/stocktwits/feed.py").run(timeout=30)
                 self.assertEqual(next(r for r in at.sidebar.radio if r.label == "Period").value, "Custom")
                 self.assertEqual(
                     next(d for d in at.sidebar.date_input if d.label == "Created from").value, date(2026, 11, 1)

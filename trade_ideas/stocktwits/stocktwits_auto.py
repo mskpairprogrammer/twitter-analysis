@@ -1,6 +1,6 @@
 """Unattended Stocktwits pipeline: sync new posts -> classify -> review, with no clicks.
 
-Run it by hand or let the Windows scheduled task (Stocktwits > Connection page) run it:
+Run it by hand or let the Windows scheduled task (Settings > Stocktwits connection) run it:
 
     python -m trade_ideas.stocktwits.stocktwits_auto [--no-sync] [--no-classify] [--no-review] [--review-days N]
 
@@ -107,7 +107,7 @@ def run_pipeline(
             if (not stocktwits_client.is_connected() and not stocktwits_client.can_auto_renew()
                     and not stocktwits_web.enabled()):
                 raise stocktwits_client.NotConnectedError(
-                    "Stocktwits isn't signed in. Open Stocktwits > Connection and click Connect once."
+                    "Stocktwits isn't signed in. Open Settings > Stocktwits connection and click Connect once."
                 )
             with closing(medallion.connect(path)) as db:
                 synced = stocktwits_store.sync_following(db, direction="new")

@@ -292,15 +292,6 @@ TREND_ICONS = {"building": "📈 building", "fading": "📉 fading", "steady": "
                "new": "🆕 first count", "unknown": "…"}
 
 
-def trend_targets(now: pd.DataFrame, limit: int) -> list[str]:
-    """Tickers worth a Stocktwits check: unusual ones first, then the busiest."""
-    if now is None or now.empty:
-        return []
-    unusual = now[~now["timing"].isin(["usual attention"])]["ticker"].tolist()
-    busiest = now.sort_values("mentions", ascending=False)["ticker"].tolist()
-    return list(dict.fromkeys(str(t).upper() for t in [*unusual, *busiest] if t))[:limit]
-
-
 def stocktwits_trends_section(path: Path, now: pd.DataFrame) -> None:
     """Is attention on these tickers building or fading across all of Stocktwits (watchers and chatter)?"""
     from trade_ideas.stocktwits import attention_trends
@@ -308,7 +299,7 @@ def stocktwits_trends_section(path: Path, now: pd.DataFrame) -> None:
 
     c = attention_trends.config()
     st.markdown("#### 📡 Building or fading on Stocktwits")
-    targets = trend_targets(now, int(c["trend_symbols"]))
+    targets = attention_trends.targets(now, int(c["trend_symbols"]))
     head, slot = st.columns([4, 1], vertical_alignment="bottom")
     head.caption(
         f"Across all of Stocktwits, not just your feeds. **Chatter** is Stocktwits' daily message-volume score (0-100) "

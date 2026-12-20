@@ -27,6 +27,11 @@ OUTCOME_ICONS = {
 def main() -> None:
     path = _common.page_setup("Journal", "📓")
     st.title("📓 Paper-trade journal")
+    render(path)
+
+
+def render(path) -> None:
+    """The paper-trade journal, shown as the Journal page's **Paper trades** view."""
     st.markdown(
         "**Track setups you like without risking money — and see automatically whether entry, target, or stop hit first:**\n"
         "1. Send setups here with one click from **🎯 Setups**, or add one manually below.\n"
@@ -274,4 +279,5 @@ def _calendar(path, frame, column: str):
         return None
 
 
-main()
+if __name__ == "__main__":
+    main()

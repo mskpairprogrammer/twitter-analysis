@@ -54,6 +54,11 @@ def _untracked_rankings(path: Path) -> int:
 def main() -> None:
     path = _common.page_setup("Track record", "📈")
     st.title("📈 Track record")
+    render(path)
+
+
+def render(path: Path) -> None:
+    """Does a high rank pay? Shown as the Author scorecard page's **Track record** view."""
     st.markdown(
         "**Does a high rank predict a better outcome?** Every Gemini ranking records its whole candidate pool. "
         "Each idea is then scored the way you could have traded it: entered at the first 5-minute bar after "
@@ -72,7 +77,7 @@ def main() -> None:
                 idea_tracker.import_past_rankings(path)
             st.rerun()
     if not tracked:
-        st.info("No rankings tracked yet. Every **Consolidate with Gemini** (or pipeline run) adds one.")
+        st.info("No rankings tracked yet. Every **Consolidate with Gemini**, **🔄 Refresh all** or pipeline run adds one.")
         return
     symbols = idea_tracker.tracked_symbols(path)
     left, right = st.columns([4, 1], vertical_alignment="bottom")
@@ -158,4 +163,5 @@ def main() -> None:
         )
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -182,6 +182,7 @@ BRIEF_DEFAULTS: dict[str, Any] = {
     "model": "",
     "interval_market_minutes": 60,
     "interval_minutes": 240,
+    "app_schedule": True,
     "watchlist": "",
     "watchlist_pages": 2,
     "trending_limit": 25,

@@ -9,7 +9,7 @@ database by date_window.py; "Last 3 days" until you pick one). `--review-days N`
 
     python -m trade_ideas.combined.auto_pipeline [--skip STEP ...] [--review-days N] [--force-x] [--force-gemini]
 
-The Windows scheduled task from Combined > Automation repeats every `market_hours_interval_minutes`.
+The Windows scheduled task from Settings > Automation repeats every `market_hours_interval_minutes`.
 Outside US market hours a run that started within `interval_minutes` of the last one exits at once,
 so the pipeline is fast while the market is open and quiet otherwise.
 Sign-ins renew themselves: X from the Google session in `x_browser_profile/` (x_login.py) and
@@ -534,7 +534,7 @@ def run_schwab(path: Path, *, now: datetime | None = None) -> str:
     if not state["configured"]:
         raise Skipped("Schwab isn't set up (SCHWAB_APP_KEY / SCHWAB_APP_SECRET in .env)")
     if not state["signed_in"]:
-        raise Skipped("Schwab sign-in expired: sign in again on Edge > Trade journal")
+        raise Skipped("Schwab sign-in expired: sign in again on Edge > Journal (Real trades)")
     journal = flow_journal.trades(path)
     open_tickers = journal.loc[journal["status"] == "open", "ticker"].tolist() if not journal.empty else []
     notes = []
