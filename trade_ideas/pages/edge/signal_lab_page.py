@@ -44,18 +44,6 @@ def _featured_outcomes(db_path: str, version: tuple, horizons: tuple[int, ...]) 
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def _attention_now(db_path: str, version: tuple, today: str) -> pd.DataFrame:
-    del version
-    path = Path(db_path)
-    universe = scorecard.collect_calls(path, youtube=True)
-    if universe.empty:
-        return attention.live(universe, None)
-    symbols = sorted({*universe["ticker"].dropna().astype(str)})
-    return attention.live(universe, attention.price_table(market_data.load_bars(path, symbols)),
-                          pd.Timestamp(today).date())
-
-
-@st.cache_data(ttl=60, show_spinner=False)
 def _benchmark_bars(db_path: str, version: tuple) -> pd.DataFrame:
     del version
     return market_data.load_bars(Path(db_path), [BENCHMARK])
@@ -85,12 +73,12 @@ def main() -> None:
     _common.show_refresh_result("siglab")
 
     signals, backtest, crowd = st.tabs(["📊 Signals", "📈 Strategy backtest", "👀 Unusual attention"])
+    with crowd:
+        attention_tab(_attention_now(str(path), version, pd.Timestamp.now().date().isoformat()), featured)
     with signals:
         signals_tab(featured, horizons)
     with backtest:
         strategy_tab(featured, _benchmark_bars(str(path), version), horizons)
-    with crowd:
-        attention_tab(_attention_now(str(path), version, pd.Timestamp.now().date().isoformat()), featured)
 
 
 def signals_tab(featured: pd.DataFrame, horizons: tuple[int, ...]) -> None:
@@ -225,6 +213,18 @@ def scorecard_section(featured: pd.DataFrame, horizons: tuple[int, ...], basis_c
         config[f"spread_{h}d"] = st.column_config.NumberColumn(f"spread {h}d", format="%+.2f pp")
         config[f"ic_{h}d"] = st.column_config.NumberColumn(f"IC {h}d", format="%+.3f")
     st.dataframe(card, hide_index=True, width="stretch", column_config=config)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _attention_now(db_path: str, version: tuple, today: str) -> pd.DataFrame:
+    del version
+    path = Path(db_path)
+    universe = scorecard.collect_calls(path, youtube=True)
+    if universe.empty:
+        return attention.live(universe, None)
+    symbols = sorted({*universe["ticker"].dropna().astype(str)})
+    return attention.live(universe, attention.price_table(market_data.load_bars(path, symbols)),
+                          pd.Timestamp(today).date())
 
 
 TIMING_HELP = {
