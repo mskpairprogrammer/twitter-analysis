@@ -7,6 +7,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from trade_ideas.edge import attention
 from trade_ideas.edge import evidence
 from trade_ideas.core import market_data
 from trade_ideas.edge import price_signals
@@ -36,7 +37,8 @@ def _featured_outcomes(db_path: str, version: tuple, horizons: tuple[int, ...]) 
         vols = vol.table(path)
     except Exception:  # noqa: BLE001 - option data is optional; calls are then tagged n/a
         vols = pd.DataFrame()
-    featured = scorecard.add_features(outcomes, universe, scores, regime.table(bars), vols, price_signals.table(bars))
+    featured = scorecard.add_features(outcomes, universe, scores, regime.table(bars), vols, price_signals.table(bars),
+                                      attention.price_table(bars))
     # The author's record as it stood at each call (only calls already closed), for the scorecard.
     return strategy.add_author_record(featured, strategy.trading_calendar(bars, BENCHMARK))
 
@@ -71,7 +73,9 @@ def main() -> None:
         st.rerun()
     _common.show_refresh_result("siglab")
 
-    signals, backtest = st.tabs(["📊 Signals", "📈 Strategy backtest"])
+    signals, backtest, crowd = st.tabs(["📊 Signals", "📈 Strategy backtest", "👀 Unusual attention"])
+    with crowd:
+        attention_tab(_attention_now(str(path), version, pd.Timestamp.now().date().isoformat()), featured)
     with signals:
         signals_tab(featured, horizons)
     with backtest:
@@ -210,6 +214,70 @@ def scorecard_section(featured: pd.DataFrame, horizons: tuple[int, ...], basis_c
         config[f"spread_{h}d"] = st.column_config.NumberColumn(f"spread {h}d", format="%+.2f pp")
         config[f"ic_{h}d"] = st.column_config.NumberColumn(f"IC {h}d", format="%+.3f")
     st.dataframe(card, hide_index=True, width="stretch", column_config=config)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _attention_now(db_path: str, version: tuple, today: str) -> pd.DataFrame:
+    del version
+    path = Path(db_path)
+    universe = scorecard.collect_calls(path, youtube=True)
+    if universe.empty:
+        return attention.live(universe, None)
+    symbols = sorted({*universe["ticker"].dropna().astype(str)})
+    return attention.live(universe, attention.price_table(market_data.load_bars(path, symbols)),
+                          pd.Timestamp(today).date())
+
+
+TIMING_HELP = {
+    "early": "talked about far more than usual, and the price hasn't moved much the crowd's way yet",
+    "late": "talked about far more than usual, after the price already moved the crowd's way",
+    "against the move": "talked about far more than usual while the price moved the other way",
+    "split crowd": "talked about far more than usual, with no clear lean",
+}
+
+
+def attention_tab(now: pd.DataFrame, featured: pd.DataFrame) -> None:
+    """Which tickers are talked about far more than usual right now, and is the crowd early or late?"""
+    c = attention.config()
+    st.markdown(
+        f"Mentions of each ticker over the last **{c['days']} days** (calls from X, Stocktwits and YouTube, either way) "
+        f"against its own usual rate over the {c['baseline']} days before. **Unusual** is {c['ratio']:g}× the usual "
+        f"rate with at least {c['min']} mentions. **Moved** is the price change over the same {c['days']} sessions in "
+        f"multiples of the stock's 14-day ATR: {c['late']:g} ATRs or more the crowd's way means the crowd is **late**."
+    )
+    horizon = int(CFG["scorecard_horizon"])
+    title = scorecard.FEATURES["attention"]
+    history = scorecard.signal_table(featured, horizon)
+    history = history[history["feature"] == title] if not history.empty else history
+    if history.empty or history["bucket"].isin(["early", "late", "against the move"]).sum() == 0:
+        st.caption("How each kind did: not enough past calls with unusual attention yet.")
+    else:
+        parts = [f"**{r.bucket}** {r.avg_return_pct:+.2f}% avg, {r.hit_rate:.0%} hit ({r.n} calls)"
+                 for r in history.itertuples(index=False) if r.bucket != "unknown"]
+        st.caption(f"How past calls did, {horizon} days after, by the same test at the time of each call "
+                   f"({history.attrs.get('basis', 'excess')}): " + " · ".join(parts) + ".")
+    if now.empty:
+        st.info(f"No mentions in the last {c['days']} days.")
+        return
+    unusual = now[~now["timing"].isin(["usual attention"])]
+    if unusual.empty:
+        st.success(f"Nothing is unusually busy: no ticker has {c['ratio']:g}× its usual mentions right now.")
+    else:
+        lines = [f"- **{r.ticker}** ({r.lean}, {r.mentions} mentions, {r.ratio:g}× usual): "
+                 f"{r.timing}, {TIMING_HELP.get(r.timing, 'prices missing, so early or late is unknown')}"
+                 + (f" ({r.move_atr:+.1f} ATRs)" if r.move_atr is not None and not pd.isna(r.move_atr) else "")
+                 for r in unusual.head(8).itertuples(index=False)]
+        st.markdown("\n".join(lines))
+    st.dataframe(now, hide_index=True, width="stretch", column_config={
+        "market": None,
+        "mentions": st.column_config.NumberColumn(f"mentions ({c['days']}d)"),
+        "usual": st.column_config.NumberColumn("usual", format="%.1f",
+                                               help=f"Mentions expected in {c['days']} days at the rate of the {c['baseline']} days before."),
+        "ratio": st.column_config.NumberColumn("× usual", format="%.1f"),
+        "move_pct": st.column_config.NumberColumn(f"moved ({c['days']}d)", format="%+.1f%%"),
+        "move_atr": st.column_config.NumberColumn("moved (ATRs)", format="%+.1f"),
+        "timing": st.column_config.TextColumn("crowd", help="early / late / against the move: see above."),
+    })
 
 
 MIN_TRUSTED_TRADES = 30

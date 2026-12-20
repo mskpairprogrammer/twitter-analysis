@@ -531,6 +531,7 @@ FEATURES = {
     "momentum": "Call vs the stock's own recent move",
     "stock_vol": "Stock's daily range (ATR % of price)",
     "author_record": "Author's record so far (calls closed before this one)",
+    "attention": "Unusual attention: crowd early or late",
 }
 
 # Each feature's buckets from least to most, where there is a natural order. Rank correlation with the
@@ -571,12 +572,15 @@ def _bucket_rr(rr: float | None) -> str:
 def add_features(
     calls: pd.DataFrame, universe: pd.DataFrame, scores: pd.DataFrame, regimes: pd.DataFrame | None = None,
     vols: pd.DataFrame | None = None, prices: pd.DataFrame | None = None,
+    attention_prices: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Tag each call with signals known at call time: detail score, plan, R:R, confluence, velocity,
     the market regime and VIX spike from the close before the call (`regimes` from `regime.table`),
     what the post says the call rests on (`basis`), and the ticker's implied vs realized volatility
-    from the newest option snapshot before the call's day (`vols` from `vol.table`), and the stock's own
-    recent move and daily range from the close before the call (`prices` from `price_signals.table`).
+    from the newest option snapshot before the call's day (`vols` from `vol.table`), the stock's own
+    recent move and daily range from the close before the call (`prices` from `price_signals.table`), and
+    whether attention on it was unusual and the price had already moved (`attention_prices` from
+    `attention.price_table`; ``unknown`` without it).
 
     Agreement counts calls from the 3 days before and from earlier the same day. A same-day call
     counts only when both posts have a time and the other one came first, so a call made later that
@@ -596,6 +600,9 @@ def add_features(
 
     out["iv_rv"] = vol.tag(vols, out["ticker"], out["call_date"])
     out["momentum"], out["stock_vol"] = price_signals.tag(prices, out["ticker"], out["call_date"], out["direction"])
+    from trade_ideas.edge import attention  # here: attention reads price_signals, which this module imports
+
+    out["attention"] = attention.tag(out, universe, attention_prices)
     spike = float(settings.edge()["velocity_spike"])
     score_map = {(r.source, r.message_id): r for r in scores.itertuples(index=False)} if not scores.empty else {}
     detail, plan, rr_bucket = [], [], []

@@ -146,6 +146,12 @@ momentum_days = 20              # the stock's move over this many sessions befor
 momentum_strong_pct = 5.0       # a move beyond this % is "strongly" with or against
 stock_vol_low_pct = 2.0         # 14-day ATR below this % of price = a quiet stock
 stock_vol_high_pct = 4.0        # ATR above this % = a wild one
+# Unusual attention (trade_ideas/edge/attention.py): Signal lab's attention tab and its "crowd early or late" signal
+attention_days = 5              # mentions over this many days ...
+attention_baseline_days = 30    # ... against the usual rate over this many days before them
+attention_ratio = 3.0           # this many times the usual rate = unusual attention
+attention_min_mentions = 3      # ... with at least this many mentions
+attention_late_atr = 1.5        # the price already moved this many ATRs the crowd's way = the crowd is late
 
 # Safety filters: flagged ideas are pushed down the ranking, never sent as alerts.
 [safety]
