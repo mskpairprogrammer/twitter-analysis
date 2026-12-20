@@ -9,6 +9,7 @@ import streamlit as st
 
 from trade_ideas.edge import attention
 from trade_ideas.edge import evidence
+from trade_ideas.edge import fractal
 from trade_ideas.core import market_data
 from trade_ideas.edge import price_signals
 from trade_ideas.edge import regime
@@ -37,8 +38,12 @@ def _featured_outcomes(db_path: str, version: tuple, horizons: tuple[int, ...]) 
         vols = vol.table(path)
     except Exception:  # noqa: BLE001 - option data is optional; calls are then tagged n/a
         vols = pd.DataFrame()
+    try:  # past look-alikes, base breakouts and the Hurst tendency, from closes before each call
+        shapes = fractal.context(bars)
+    except Exception:  # noqa: BLE001 - the fractal calls are optional; calls are then tagged unknown
+        shapes = None
     featured = scorecard.add_features(outcomes, universe, scores, regime.table(bars), vols, price_signals.table(bars),
-                                      attention.price_table(bars))
+                                      attention.price_table(bars), fractal_context=shapes)
     # The author's record as it stood at each call (only calls already closed), for the scorecard.
     return strategy.add_author_record(featured, strategy.trading_calendar(bars, BENCHMARK))
 
@@ -80,6 +85,7 @@ def main() -> None:
         stocktwits_trends_section(path, now)
     with signals:
         signals_tab(featured, horizons)
+        hurst_section(_hurst_now(str(path), version), featured)
     with backtest:
         strategy_tab(featured, _strategy_bars(str(path), version), horizons)
 
@@ -492,6 +498,54 @@ def strategy_tab(featured: pd.DataFrame, bars: pd.DataFrame, horizons: tuple[int
                          "stopped": st.column_config.CheckboxColumn("hit stop"),
                          "skip": "skipped because", "url": _common.POST_LINK,
                      })
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _hurst_now(db_path: str, version: tuple) -> pd.DataFrame:
+    """Each cached ticker's newest Hurst reading and what it says (trends, snaps back, or neither)."""
+    del version
+    bars = market_data.load_bars(Path(db_path))
+    rows = []
+    if not bars.empty:
+        for symbol, group in bars.groupby("symbol"):
+            value = fractal.hurst(group)
+            if value is not None:
+                rows.append({"ticker": symbol, "hurst": value, "tendency": fractal.hurst_label(value)})
+    return pd.DataFrame(rows, columns=["ticker", "hurst", "tendency"])
+
+
+def hurst_section(now: pd.DataFrame, featured: pd.DataFrame) -> None:
+    """🌀 Trend or snap back: the Hurst exponent of the most-called tickers, and whether fitting it paid."""
+    c = fractal.config()
+    st.subheader("🌀 Trend or snap back (Hurst exponent)")
+    st.caption(
+        f"How a ticker's moves have grown with time over its last {int(c['hurst_window'])} sessions. About 0.5 is a "
+        f"random walk; **{float(c['hurst_trending']):g} or more** means moves have tended to keep going (breakouts "
+        f"over fades); **{float(c['hurst_reverting']):g} or less** means they have tended to snap back (fades over "
+        "breakouts). A 100-session reading is rough (about ±0.08 for a random walk), so it is tested below rather "
+        "than trusted: a call **fits the tendency** when it goes with the recent move in a trending stock or "
+        "against it in a mean-reverting one. Shorts against a strong uptrend in a trending stock say so in their "
+        "warning on Setups."
+    )
+    horizon = int(CFG["scorecard_horizon"])
+    table = scorecard.signal_table(featured, horizon)
+    title = scorecard.FEATURES["hurst_fit"]
+    history = table[(table["feature"] == title) & (table["bucket"] != "unknown")] if not table.empty else table
+    if history.empty:
+        st.caption("How calls did by fit: not enough past calls with 100 sessions of history before them yet.")
+    else:
+        st.caption(f"How past calls did, {horizon} days after ({table.attrs.get('basis', 'excess')}): "
+                   + " · ".join(f"**{r.bucket}** {r.avg_return_pct:+.2f}% avg, {r.hit_rate:.0%} hit ({r.n} calls)"
+                                for r in history.itertuples(index=False)) + ".")
+    if now.empty:
+        st.info("No ticker has enough cached history for a reading yet. Click **🔄 Refresh price history**.")
+        return
+    counts = featured.groupby("ticker").size().rename("calls")
+    view = now.merge(counts, left_on="ticker", right_index=True, how="inner").sort_values("calls", ascending=False)
+    view = view.head(30).assign(meaning=lambda f: f["tendency"].map(fractal.HURST_MEANING))
+    st.dataframe(view[["ticker", "calls", "hurst", "tendency", "meaning"]], hide_index=True, width="stretch",
+                 column_config={"hurst": st.column_config.NumberColumn("Hurst", format="%.2f"),
+                                "calls": st.column_config.NumberColumn("calls in your feed")})
 
 
 main()

@@ -15,8 +15,10 @@ from trade_ideas.ui import bg_ui
 from trade_ideas.combined import feed_digest
 from trade_ideas.combined import market_brief
 from trade_ideas.core import analytics
+from trade_ideas.core import market_data
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
+from trade_ideas.edge import fractal
 from trade_ideas.edge import regime
 
 STANCES = {"long": ("🟢", "Long"), "short": ("🔴", "Short"), "event": ("📅", "Event"),
@@ -135,6 +137,67 @@ def regime_section(path: Path) -> dict[str, str]:
                            for s in regime.STATES},
                     })
     return muted
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _market_lookalikes(db_path: str, symbol: str, version: tuple) -> tuple[pd.DataFrame, int, str]:
+    """(matches, sessions of history, first day) for the index's recent shape against its own past."""
+    del version
+    closes = market_data.load_long(Path(db_path), symbol)
+    first = str(closes["bar_date"].iloc[0]) if not closes.empty else ""
+    return fractal.market_lookalikes(closes), len(closes), first
+
+
+def market_lookalike_section(path: Path) -> None:
+    """📜 Market look-alikes: earlier stretches when the index's last sessions had the same shape, and what followed."""
+    from trade_ideas.pages.edge import _common
+
+    c = fractal.config()
+    symbol, window = str(c["market_symbol"]).upper(), int(c["market_window"])
+    try:
+        matches, sessions, first = _market_lookalikes(str(path), symbol, _common.bars_version(path) + (
+            st.session_state.get("brief_long_history", 0),))
+    except Exception as error:  # noqa: BLE001 - context must never break the page
+        st.caption(f"Market look-alikes unavailable ({error}).")
+        return
+    title = f"📜 Market look-alikes: when {symbol}'s last {window} sessions looked like this"
+    with st.expander(title):
+        st.caption(
+            f"{symbol}'s last {window} closes as a shape (the pattern of ups and downs, at any size) against every "
+            f"earlier {window}-session stretch of its own history, best {int(c['market_matches'])} shown, none "
+            "overlapping. What followed each one is what happened then, not a forecast: a handful of matches is a "
+            "spread of stories, and each comes from a different market."
+        )
+        left, right = st.columns([3, 1], vertical_alignment="center")
+        years = sessions / 252
+        left.caption(f"History searched: {sessions:,} sessions (about {years:.0f} years, since {first})."
+                     if sessions else f"No {symbol} history saved yet.")
+        if right.button(f"📚 Load all {symbol} history", key="brief_long_history_btn", width="stretch",
+                        help=f"Downloads {symbol}'s whole daily history once (refreshed at most weekly) so the "
+                             "search can reach back decades. The usual one-year cache isn't changed."):
+            result = market_data.refresh_long(path, symbol, max_age_days=float(c["long_history_days"]))
+            if result["error"]:
+                st.session_state[FLASH] = ("warning", f"Couldn't load {symbol}'s history: {result['error']}")
+            st.session_state["brief_long_history"] = st.session_state.get("brief_long_history", 0) + 1
+            st.rerun()
+        if matches.empty:
+            st.caption(f"Not enough history for a match yet: it needs at least {2 * window + max(c['market_horizons'])} "
+                       "sessions. Load the full history above.")
+            return
+        horizons = [int(h) for h in c["market_horizons"]]
+        parts = []
+        for h in horizons:
+            values = matches[f"ret_{h}d"].dropna().astype(float)
+            if len(values):
+                parts.append(f"{h} sessions later: median {values.median():+.1f}%, {int((values > 0).sum())}/{len(values)} up")
+        st.markdown("**After the closest matches:** " + "; ".join(parts) + ".")
+        st.dataframe(matches, hide_index=True, width="stretch", column_config={
+            "start_date": "stretch began", "end_date": "stretch ended",
+            "similarity": st.column_config.NumberColumn("similarity", format="%.2f",
+                                                        help="Correlation of the two normalized price paths."),
+            **{f"ret_{h}d": st.column_config.NumberColumn(f"{symbol} {h} sessions later", format="%+.1f%%")
+               for h in horizons},
+        })
 
 
 def _side_of(stance: str) -> str | None:
@@ -398,6 +461,7 @@ def main() -> None:
     bg_ui.show(path, "market_brief", "Reading Stocktwits and your data, then writing the brief…")
 
     muted = regime_section(path)
+    market_lookalike_section(path)
     brief = brief_section(path, head, muted)
     if brief is not None:
         trending_section(brief["brief"], brief["snapshot"])

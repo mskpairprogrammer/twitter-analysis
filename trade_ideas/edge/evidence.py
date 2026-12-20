@@ -59,8 +59,9 @@ class Evidence:
 # record already depends on the source, so adding a source effect on top counts the same thing twice.
 # The author's record so far is the same record again, measured at each call. Crowd mood counts the same
 # other authors as confluence (plus those calling the other way), so stacking both counts them twice.
-# Unusual attention is measured in Signal lab only for now: live ideas aren't tagged with it yet.
-NOT_STACKED = {"source", "author_record", "crowd_mood", "attention"}
+# Unusual attention is measured in Signal lab only for now: live ideas aren't tagged with it yet. So are the
+# fractal calls (past look-alikes, base breakouts, the Hurst tendency): Signal lab tests whether they beat chance.
+NOT_STACKED = {"source", "author_record", "crowd_mood", "attention", "lookalike", "measured_move", "hurst_fit"}
 
 
 def walk_forward(outcomes: pd.DataFrame, column: str, *, oos_fraction: float, min_calls: int, k: float,

@@ -301,6 +301,9 @@ def short_check(side: str | None, entry: float | None, stop: float | None, bars:
         entry = float(bars.sort_values("bar_date")["close"].iloc[-1])
     entry = float(entry)
     reasons = uptrend_reasons(bars)
+    tendency = _hurst_tendency(bars) if reasons else None
+    if tendency and tendency[0] == "trending":
+        reasons.append(f"its moves tend to keep going (Hurst {tendency[1]:.2f})")
     has_stop = stop is not None and not pd.isna(stop) and float(stop) > entry
     level = float(stop) if has_stop else suggested_stop(bars, entry)
     held = None if held_shares is None or pd.isna(held_shares) or int(held_shares) <= 0 else int(held_shares)
@@ -325,4 +328,19 @@ def short_check(side: str | None, entry: float | None, stop: float | None, bars:
         note = f"Short with no stop: a short's loss has no ceiling. {suggestion}"
     else:
         return ShortCheck(False, [], level, "post", shares, dollars, "")
+    if tendency and tendency[0] == "mean-reverting":
+        note += (f" It tends to snap back (Hurst {tendency[1]:.2f}), which helps a fade, but only a stop caps "
+                 "the loss.")
     return ShortCheck(True, reasons, level, "post" if has_stop else "suggested", shares, dollars, note)
+
+
+def _hurst_tendency(bars: pd.DataFrame | None) -> tuple[str, float] | None:
+    """("trending" | "mean-reverting", Hurst) when the stock has a clear tendency, else None (see edge/fractal.py)."""
+    from trade_ideas.edge import fractal  # here: fractal is optional context for the warning
+
+    try:
+        value = fractal.hurst(bars)
+    except Exception:  # noqa: BLE001 - context must never break the warning
+        return None
+    label = fractal.hurst_label(value)
+    return (label, float(value)) if value is not None and label in ("trending", "mean-reverting") else None

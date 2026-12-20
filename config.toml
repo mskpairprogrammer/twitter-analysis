@@ -180,6 +180,33 @@ enabled = true
 lockup_days = 180               # most IPO lock-ups end this many days after pricing (the day shown is an estimate)
 ipo_refresh_days = 7            # refetch a recent IPO month after this many days
 index_refresh_hours = 24        # refetch the S&P 500 change list after this many hours
+ipo_history_days = 365          # IPO base template: fetch this many days of priced IPOs (with offer prices)
+
+# Fractal price tools (trade_ideas/edge/fractal.py, trade_ideas/edge/ipo_base.py), from cached daily bars:
+# past look-alikes and measured-move targets on Setups, the Hurst exponent in Signal lab, the IPO base template
+# on Setups and the market look-alike on Market brief. Signal lab tests the look-alike, base-breakout and Hurst
+# calls; none of them is added to an idea's evidence score.
+[fractal]
+window = 20                     # look-alikes: the last this-many closes form the shape that is matched
+horizons = [5, 10, 20]          # ... and what each match did this many sessions later
+matches = 10                    # ... how many matches (no two from one ticker within a window of each other)
+stride = 2                      # ... past windows start every this-many sessions (1 = every session; slower)
+agree_share = 0.7               # Signal lab: "look-alikes agree" when at least this share moved the call's way
+hurst_window = 100              # Hurst exponent over this many sessions (about 0.5 for a random walk)
+hurst_trending = 0.55           # at or above: moves tend to keep going (trade breakouts)
+hurst_reverting = 0.45          # at or below: moves tend to snap back (trade fades)
+base_min_bars = 10              # measured move: a base lasts at least this many sessions ...
+base_max_bars = 40              # ... and at most this many
+base_tightness = 0.7            # ... and spans no more than this × ATR × √(its length) from high to low
+breakout_window = 5             # ... and ended at most this many sessions ago
+ipo_recent_days = 120           # IPO base template for IPOs priced within this many days
+ipo_horizons = [10, 20]         # ... compared with past IPOs this many sessions after the same stage
+ipo_compare_max = 60            # ... the newest this-many saved IPOs get their prices refreshed with Setups
+market_symbol = "SPY"           # Market brief look-alike: this index against its own history
+market_window = 60              # ... its last this-many sessions form the shape
+market_matches = 5              # ... best matches shown
+market_horizons = [20, 60]      # ... and what followed them
+long_history_days = 7           # ... its full history is downloaded again at most this often
 
 # Market regime: the index trend and volatility on the day before each call. Calls are tagged
 # "with" / "against" the market and by volatility, and Signal lab tests whether that predicts returns;

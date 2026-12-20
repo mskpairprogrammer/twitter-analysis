@@ -29,6 +29,7 @@ from trade_ideas.edge import basis
 from trade_ideas.edge import edge_store
 from trade_ideas.core import markets
 from trade_ideas.core import medallion
+from trade_ideas.edge import fractal
 from trade_ideas.edge import price_signals
 from trade_ideas.edge import regime
 from trade_ideas.core import settings
@@ -532,6 +533,9 @@ FEATURES = {
     "stock_vol": "Stock's daily range (ATR % of price)",
     "author_record": "Author's record so far (calls closed before this one)",
     "attention": "Unusual attention: crowd early or late",
+    "lookalike": "Past look-alikes: did the 10 closest price shapes move the call's way",
+    "measured_move": "Call vs a base breakout (measured move)",
+    "hurst_fit": "Call vs the stock's tendency to trend or snap back (Hurst)",
 }
 
 # Each feature's buckets from least to most, where there is a natural order. Rank correlation with the
@@ -551,6 +555,9 @@ BUCKET_ORDER = {
     "crowd_mood": ["crowd against", "crowd split", "crowd agrees"],
     "momentum": price_signals.MOMENTUM_ORDER,
     "author_record": ["losing record", "about flat", "winning record"],
+    "lookalike": fractal.LOOKALIKE_ORDER,
+    "measured_move": fractal.MEASURED_ORDER,
+    "hurst_fit": fractal.HURST_FIT_ORDER,
 }
 # Features whose IC is measured on a number rather than on bucket order (same calls as the ordered buckets).
 NUMERIC_FEATURES = {"author_record": "author_prior"}
@@ -572,7 +579,7 @@ def _bucket_rr(rr: float | None) -> str:
 def add_features(
     calls: pd.DataFrame, universe: pd.DataFrame, scores: pd.DataFrame, regimes: pd.DataFrame | None = None,
     vols: pd.DataFrame | None = None, prices: pd.DataFrame | None = None,
-    attention_prices: pd.DataFrame | None = None,
+    attention_prices: pd.DataFrame | None = None, fractal_context: Any = None,
 ) -> pd.DataFrame:
     """Tag each call with signals known at call time: detail score, plan, R:R, confluence, velocity,
     the market regime and VIX spike from the close before the call (`regimes` from `regime.table`),
@@ -580,7 +587,9 @@ def add_features(
     from the newest option snapshot before the call's day (`vols` from `vol.table`), the stock's own
     recent move and daily range from the close before the call (`prices` from `price_signals.table`), and
     whether attention on it was unusual and the price had already moved (`attention_prices` from
-    `attention.price_table`; ``unknown`` without it).
+    `attention.price_table`; ``unknown`` without it), and the fractal calls from the closes before the call:
+    the past look-alikes, the base breakout and the Hurst tendency (`fractal_context` from ``fractal.context``;
+    ``unknown`` without it).
 
     Agreement counts calls from the 3 days before and from earlier the same day. A same-day call
     counts only when both posts have a time and the other one came first, so a call made later that
@@ -603,6 +612,8 @@ def add_features(
     from trade_ideas.edge import attention  # here: attention reads price_signals, which this module imports
 
     out["attention"] = attention.tag(out, universe, attention_prices)
+    out["lookalike"], out["measured_move"], out["hurst_fit"] = fractal.tag(
+        fractal_context, out["ticker"], out["call_date"], out["direction"])
     spike = float(settings.edge()["velocity_spike"])
     score_map = {(r.source, r.message_id): r for r in scores.itertuples(index=False)} if not scores.empty else {}
     detail, plan, rr_bucket = [], [], []

@@ -44,6 +44,12 @@ CREATE TABLE IF NOT EXISTS catalyst_events (
     detail TEXT,
     PRIMARY KEY (day, symbol, kind)
 );
+CREATE TABLE IF NOT EXISTS ipo_deals (
+    symbol     TEXT PRIMARY KEY,
+    priced_day TEXT NOT NULL,      -- the day the IPO priced (it usually starts trading the next session)
+    price      REAL,               -- the offer price, when the calendar gives one
+    company    TEXT
+);
 CREATE TABLE IF NOT EXISTS catalyst_fetches (
     source     TEXT NOT NULL,      -- ipo | sp500
     key        TEXT NOT NULL,      -- the IPO month (YYYY-MM), or "list" for the S&P 500 page
@@ -52,7 +58,8 @@ CREATE TABLE IF NOT EXISTS catalyst_fetches (
     PRIMARY KEY (source, key)
 );
 """
-DEFAULTS: dict[str, Any] = {"enabled": True, "lockup_days": 180, "ipo_refresh_days": 7, "index_refresh_hours": 24}
+DEFAULTS: dict[str, Any] = {"enabled": True, "lockup_days": 180, "ipo_refresh_days": 7, "index_refresh_hours": 24,
+                            "ipo_history_days": 365}
 KIND_LABELS = {"lockup": "lock-up ends", "index_add": "joins the S&P 500", "index_remove": "leaves the S&P 500"}
 
 
@@ -65,9 +72,9 @@ def config() -> dict[str, Any]:
 
 def ensure_schema(database) -> None:
     present = database.execute(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('catalyst_events','catalyst_fetches')"
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('catalyst_events','catalyst_fetches','ipo_deals')"
     ).fetchone()[0]
-    if present == 2:
+    if present == 3:
         return
     database.executescript(_SCHEMA)
     database.commit()
@@ -110,11 +117,26 @@ def parse_ipo_month(payload: dict[str, Any]) -> list[tuple[str, str, str]]:
     return out
 
 
-def fetch_ipo_month(month: str, timeout: float = 8.0) -> list[tuple[str, str, str]]:
-    """IPOs priced in `month` (YYYY-MM); raises RuntimeError on any failure."""
+def parse_ipo_deals(payload: dict[str, Any]) -> list[tuple[str, str, str, float | None]]:
+    """``[(symbol, priced day ISO, company, offer price or None)]``: `parse_ipo_month` plus the offer price."""
+    prices: dict[str, float | None] = {}
+    priced = ((payload or {}).get("data") or {}).get("priced") or {}
+    for row in priced.get("rows") or []:
+        symbol = str(row.get("proposedTickerSymbol") or "").strip().upper()
+        text = str(row.get("proposedSharePrice") or "").replace("$", "").replace(",", "").strip()
+        try:
+            value = float(text.split("-")[-1]) if text else None  # a range (not yet final) counts at its top
+        except ValueError:
+            value = None
+        prices[symbol] = value if value and value > 0 else None
+    return [(symbol, day, company, prices.get(symbol)) for symbol, day, company in parse_ipo_month(payload)]
+
+
+def fetch_ipo_month(month: str, timeout: float = 8.0) -> list[tuple[str, str, str, float | None]]:
+    """IPOs priced in `month` (YYYY-MM), with offer prices; raises RuntimeError on any failure."""
     response = _get(_IPO_URL, {"date": month}, timeout)
     try:
-        return parse_ipo_month(response.json())
+        return parse_ipo_deals(response.json())
     except ValueError as error:
         raise RuntimeError(f"invalid response: {error}") from error
 
@@ -274,9 +296,12 @@ def _fetched(path: Path) -> dict[tuple[str, str], tuple[float, str]]:
 
 def _save(path: Path, source: str, key: str, now: float, status: str,
           rows: list[tuple[str, str, str, str]] | None = None, replace_kinds: tuple[str, ...] = (),
-          replace_from: str | None = None) -> None:
+          replace_from: str | None = None, deals: list[tuple[str, str, str, float | None]] | None = None) -> None:
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
+        if deals:
+            db.executemany("INSERT OR REPLACE INTO ipo_deals VALUES (?,?,?,?)",
+                           [(symbol, day, price, company) for symbol, day, company, price in deals])
         if rows is not None:
             if replace_kinds:
                 marks = ",".join("?" for _ in replace_kinds)
@@ -306,22 +331,8 @@ def refresh(
     now = time.time() if now is None else now
     known = _fetched(path)
     lockup = int(cfg["lockup_days"])
-    for month in ipo_months(today, today + timedelta(days=days), lockup):
-        at, status = known.get(("ipo", month), (float("-inf"), ""))
-        settled = month < f"{today.year:04d}-{today.month:02d}" and status == "ok" and \
-            at >= datetime.fromisoformat(month + "-01").timestamp() + 40 * 86400  # fetched after the month ended
-        if settled or now - at < float(cfg["ipo_refresh_days"]) * 86400:
-            continue
-        try:
-            deals = fetch_ipo(month)
-        except Exception as error:  # noqa: BLE001 - never block callers
-            summary["failed"][f"IPO calendar {month}"] = str(error)
-            _save(path, "ipo", month, now, "error")
-            continue
-        rows = [(lockup_day(day, lockup), symbol, "lockup",
-                 f"{company or symbol} IPO priced {day}; lock-up of {lockup} days assumed") for symbol, day, company in deals]
-        _save(path, "ipo", month, now, "ok", rows)
-        summary["fetched"] += 1
+    _fetch_ipo_months(path, ipo_months(today, today + timedelta(days=days), lockup), today, now, known, fetch_ipo,
+                      summary)
     at, _ = known.get(("sp500", "list"), (float("-inf"), ""))
     if now - at >= float(cfg["index_refresh_hours"]) * 3600:
         try:
@@ -336,6 +347,66 @@ def refresh(
                   replace_kinds=("index_add", "index_remove"), replace_from=since)
             summary["fetched"] += 1
     return summary
+
+
+def _fetch_ipo_months(path: Path, months: list[str], today: date, now: float, known: dict, fetch_ipo: Callable,
+                      summary: dict[str, Any]) -> None:
+    """Fetch the IPO months that are due; save each deal (with its offer price) and its estimated lock-up."""
+    cfg = config()
+    lockup = int(cfg["lockup_days"])
+    for month in months:
+        at, status = known.get(("ipo", month), (float("-inf"), ""))
+        settled = month < f"{today.year:04d}-{today.month:02d}" and status == "ok" and \
+            at >= datetime.fromisoformat(month + "-01").timestamp() + 40 * 86400  # fetched after the month ended
+        if settled or now - at < float(cfg["ipo_refresh_days"]) * 86400:
+            continue
+        try:
+            deals = [(*d[:3], d[3] if len(d) > 3 else None) for d in fetch_ipo(month)]
+        except Exception as error:  # noqa: BLE001 - never block callers
+            summary["failed"][f"IPO calendar {month}"] = str(error)
+            _save(path, "ipo", month, now, "error")
+            continue
+        rows = [(lockup_day(day, lockup), symbol, "lockup",
+                 f"{company or symbol} IPO priced {day}; lock-up of {lockup} days assumed")
+                for symbol, day, company, _price in deals]
+        _save(path, "ipo", month, now, "ok", rows, deals=deals)
+        known[("ipo", month)] = (now, "ok")
+        summary["fetched"] += 1
+
+
+def refresh_ipo_history(
+    path: Path, today: date | None = None, *, fetch_ipo: Callable[[str], list[tuple]] = fetch_ipo_month,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Fetch the IPO months of the last `ipo_history_days` (for the IPO base template on Setups).
+
+    Shares the month cache with `refresh`, so a month already fetched for lock-ups isn't fetched again, and a
+    month fetched after it ended is never fetched again. Never raises."""
+    cfg = config()
+    summary: dict[str, Any] = {"fetched": 0, "failed": {}}
+    if not cfg["enabled"]:
+        return summary
+    today = today or date.today()
+    now = time.time() if now is None else now
+    first = today - timedelta(days=int(cfg["ipo_history_days"]))
+    months, cursor = [], date(first.year, first.month, 1)
+    while cursor <= today:
+        months.append(f"{cursor.year:04d}-{cursor.month:02d}")
+        cursor = date(cursor.year + (cursor.month == 12), cursor.month % 12 + 1, 1)
+    try:
+        _fetch_ipo_months(path, months, today, now, _fetched(path), fetch_ipo, summary)
+    except Exception as error:  # noqa: BLE001 - never block callers
+        summary["failed"]["IPO history"] = str(error)
+    return summary
+
+
+def ipo_deals(path: Path, since: str | None = None) -> list[tuple[str, str, float | None, str]]:
+    """Saved IPOs: ``[(symbol, priced day, offer price or None, company)]``, newest first."""
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        return [tuple(r) for r in db.execute(
+            "SELECT symbol, priced_day, price, company FROM ipo_deals WHERE priced_day >= ? ORDER BY priced_day DESC",
+            (since or "0000",))]
 
 
 def _hold_days() -> int:

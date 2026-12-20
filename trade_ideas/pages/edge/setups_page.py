@@ -12,7 +12,9 @@ from trade_ideas.core import catalysts
 from trade_ideas.core import earnings
 from trade_ideas.edge import edge_store
 from trade_ideas.edge import evidence
+from trade_ideas.edge import fractal
 from trade_ideas.edge import hold_risk
+from trade_ideas.edge import ipo_base
 from trade_ideas.edge import odds
 from trade_ideas.edge import regime
 from trade_ideas.core import market_data
@@ -71,8 +73,9 @@ def main() -> None:
     top_left.caption(f"{len(ideas)} ideas · {len(set(symbols)) - 2} tickers")
     if top_right.button("🔄 Refresh prices", key="setups_refresh", width="stretch"):
         market = settings.regime()
-        _common.refresh_prices(path, sorted(set(symbols) | {str(market["index"]), str(market["volatility"])}), "setups")
-        _refresh_catalysts(path)
+        _refresh_catalysts(path)  # first: the IPO calendar names the recent IPOs whose prices the template compares
+        extra = {str(market["index"]), str(market["volatility"]), *_ipo_compare_symbols(path)}
+        _common.refresh_prices(path, sorted(set(symbols) | extra), "setups")
         st.rerun()
     _common.show_refresh_result("setups")
     _regime(path)
@@ -108,6 +111,11 @@ def main() -> None:
     upcoming = _catalysts(path, frame)
     frame["catalysts"] = [catalysts.note(upcoming.get(s or "")) for s in frame["symbol"]]
     frame["moves_with"] = _moves_with(path, frame)
+    shapes = _fractal_columns(path, frame, bars)
+    for column, values in shapes.items():
+        if column != "_detail":
+            frame[column] = values
+    detail = shapes["_detail"]
     together = hold_risk.moves_with_summary(list(frame["moves_with"]))
     if together:
         st.warning(together)
@@ -141,7 +149,8 @@ def main() -> None:
     shown = view[
         ["rank", "source", "ticker", "direction", "state", "evidence", "safety_flags", "short_risk", "catalysts", "moves_with",
          "price", "entry",
-         "target", "stop", "rr", "target_first", "exp_r", "shares", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
+         "target", "stop", "rr", "target_first", "exp_r", "shares", "lookalikes", "measured_move", "mm_first",
+         "ipo_path", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
          "iv_rv", "iv_rank", "flags", "score", "author", "url"]
     ]
     st.caption(f"Showing {len(shown)} of {len(frame)}.")
@@ -194,6 +203,26 @@ def main() -> None:
                 help="Events from today to the end of a full plan hold that can gap the stock: earnings (Nasdaq "
                      "calendar), an estimated IPO lock-up expiry (pricing date from Nasdaq's IPO calendar + "
                      f"{catalysts.config()['lockup_days']} days) and S&P 500 adds or removals (Wikipedia's change list)."),
+            "lookalikes": st.column_config.TextColumn(
+                "look-alikes",
+                help=f"The {fractal.config()['matches']} past {fractal.config()['window']}-session price shapes (any "
+                     "cached ticker, its own past included) most like this ticker's last ones, and what they did next, "
+                     "scaled to this ticker's volatility. A spread, not a forecast; the take/pass panel lists them. "
+                     "Signal lab tests whether these calls beat chance."),
+            "measured_move": st.column_config.TextColumn(
+                "measured move",
+                help="The newest base (a tight sideways stretch) and targets at 0.5× and 1× its height from the side "
+                     "this idea bets on."),
+            "mm_first": st.column_config.NumberColumn(
+                "1× first", format="%.0f%%",
+                help="How often similar past measured-move plans (entry at the close, stop at the base's other side, "
+                     "target at 1× its height; same side, reward:risk and stop distance) reached the target before "
+                     "the stop, in the same replay as **target first**."),
+            "ipo_path": st.column_config.TextColumn(
+                "IPO path",
+                help=f"IPOs priced in the last {ipo_base.config()['ipo_recent_days']} days (Nasdaq's IPO calendar): "
+                     "the stage against the offer price and the day-1 high. The take/pass panel compares it with past "
+                     "IPOs that got there the same way."),
             "moves_with": st.column_config.TextColumn(
                 "moves with", help=f"A higher-ranked idea or an open journal trade in the same direction whose last 60 "
                                    f"daily returns correlate ≥ {RISK['correlation_threshold']:g} with this one "
@@ -249,6 +278,7 @@ def main() -> None:
             st.warning(f"Moves with {row['moves_with']}: adding it raises the size of one bet.")
         if row["catalysts"]:
             st.warning(f"Inside the planned hold: {row['catalysts']}. Any of these can gap the stock past the stop.")
+    _fractal_panel(detail.get(row["symbol"]) or {}, parsed.side)
     reason = st.text_input("Why? (kept with the decision, so you can review your own calls later)",
                            key="setups_reason")
     take_col, pass_col, _ = st.columns([1, 1, 3])
@@ -287,6 +317,160 @@ def _odds_history(db_path: str, version: tuple) -> pd.DataFrame:
         return odds.history(pd.DataFrame(), pd.DataFrame(), pd.DataFrame())
 
 
+@st.cache_resource(ttl=300, show_spinner=False, max_entries=2)
+def _lookalike_pool(db_path: str, version: tuple) -> fractal.Pool:
+    """Every past window of every cached ticker (see edge/fractal.py), rebuilt when the price cache changes."""
+    del version
+    return fractal.build_pool(market_data.load_bars(Path(db_path)))
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _measured_history(db_path: str, version: tuple) -> pd.DataFrame:
+    """Measured-move plans replayed for past calls (for the 1× first odds), from cached prices."""
+    del version
+    from trade_ideas.edge import scorecard
+
+    path = Path(db_path)
+    try:
+        calls = scorecard.backtest_calls(path)
+        if calls.empty:
+            return fractal.measured_history(calls, pd.DataFrame(), pd.DataFrame())
+        bars = market_data.load_bars(path, sorted(calls["ticker"].dropna().unique()))
+        return fractal.measured_history(calls, fractal.table(bars), bars)
+    except Exception:  # noqa: BLE001 - odds must never break the page
+        return fractal.measured_history(pd.DataFrame(), pd.DataFrame(), pd.DataFrame())
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _ipo_deals(db_path: str, version: tuple) -> list[tuple]:
+    del version
+    try:
+        return catalysts.ipo_deals(Path(db_path))
+    except Exception:  # noqa: BLE001 - the template is optional
+        return []
+
+
+def _ipo_compare_symbols(path) -> list[str]:
+    try:
+        return ipo_base.compare_symbols(catalysts.ipo_deals(path))
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _fractal_columns(path, frame: pd.DataFrame, bars: pd.DataFrame) -> dict:
+    """Look-alikes, measured-move targets with their odds, and the IPO path per idea, plus the detail the
+    take/pass panel shows (``_detail``: {symbol: {...}}). Every part is optional and never breaks the page."""
+    n = len(frame)
+    out: dict = {"lookalikes": [""] * n, "measured_move": [""] * n, "mm_first": [None] * n, "ipo_path": [""] * n,
+                 "_detail": {}}
+    version = _common.bars_version(path)
+    try:
+        pool = _lookalike_pool(str(path), version)
+        history = _measured_history(str(path), version)
+        deals = _ipo_deals(str(path), version)
+    except Exception:  # noqa: BLE001
+        return out
+    full = history[history["multiple"] == 1.0] if not history.empty else history
+    recent = ipo_base.recent(deals)
+    ipo_bars = None
+    by_symbol = {s: g for s, g in bars.groupby("symbol")} if not bars.empty else {}
+    for position, row in enumerate(frame.itertuples(index=False)):
+        symbol = row.symbol
+        group = by_symbol.get(symbol)
+        if not symbol or group is None or group.empty:
+            continue
+        detail = out["_detail"].setdefault(symbol, {})
+        plan = setups.evaluate(row.direction, row.entry, row.target, row.stop, None)
+        try:
+            found = detail.get("lookalikes") or fractal.match(pool, group.sort_values("bar_date")["close"].astype(float).to_numpy())
+            detail["lookalikes"] = found
+            out["lookalikes"][position] = found.note()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            base = fractal.find_base(group)
+            if base is not None:
+                detail["base"] = base
+                out["measured_move"][position] = base.text(plan.side)
+                mm = _measured_odds(base, plan, row, full)
+                if mm is not None:
+                    out["mm_first"][position] = round(mm.target * 100, 0)
+                    detail["mm_odds"] = mm
+        except Exception:  # noqa: BLE001
+            pass
+        if symbol in recent:
+            try:
+                if ipo_bars is None:
+                    ipo_bars = market_data.load_bars(path, [d[0] for d in deals])
+                priced, offer = recent[symbol]
+                ipo_path = ipo_base.path_of(symbol, group, priced, offer)
+                if ipo_path is not None:
+                    out["ipo_path"][position] = ipo_path.text()
+                    detail["ipo"] = (ipo_path, ipo_base.compare(ipo_path, deals, ipo_bars))
+            except Exception:  # noqa: BLE001
+                pass
+    return out
+
+
+def _measured_odds(base, plan, row, history: pd.DataFrame):
+    """Target-before-stop odds for this idea's 1× measured-move target (entry: the post's, else the price;
+    stop: the post's, else the base's other side)."""
+    from trade_ideas.edge import odds
+
+    side = plan.side
+    entry = plan.entry_px or (None if pd.isna(row.price) else float(row.price))
+    if side not in ("long", "short") or not entry or history is None or history.empty:
+        return None
+    sign = 1 if side == "long" else -1
+    stop = plan.stop_px if plan.stop_px is not None else base.stop(side)
+    target = base.targets(side)[1]
+    risk_px, reward = (entry - stop) * sign, (target - entry) * sign
+    if risk_px <= 0 or reward <= 0:
+        return None
+    atr = None if pd.isna(row.atr_pct) else float(row.atr_pct)
+    stop_atr = risk_px / entry * 100 / atr if atr else None
+    found = odds.estimate(history, side, reward / risk_px, stop_atr)
+    return found if found.target is not None else None
+
+
+def _fractal_panel(detail: dict, side: str | None) -> None:
+    """The take/pass panel's fractal part: measured move, IPO template and the look-alikes themselves."""
+    base, mm, ipo, found = detail.get("base"), detail.get("mm_odds"), detail.get("ipo"), detail.get("lookalikes")
+    if base is None and ipo is None and (found is None or not found.found):
+        return
+    st.markdown("**Fractals: what similar price paths did**")
+    if base is not None:
+        line = f"Measured move: {base.text(side)}."
+        if mm is not None:
+            line += f" Similar past measured-move plans: {mm.note()}"
+        st.caption(line)
+    if ipo is not None:
+        path_now, comparison = ipo
+        st.info(f"IPO base template: {path_now.text()}. {comparison.note()}")
+        if comparison.count:
+            st.dataframe(comparison.rows, hide_index=True, width="stretch",
+                         column_config={"reached": "reached the stage", "session": "on session",
+                                        **{f"ret_{h}d": st.column_config.NumberColumn(f"{h} sessions later",
+                                                                                      format="%+.1f%%")
+                                           for h in comparison.horizons}})
+    if found is not None and found.found:
+        direction = 1 if side == "long" else -1 if side == "short" else 0
+        share = found.share_with(direction) if direction else None
+        lines = [f"{h}d: median {sp['median']:+.1f}%, middle half {sp['low']:+.1f}% to {sp['high']:+.1f}%, "
+                 f"{sp['up']}/{found.found} up" for h in found.horizons if (sp := found.spread(h))]
+        with st.expander(f"Past look-alikes ({found.found})"
+                         + (f": {share:.0%} moved this idea's way over {found.note_horizon} days" if share is not None else "")):
+            st.caption("Scaled to this ticker's volatility. " + " · ".join(lines) + ". Outcomes after each match, "
+                       "not a forecast; Signal lab shows whether look-alike calls have beaten chance.")
+            st.dataframe(found.matches, hide_index=True, width="stretch",
+                         column_config={"end_date": "shape ended", "similarity": st.column_config.NumberColumn(
+                             "similarity", format="%.2f", help="Correlation of the two normalized price paths."),
+                             **{f"ret_{h}d": st.column_config.NumberColumn(f"{h}d (scaled)", format="%+.1f%%")
+                                for h in found.horizons},
+                             **{f"raw_{h}d": st.column_config.NumberColumn(f"{h}d (as it was)", format="%+.1f%%")
+                                for h in found.horizons}})
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def _verdicts(db_path: str, version: tuple) -> dict:
     del version
@@ -304,6 +488,7 @@ def _refresh_catalysts(path) -> None:
     try:
         failed.update({f"earnings {d}": e for d, e in earnings.refresh(path, days=days)["failed"].items()})
         failed.update(catalysts.refresh(path, days=days)["failed"])
+        failed.update(catalysts.refresh_ipo_history(path)["failed"])
     except Exception as error:  # noqa: BLE001 - catalysts must never break the page
         failed["catalysts"] = str(error)
     if failed:
