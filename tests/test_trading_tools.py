@@ -19,6 +19,7 @@ from trade_ideas.edge import idea_tracker
 from trade_ideas.core import market_data
 from trade_ideas.core import medallion
 from trade_ideas.edge import risk
+from trade_ideas.core import settings
 from trade_ideas.edge import safety
 from trade_ideas.edge import scorecard
 from trade_ideas.stocktwits import stocktwits_store
@@ -257,6 +258,9 @@ class RiskTests(TempDb):
         self.assertEqual((atr.shares, atr.stop_source, atr.stop_used), (50, "ATR", 52.0))
         self.assertEqual(risk.position_size("long", 50.0, None, None, self.cfg).shares, 0)
         self.assertEqual(risk.position_size("long", 50.0, 49.99, None, self.cfg).shares, 200)  # capped at the account
+        self.assertIn("to an ATR stop at 52.00", atr.note)
+        self.assertIn("to a suggested stop", risk.position_size("short", 50.0, 51.0, None, self.cfg,
+                                                                stop_label="suggested").note)
 
     def test_exposure_warns_on_limits_one_direction_and_correlation(self):
         trades = pd.DataFrame({"ticker": ["AAA", "BBB", "CCC"], "side": ["long"] * 3, "entry": [10.0] * 3,
@@ -270,6 +274,115 @@ class RiskTests(TempDb):
         self.assertIn("above your limit of 2", joined)
         self.assertIn("All 3 trades are long", joined)
         self.assertIn("same bet", joined)
+
+    def test_new_sizes_shrink_to_fit_the_portfolio_risk_cap(self):
+        cfg = {**self.cfg, "max_portfolio_risk_pct": 3.0}  # $300 of total risk on a $10,000 account
+        full = risk.position_size("long", 50.0, 48.0, None, cfg, open_risk=0.0)
+        self.assertEqual(full.shares, 50)  # $100 budget fits
+        squeezed = risk.position_size("long", 50.0, 48.0, None, cfg, open_risk=250.0)
+        self.assertEqual((squeezed.shares, squeezed.risk_dollars), (25, 50.0))  # only $50 of room left
+        self.assertIn("portfolio risk cap", squeezed.note)
+        none = risk.position_size("long", 50.0, 48.0, None, cfg, open_risk=400.0)
+        self.assertEqual(none.shares, 0)
+        self.assertIn("already use", none.note)
+        self.assertEqual(risk.position_size("long", 50.0, 48.0, None, cfg).shares, 50)  # no open_risk: as before
+        self.assertEqual(risk.risk_room(250.0, cfg), 50.0)
+        self.assertEqual(risk.risk_room(900.0, cfg), 0.0)
+
+    def test_exposure_counts_separate_bets_and_beta_weighted_net(self):
+        rng = np.random.default_rng(5)
+        spy = np.cumprod(1 + rng.normal(0, 0.01, 61)) * 100
+        moves = np.diff(spy) / spy[:-1]
+        double = np.concatenate([[100.0], 100 * np.cumprod(1 + 2 * moves)])  # beta 2
+        other = np.cumprod(1 + rng.normal(0, 0.02, 61)) * 50                   # unrelated
+        bars = pd.concat([daily("SPY", list(spy)), daily("AAA", list(double)), daily("BBB", list(double * 1.1)),
+                          daily("CCC", list(other))])
+        trades = pd.DataFrame({"ticker": ["AAA", "BBB", "CCC"], "side": ["long", "long", "short"],
+                               "entry": [100.0, 110.0, 50.0], "stop": [95.0, 104.5, 52.5],
+                               "status": ["open", "open", "open"]})
+        cfg = {**self.cfg, "max_open_positions": 8, "max_portfolio_risk_pct": 6.0}
+        with patch.object(settings, "edge", return_value={**settings.edge(), "benchmark": "SPY"}):
+            summary = risk.exposure(trades, bars, cfg)
+        self.assertEqual(summary["clusters"], [["AAA", "BBB"]])
+        self.assertEqual(summary["bets"], 2)
+        self.assertAlmostEqual(summary["betas"]["AAA"], 2.0, places=1)
+        self.assertIn("really 2 separate bets", " ".join(summary["warnings"]))
+        # AAA: 20 shares ($2,000) x beta 2; BBB: 18 shares ($1,980) x beta 2; CCC short, beta about 0.
+        expected = (2000 * summary["betas"]["AAA"] + 1980 * summary["betas"]["BBB"]
+                    - 2000 * summary["betas"]["CCC"]) / 10_000 * 100
+        self.assertAlmostEqual(summary["beta_net_pct"], round(expected, 1))
+
+    def test_clusters_chain_pairs_and_the_cap_warning(self):
+        self.assertEqual(risk.clusters(["A", "B", "C", "D"], [("A", "B", 0.9), ("B", "C", 0.8)]), [["A", "B", "C"]])
+        self.assertEqual(risk.clusters(["A", "B"], []), [])
+        trades = pd.DataFrame({"ticker": ["AAA", "BBB"], "side": ["long", "long"], "entry": [10.0, 10.0],
+                               "stop": [9.0, 9.0], "status": ["open", "open"]})
+        cfg = {**self.cfg, "max_open_positions": 8, "max_portfolio_risk_pct": 1.5}  # $150 cap, $200 at risk
+        summary = risk.exposure(trades, pd.DataFrame(), cfg)
+        self.assertIn("above your 1.5% portfolio risk cap", " ".join(summary["warnings"]))
+        self.assertEqual(summary["bets"], 2)
+        self.assertIsNone(summary["beta_net_pct"])
+
+    def test_watching_entries_are_not_money_at_risk(self):
+        cfg = {**self.cfg, "max_open_positions": 8, "max_portfolio_risk_pct": 6.0}  # $600 cap
+        watching = pd.DataFrame({"ticker": [f"T{i}" for i in range(6)], "side": ["long"] * 6, "entry": [100.0] * 6,
+                                 "stop": [95.0] * 6, "status": ["watching"] * 6})
+        summary = risk.exposure(watching, pd.DataFrame(), cfg)
+        self.assertEqual((summary["open"], summary["in_position"], summary["risk_dollars"]), (6, 0, 0.0))
+        self.assertEqual(risk.position_size("long", 50.0, 48.0, None, cfg, open_risk=summary["risk_dollars"]).shares, 50)
+
+    def test_an_open_trade_without_a_stop_is_never_zero_risk(self):
+        cfg = {**self.cfg, "max_open_positions": 8}
+        trades = pd.DataFrame({"ticker": ["ANT"], "side": ["short"], "entry": [112.0], "stop": [np.nan],
+                               "status": ["open"]})
+        no_prices = risk.exposure(trades, pd.DataFrame(), cfg)
+        self.assertEqual(no_prices["risk_dollars"], 100.0)  # a full trade's budget without an ATR
+        self.assertIn("No stop on ANT", " ".join(no_prices["warnings"]))
+        bars = daily("ANT", [112.0] * 20, highs=[113.12] * 20, lows=[110.88] * 20)  # ATR 2% of price
+        with_atr = risk.exposure(trades, bars, cfg)
+        # 2 ATR stop = $4.48 a share; that stop sizes the trade at 22 shares.
+        self.assertAlmostEqual(with_atr["risk_dollars"], 22 * 4.48, places=1)
+        self.assertEqual(with_atr["no_stop"], ["ANT"])
+
+    def test_saved_shares_set_the_risk_and_the_beta_weight(self):
+        trades = pd.DataFrame({"ticker": ["AAA"], "side": ["long"], "entry": [100.0], "stop": [95.0],
+                               "status": ["open"], "shares": [5]})
+        self.assertEqual(risk.exposure(trades, pd.DataFrame(), self.cfg)["risk_dollars"], 25.0)  # 5 x $5, not 20 x $5
+        self.assertEqual(risk.beta_net_pct(trades, {"AAA": 2.0}, self.cfg), 10.0)  # 5 x $100 x 2 of $10,000
+
+    def test_a_long_and_a_short_that_move_together_are_two_bets(self):
+        base = list(np.cumprod(1 + np.random.default_rng(7).normal(0, 0.02, 40)) * 100)
+        bars = pd.concat([daily("AAA", base), daily("BBB", [b * 2 for b in base])])
+        trades = pd.DataFrame({"ticker": ["AAA", "BBB"], "side": ["long", "short"], "entry": [100.0, 200.0],
+                               "stop": [95.0, 210.0], "status": ["open", "open"]})
+        summary = risk.exposure(trades, bars, {**self.cfg, "max_open_positions": 8})
+        self.assertEqual((summary["pairs"], summary["clusters"], summary["bets"]), ([], [], 2))
+
+    def test_taking_a_trade_journals_it_open_with_its_shares(self):
+        auto = edge_store.add_trade(self.path, ticker="AAA", side="long", entry=100, target=110, stop=95,
+                                    url="https://x.com/a/status/1", notes="auto: Gemini rank 1")
+        self.assertEqual(edge_store.journal(self.path)["status"][0], "watching")
+        risk.log_decision(self.path, decision="take", ticker="AAA", side="long", entry=100, target=110, stop=95,
+                          shares=20, checks=[], url="https://x.com/a/status/1")
+        journal = edge_store.journal(self.path)
+        self.assertEqual((len(journal), int(journal["id"][0])), (1, auto))  # the watched pick is opened, not doubled
+        self.assertEqual((journal["status"][0], int(journal["shares"][0])), ("open", 20))
+        edge_store.update_trade(self.path, auto, shares=15)
+        self.assertEqual(int(edge_store.journal(self.path)["shares"][0]), 15)
+
+    def test_an_older_journal_gets_the_shares_column(self):
+        with contextlib.closing(medallion.connect(self.path)) as db:
+            db.execute("DROP TABLE IF EXISTS trade_journal")
+            db.execute("CREATE TABLE trade_journal (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, "
+                       "source TEXT, author TEXT, ticker TEXT NOT NULL, side TEXT NOT NULL, entry REAL NOT NULL, "
+                       "target REAL, stop REAL, url TEXT, thesis TEXT, status TEXT NOT NULL DEFAULT 'watching', "
+                       "notes TEXT, closed_at TEXT, exit_price REAL)")
+            db.execute("CREATE TABLE IF NOT EXISTS author_prefs (source TEXT, author TEXT, tier TEXT, updated_at TEXT)")
+            db.execute("INSERT INTO trade_journal (created_at,ticker,side,entry) VALUES ('2026-12-01','OLD','long',10)")
+            db.commit()
+        journal = edge_store.journal(self.path)
+        self.assertEqual(journal["ticker"].tolist(), ["OLD"])
+        self.assertTrue(pd.isna(journal["shares"][0]))
 
     def test_checklist_and_decisions_are_replayed_in_hindsight(self):
         row = pd.Series({"direction": "long", "entry": "100", "target": "110", "stop": "95", "price": 99.8, "atr_pct": 2.0})

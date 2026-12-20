@@ -84,14 +84,14 @@ def main() -> None:
     # Live flags (prices and earnings change after the ranking was made).
     frame = safety.flag_frame(path, frame.drop(columns=["safety_flags"], errors="ignore"), bars=bars, quotes=quotes)
     frame["atr_pct"] = [(technicals.get(s or "") or {}).get("atr_pct") for s in frame["symbol"]]
+    open_risk = _exposure(path)  # $ already at risk in open trades: new sizes fit under the portfolio cap
     sizes = []
     for row in frame.itertuples(index=False):
         plan = setups.evaluate(row.direction, row.entry, row.target, row.stop, None)
-        sizes.append(risk.position_size(plan.side, plan.entry_px, plan.stop_px, row.atr_pct).shares
+        sizes.append(risk.position_size(plan.side, plan.entry_px, plan.stop_px, row.atr_pct, open_risk=open_risk).shares
                      if plan.side and plan.entry_px else None)
     frame["shares"] = sizes
     frame["moves_with"] = _moves_with(path, frame)
-    _exposure(path)
     together = hold_risk.moves_with_summary(list(frame["moves_with"]))
     if together:
         st.warning(together)
@@ -180,7 +180,7 @@ def main() -> None:
     spy = market_data.technicals(bars[bars["symbol"] == "SPY"]) if not bars.empty else {}
     verdict = scorecard_verdicts(path).get((row["source"], edge_store.author_key(row["author"])))
     checks = risk.checklist(row, regime=spy, flags=row["safety_flags"] or "", author_verdict=verdict)
-    size = risk.position_size(parsed.side, parsed.entry_px, parsed.stop_px, row["atr_pct"])
+    size = risk.position_size(parsed.side, parsed.entry_px, parsed.stop_px, row["atr_pct"], open_risk=open_risk)
     left, right = st.columns([3, 2])
     with left:
         st.markdown("**Would I take this?**")
@@ -234,17 +234,25 @@ def _moves_with(path, frame: pd.DataFrame) -> list[str]:
         return [""] * len(frame)
 
 
-def _exposure(path) -> None:
+def _exposure(path) -> float:
+    """Show the open book's exposure and return the $ it already has at risk to stops."""
     trades = edge_store.journal(path)
     if trades.empty:
-        return
+        return 0.0
     live = trades[trades["status"] != "closed"]
-    bars = market_data.load_bars(path, list(live["ticker"].unique())) if not live.empty else live
+    benchmark = str(settings.edge().get("benchmark") or "SPY").upper()
+    bars = market_data.load_bars(path, [*live["ticker"].unique(), benchmark]) if not live.empty else live
     summary = risk.exposure(trades, bars)
+    room = risk.risk_room(summary["risk_dollars"])
+    beta = f", beta-weighted net {summary['beta_net_pct']:+.0f}% of the account" if summary["beta_net_pct"] is not None else ""
+    line = (f"{summary['open']} open/watching trades ({summary['long']} long, {summary['short']} short) in "
+            f"{summary['bets']} separate bets{beta}; ${summary['risk_dollars']:,.0f} at risk in the "
+            f"{summary['in_position']} marked open, ${room:,.0f} of room "
+            f"left under the {float(RISK.get('max_portfolio_risk_pct', 6.0)):g}% portfolio cap.")
     if summary["warnings"]:
-        st.warning("**Exposure:** " + " ".join(summary["warnings"]))
+        st.warning("**Exposure:** " + " ".join(summary["warnings"]) + " " + line)
     elif summary["open"]:
-        st.caption(f"Exposure: {summary['open']} open/watching trades ({summary['long']} long, {summary['short']} short), "
-                   f"${summary['risk_dollars']:,.0f} at risk.")
+        st.caption("Exposure: " + line)
+    return float(summary["risk_dollars"])
 
 main()

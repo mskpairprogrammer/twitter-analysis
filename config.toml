@@ -357,6 +357,7 @@ account_size = 25000            # paper account size in $
 risk_per_trade_pct = 1.0        # % of the account lost if the stop is hit
 atr_stop_multiple = 1.5         # stop distance used when a post gives no stop
 max_open_positions = 8
+max_portfolio_risk_pct = 6.0    # most of the account at risk to stops across open trades; new sizes shrink to fit
 correlation_threshold = 0.7     # 60-day return correlation above this counts as the same bet
 correlation_top_n = 10          # "moves with" notes compare this many top ideas with each other
 

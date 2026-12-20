@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
 
 from datetime import date, timedelta
@@ -44,15 +45,25 @@ def main() -> None:
     quotes = market_data.quotes(path, symbols)
     evaluated = edge_store.evaluate_journal(entries, bars, quotes, _calendar(path, entries, "created_at"))
 
-    summary = risk.exposure(entries, bars)
+    benchmark = str(settings.edge().get("benchmark") or "SPY").upper()
+    summary = risk.exposure(entries, bars if bars.empty or (bars["symbol"] == benchmark).any()
+                            else pd.concat([bars, market_data.load_bars(path, [benchmark])], ignore_index=True))
     if summary["open"]:
-        e1, e2, e3, e4 = st.columns(4)
+        e1, e2, e3, e4, e5 = st.columns(5)
         e1.metric("Open + watching", summary["open"], help=f"Limit: {RISK['max_open_positions']} ([risk] max_open_positions)")
         e2.metric("Long / short", f"{summary['long']} / {summary['short']}")
         e3.metric("$ at risk to stops", f"${summary['risk_dollars']:,.0f}",
-                  help=f"Sized at {RISK['risk_per_trade_pct']:g}% of ${RISK['account_size']:,.0f} per trade.")
-        e4.metric("Correlated pairs", len(summary["pairs"]),
-                  help=f"60-day return correlation ≥ {RISK['correlation_threshold']:g}: effectively the same bet.")
+                  help=f"Trades marked open only ({summary['in_position']}): the shares saved with each, else sized at "
+                       f"{RISK['risk_per_trade_pct']:g}% of ${RISK['account_size']:,.0f}. A trade with no stop counts at "
+                       f"a {RISK['atr_stop_multiple']:g} ATR stop. Watching entries aren't money at risk.")
+        cap = float(RISK.get("max_portfolio_risk_pct", 6.0))
+        e3.caption(f"Cap {cap:g}% of the account: ${risk.risk_room(summary['risk_dollars']):,.0f} of room left.")
+        e4.metric("Separate bets", summary["bets"],
+                  help=f"Tickers whose 60-day returns correlate ≥ {RISK['correlation_threshold']:g} count as one bet "
+                       f"({len(summary['pairs'])} correlated pairs).")
+        e5.metric("Beta-weighted net", "—" if summary["beta_net_pct"] is None else f"{summary['beta_net_pct']:+.0f}%",
+                  help=f"Long minus short, each position weighted by its 60-day beta to {benchmark}, as % of the "
+                       "account. +100% moves like owning the account's value in the index.")
         for warning in summary["warnings"]:
             st.warning(warning)
 
@@ -75,14 +86,16 @@ def main() -> None:
             m3.metric("Avg R", f"{closed['r_multiple'].dropna().mean():+.2f}" if closed["r_multiple"].notna().any() else "n/a")
         st.dataframe(
             _common.with_author_links(
-                view[["id", "status", "outcome", "ticker", "side", "entry", "target", "stop", "price", "pnl_pct",
-                      "r_multiple", "earnings", "source", "author", "created_at", "notes", "url"]]
+                view[["id", "status", "outcome", "ticker", "side", "shares", "entry", "target", "stop", "price",
+                      "pnl_pct", "r_multiple", "earnings", "source", "author", "created_at", "notes", "url"]]
             ),
             hide_index=True,
             width="stretch",
             column_config={
                 "author": _common.AUTHOR_LINK,
                 "url": _common.POST_LINK,
+                "shares": st.column_config.NumberColumn(
+                    "shares", format="%d", help="Shares you hold, set below. Blank: risk is sized from the stop."),
                 "pnl_pct": st.column_config.NumberColumn("P&L %", format="%+.2f"),
                 "r_multiple": st.column_config.NumberColumn("R", format="%+.2f"),
                 "price": st.column_config.NumberColumn(format="$%.2f"),
@@ -95,17 +108,21 @@ def main() -> None:
         labels = [f"#{r.id} {r.ticker} {r.side} ({r.status})" for r in evaluated.itertuples(index=False)]
         pick = st.selectbox("Entry", labels, key="journal_pick")
         row = evaluated.iloc[labels.index(pick)]
-        c1, c2, _ = st.columns([2, 2, 3])
+        c1, c2, c3, _ = st.columns([2, 2, 2, 1])
         status = c1.selectbox("Status", ["watching", "open", "closed"],
                               index=["watching", "open", "closed"].index(row["status"]), key="journal_status")
         exit_price = c2.number_input("Exit price (when closing)", min_value=0.0, value=0.0, key="journal_exit")
+        held = row.get("shares")
+        shares = c3.number_input("Shares held", min_value=0, step=1, key=f"journal_shares_{int(row['id'])}",
+                                 value=0 if held is None or pd.isna(held) else int(held),
+                                 help="Sets this trade's $ at risk and beta weight. 0 = size it from the stop.")
         notes = st.text_area("Notes", value=row["notes"] or "", key=f"journal_notes_{int(row['id'])}",
                              placeholder="Your own thoughts on this trade")
         b1, b2, _ = st.columns([1, 1, 4])
         if b1.button("Save", key="journal_save"):
             edge_store.update_trade(
                 path, int(row["id"]), status=status, notes=notes,
-                exit_price=exit_price if status == "closed" and exit_price > 0 else None,
+                exit_price=exit_price if status == "closed" and exit_price > 0 else None, shares=int(shares),
             )
             st.rerun()
         if b2.button("Delete", key="journal_delete"):

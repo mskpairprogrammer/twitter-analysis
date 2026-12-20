@@ -339,6 +339,7 @@ RISK_DEFAULTS: dict[str, Any] = {
     "risk_per_trade_pct": 1.0,
     "atr_stop_multiple": 1.5,
     "max_open_positions": 8,
+    "max_portfolio_risk_pct": 6.0,
     "correlation_threshold": 0.7,
     "correlation_top_n": 10,
 }
