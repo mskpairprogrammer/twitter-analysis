@@ -747,11 +747,36 @@ def _spearman(x: pd.Series, y: pd.Series) -> float | None:
     return float(np.corrcoef(rx, ry)[0, 1])
 
 
-def _ic_t(ic: float | None, n: int) -> float | None:
-    """How many standard errors the IC is from zero (a t-statistic): above 2 is unlikely to be luck."""
-    if ic is None or n < 4 or abs(ic) >= 1:
-        return None
-    return ic * math.sqrt((n - 2) / (1 - ic * ic))
+MIN_WEEK_CALLS = 5   # calls a week needs before its rank correlation counts
+MIN_WEEKS = 4        # weeks with a correlation before an IC is shown
+
+
+def _weekly_ic(x: pd.Series, y: pd.Series, days: pd.Series, horizon: int) -> tuple[float | None, float | None]:
+    """``(ic, t)``: the average of each week's rank correlation, and how sure that average is.
+
+    Calls made on the same days ride the same market moves, and holds longer than a week overlap, so
+    pooling every call as if it were independent overstates the evidence. Each week is one reading
+    instead, and the t-statistic counts only as many weeks as there are non-overlapping holds
+    (a 20-day hold: one week in four)."""
+    frame = pd.DataFrame({"x": x, "y": y, "day": days}).dropna()
+    if frame.empty:
+        return None, None
+    week = pd.to_datetime(frame["day"], errors="coerce").dt.to_period("W")
+    readings = []
+    for _week, group in frame.groupby(week):
+        if len(group) >= MIN_WEEK_CALLS:
+            ic = _spearman(group["x"], group["y"])
+            if ic is not None:
+                readings.append(ic)
+    if len(readings) < MIN_WEEKS:
+        return None, None
+    values = np.array(readings, dtype=float)
+    mean = float(values.mean())
+    sd = float(values.std(ddof=1))
+    independent = len(values) * 5 / max(int(horizon), 5)  # non-overlapping holds among the weeks
+    if sd == 0 or independent < 2:
+        return mean, None
+    return mean, mean / sd * math.sqrt(independent)
 
 
 def signal_scorecard(outcomes: pd.DataFrame, horizons: tuple[int, ...] = SCORECARD_HORIZONS,
@@ -761,9 +786,10 @@ def signal_scorecard(outcomes: pd.DataFrame, horizons: tuple[int, ...] = SCORECA
 
     * ``spread_<h>d``: average return of the best bucket minus the worst (buckets with `min_bucket` calls).
     * ``ic_<h>d``: rank correlation between the bucket order (or the number, for the author record) and
-      the forward return. Positive means more of the feature, better calls.
+      the forward return, measured week by week and averaged (see `_weekly_ic`). Positive means more of
+      the feature, better calls.
     * ``reads``: ``Steady`` when the IC has one sign at every hold and is at least 2 standard errors from
-      zero at each; ``Noisy`` otherwise; ``No order`` for features whose buckets have none (spread only);
+      zero at each, counting weeks (not calls) and only non-overlapping holds; ``Noisy`` otherwise; ``No order`` for features whose buckets have none (spread only);
       ``Too few calls`` below twice `min_bucket`.
     Single-call returns are capped at ±`cap` % (default: the edge setting ``return_cap_pct``)."""
     cfg = settings.edge()
@@ -804,8 +830,7 @@ def signal_scorecard(outcomes: pd.DataFrame, horizons: tuple[int, ...] = SCORECA
                 else:
                     x = buckets[inside].map({b: i for i, b in enumerate(order)}).astype(float)
                 n = int(inside.sum())
-                ic = _spearman(x, returns[inside])
-                t = _ic_t(ic, n)
+                ic, t = _weekly_ic(x, returns[inside], scored.loc[inside, "call_date"], horizon)
                 counts.append(n)
                 if ic is not None:
                     signs.append(np.sign(ic))
@@ -829,7 +854,7 @@ def signal_scorecard(outcomes: pd.DataFrame, horizons: tuple[int, ...] = SCORECA
         rows.append(row)
     frame = pd.DataFrame(rows, columns=cols)
     rank = {"Steady": 0, "Noisy": 1, "No order": 2, "Too few calls": 3}
-    strength = frame[f"ic_{main}d"].abs() if f"ic_{main}d" in frame else 0
+    strength = pd.to_numeric(frame[f"ic_{main}d"], errors="coerce").abs() if f"ic_{main}d" in frame else 0
     frame = frame.assign(_r=frame["reads"].map(rank), _s=strength).sort_values(["_r", "_s"], ascending=[True, False])
     return frame.drop(columns=["_r", "_s"]).reset_index(drop=True)
 
