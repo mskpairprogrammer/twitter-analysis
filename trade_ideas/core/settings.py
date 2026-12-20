@@ -483,6 +483,7 @@ YOUTUBE_DEFAULTS: dict[str, Any] = {
     "per_channel": 3,
     "favorite_channels": [],
     "favorite_people": [],
+    "speaker_aliases": {},
     "people_search": True,
     "people_search_days": 7,
     "max_negatives": 3000,

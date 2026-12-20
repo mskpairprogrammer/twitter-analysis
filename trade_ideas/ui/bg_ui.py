@@ -98,6 +98,7 @@ LABELS = {
     "taste_rerank": "✨ Reranking For you with Gemini",
     "youtube_judge": "⚖️ AI Judge audit",
     "youtube_people": "🎯 Favorite people videos",
+    "youtube_speakers": "🗣️ Speakers in older YouTube videos",
     "youtube_summary": "📝 Summarizing a video",
     "refresh_all": "🔄 Refreshing everything",
 }

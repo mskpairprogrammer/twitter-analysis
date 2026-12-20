@@ -86,7 +86,9 @@ volume, plus posts from the people you follow.
 ### 🎯 Edge: who and what actually works
 
 **Author scorecard** prices every call the way you could have traded it and ranks authors against SPY.
-Proven winners are marked *Follow*, consistent losers *Fade*.
+Proven winners are marked *Follow*, consistent losers *Fade*. YouTube calls count under the person who
+gave the view when the video's summary names them, so a guest's TV interviews and their own channel add up
+to one record (**Source › YouTube**; other spellings of a name go in `[youtube] speaker_aliases`).
 
 ![Author scorecard](docs/screenshots/author-scorecard.png)
 

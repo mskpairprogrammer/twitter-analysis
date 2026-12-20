@@ -88,7 +88,7 @@ def collect_calls(
     """Directional single-ticker calls from X tips and Stocktwits messages, de-duplicated per day.
 
     With `youtube`, also each summarized video's bullish or bearish view per instrument (author = the
-    channel). `market` is the shared symbol for comparing sources (SPY, SPX and ES_F are all SPX).
+    person who gave it when the summary names them, else the channel; see `_youtube_calls`). `market` is the shared symbol for comparing sources (SPY, SPX and ES_F are all SPX).
     `basis` is what the post's words say the call rests on (``basis.classify``; ``video`` for YouTube)."""
     bounds, params = "", []
     if since:
@@ -131,7 +131,7 @@ def collect_calls(
                 rows.append(("stocktwits", username, symbol, 1 if sentiment.lower() == "bullish" else -1, day,
                              url, str(message_id), created_at, fetched_at, basis.classify(body)))
         if youtube:
-            rows += [(*row, None, "video") for row in _youtube_calls(db, since, until)]
+            rows += [(*row, "video") for row in _youtube_calls(db, since, until)]
     frame = pd.DataFrame(rows, columns=[*CALL_COLUMNS, "captured_at", "basis"])
     frame["market"] = frame["ticker"].map(markets.market_of)
     if frame.empty:
@@ -143,33 +143,58 @@ def collect_calls(
 
 
 def _youtube_calls(db, since: str | None, until: str | None) -> list[tuple]:
-    """YouTube views (from video summaries) as calls, dated by the video's publish day in market time."""
+    """YouTube views (from video summaries) as calls, dated by the video's publish day in market time.
+
+    The author is the person who gave the view when the summary names one (``yt_speakers``), so a guest's
+    calls count as theirs on every channel; otherwise a known person named in the title; otherwise the channel.
+    Each view is credited to one author only, so counts and source votes don't double. `captured_at` is
+    when the app first saw the video in a feed (None if it only came from likes or a people search)."""
+    from trade_ideas.youtube import yt_speakers
     from trade_ideas.youtube import yt_summary  # optional source: only its tables are read
 
     yt_summary.ensure_schema(db)
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='yt_videos'").fetchone():
         return []
+    has_feed = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='yt_feed'").fetchone()
+    seen = "(SELECT f.seen_at FROM yt_feed f WHERE f.video_id = w.video_id)" if has_feed else "NULL"
+    found = db.execute(
+        "SELECT w.video_id, w.symbol, w.direction, v.channel_title, v.published_at, v.title, s.kind, s.takeaways, "
+        f"{seen} FROM yt_views w JOIN yt_videos v USING (video_id) LEFT JOIN yt_summaries s USING (video_id) "
+        "WHERE v.published_at IS NOT NULL"
+    ).fetchall()
+    takeaways: dict[str, list] = {}
+    for video_id, *_rest, kind, raw, _seen in found:
+        if video_id not in takeaways:
+            try:
+                takeaways[video_id] = json.loads(raw or "[]")
+            except ValueError:
+                takeaways[video_id] = []
+    spoken = {vid: yt_speakers.view_speakers(items) for vid, items in takeaways.items()}
+    cfg = settings.youtube()
+    names = yt_speakers.Names((n for views in spoken.values() for n in views.values()), cfg.get("speaker_aliases"))
+    people = list(cfg.get("favorite_people") or [])
     rows = []
-    for video_id, symbol, direction, channel, published_at in db.execute(
-        "SELECT w.video_id, w.symbol, w.direction, v.channel_title, v.published_at "
-        "FROM yt_views w JOIN yt_videos v USING (video_id) WHERE v.published_at IS NOT NULL"
-    ):
+    for video_id, symbol, direction, channel, published_at, title, _kind, _raw, seen_at in found:
         day = medallion.market_date(published_at, published_at)
         if not channel or (since and day < since) or (until and day > until):
             continue
-        rows.append(("youtube", channel, markets.priced_as(symbol), 1 if direction == "bullish" else -1, day,
-                     f"https://www.youtube.com/watch?v={video_id}", video_id, published_at))
+        author = names.resolve(spoken[video_id].get(symbol, ""))
+        if not author and not yt_speakers.named_anyone(takeaways[video_id]):
+            author = names.in_title(title, people)  # older summaries name nobody: a known name in the title
+        rows.append(("youtube", author or channel, markets.priced_as(symbol), 1 if direction == "bullish" else -1,
+                     day, f"https://www.youtube.com/watch?v={video_id}", video_id, published_at, seen_at))
     return rows
 
 
-def backtest_calls(path: Path, *, fresh_hours: float | None = None) -> pd.DataFrame:
+def backtest_calls(path: Path, *, fresh_hours: float | None = None, youtube: bool = False) -> pd.DataFrame:
     """Calls prepared for backtesting: repeat calls clustered per the configured span.
 
     With `fresh_hours` (default: the edge setting fresh_capture_hours; 0 = off), only calls the app saw
-    within that many hours of the post count, so authors are scored on calls you could have acted on."""
+    within that many hours of the post count, so authors are scored on calls you could have acted on.
+    With `youtube`, YouTube views count too (the Author scorecard); other callers keep X and Stocktwits only."""
     cfg = settings.edge()
     hours = float(cfg.get("fresh_capture_hours") or 0) if fresh_hours is None else float(fresh_hours)
-    calls = collect_calls(path)
+    calls = collect_calls(path, youtube=youtube)
     if hours > 0:
         calls = fresh_calls(calls, hours)
     return _cluster(calls, int(cfg["cluster_days"]))
