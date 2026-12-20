@@ -2038,8 +2038,8 @@ class PageTests(unittest.TestCase):
     def test_connection_page_caches_whoami_across_reruns(self):
         calls = []
 
-        def fake_whoami():
-            calls.append(1)
+        def fake_whoami(*, login=stocktwits_client.UNATTENDED):
+            calls.append(login)
             return {"username": "trader", "following": 42, "followers": 7}
 
         with patch.object(stocktwits_client, "is_connected", return_value=True), patch.object(
@@ -2049,7 +2049,8 @@ class PageTests(unittest.TestCase):
             at.run(timeout=30)
             at.run(timeout=30)
         self.assertEqual(len(at.exception), 0, at.exception)
-        self.assertEqual(len(calls), 1)
+        # Only a check: an expired sign-in must not start a hidden Chrome renewal that blocks the page.
+        self.assertEqual(calls, [stocktwits_client.CHECK_ONLY])
 
 
 if __name__ == "__main__":

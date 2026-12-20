@@ -11,7 +11,8 @@ from trade_ideas.stocktwits import stocktwits_client
 
 @st.cache_data(ttl=60, show_spinner=False)
 def fetch_profile() -> dict:
-    return stocktwits_client.whoami()
+    # Only checks: an expired sign-in shows a warning here instead of a hidden Chrome renewal blocking the page.
+    return stocktwits_client.whoami(login=stocktwits_client.CHECK_ONLY)
 
 
 def main() -> None:
