@@ -86,14 +86,16 @@ def main() -> None:
             m3.metric("Avg R", f"{closed['r_multiple'].dropna().mean():+.2f}" if closed["r_multiple"].notna().any() else "n/a")
         st.dataframe(
             _common.with_author_links(
-                view[["id", "status", "outcome", "ticker", "side", "entry", "target", "stop", "price", "pnl_pct",
-                      "r_multiple", "earnings", "source", "author", "created_at", "notes", "url"]]
+                view[["id", "status", "outcome", "ticker", "side", "shares", "entry", "target", "stop", "price",
+                      "pnl_pct", "r_multiple", "earnings", "source", "author", "created_at", "notes", "url"]]
             ),
             hide_index=True,
             width="stretch",
             column_config={
                 "author": _common.AUTHOR_LINK,
                 "url": _common.POST_LINK,
+                "shares": st.column_config.NumberColumn(
+                    "shares", format="%d", help="Shares you hold, set below. Blank: risk is sized from the stop."),
                 "pnl_pct": st.column_config.NumberColumn("P&L %", format="%+.2f"),
                 "r_multiple": st.column_config.NumberColumn("R", format="%+.2f"),
                 "price": st.column_config.NumberColumn(format="$%.2f"),

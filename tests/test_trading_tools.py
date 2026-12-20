@@ -258,6 +258,9 @@ class RiskTests(TempDb):
         self.assertEqual((atr.shares, atr.stop_source, atr.stop_used), (50, "ATR", 52.0))
         self.assertEqual(risk.position_size("long", 50.0, None, None, self.cfg).shares, 0)
         self.assertEqual(risk.position_size("long", 50.0, 49.99, None, self.cfg).shares, 200)  # capped at the account
+        self.assertIn("to an ATR stop at 52.00", atr.note)
+        self.assertIn("to a suggested stop", risk.position_size("short", 50.0, 51.0, None, self.cfg,
+                                                                stop_label="suggested").note)
 
     def test_exposure_warns_on_limits_one_direction_and_correlation(self):
         trades = pd.DataFrame({"ticker": ["AAA", "BBB", "CCC"], "side": ["long"] * 3, "entry": [10.0] * 3,

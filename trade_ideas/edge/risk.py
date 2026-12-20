@@ -75,9 +75,11 @@ def risk_room(open_risk: float, cfg: dict[str, Any] | None = None) -> float:
 
 
 def position_size(side: str, entry: float, stop: float | None, atr_pct: float | None,
-                  cfg: dict[str, Any] | None = None, open_risk: float | None = None) -> Size:
+                  cfg: dict[str, Any] | None = None, open_risk: float | None = None, *,
+                  stop_label: str = "post") -> Size:
     """Shares for one trade. With `open_risk` (the $ already at risk in open trades), the trade's budget is
-    cut to fit under the portfolio cap."""
+    cut to fit under the portfolio cap. `stop_label` names a given stop in the note (``post`` by default;
+    ``suggested`` for one this app proposed)."""
     cfg = cfg or settings.risk()
     budget = float(cfg["account_size"]) * float(cfg["risk_per_trade_pct"]) / 100
     capped = False
@@ -97,7 +99,9 @@ def position_size(side: str, entry: float, stop: float | None, atr_pct: float | 
     # Never more than the whole account in one position.
     shares = min(shares, int(float(cfg["account_size"]) // entry)) if entry > 0 else 0
     value = shares * entry
-    note = f"{shares} shares (${value:,.0f}) risks ${shares * per_share:,.0f} to a {source} stop at {stop:,.2f}"
+    label = stop_label if source == "post" else source
+    article = "an" if label[:1].lower() in "aeiou" else "a"
+    note = f"{shares} shares (${value:,.0f}) risks ${shares * per_share:,.0f} to {article} {label} stop at {stop:,.2f}"
     if capped:
         cap_pct = float(cfg.get("max_portfolio_risk_pct", 6.0))
         note += (f", cut to fit the {cap_pct:g}% portfolio risk cap (${budget:,.0f} of room left)" if budget > 0 else
