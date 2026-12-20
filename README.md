@@ -28,9 +28,9 @@ questions about what you're looking at.
 | 🧭 | **Combined ideas** | One ranked list from X and Stocktwits, with entry, stop, target, evidence and safety flags |
 | ⭐ | **For you** | Recent posts you'd probably like, learned from your own likes. It never likes anything for you |
 | 📺 | **YouTube for you** | New market videos from your subscriptions, ranked by your likes, with summaries and channel agreement |
-| 🎯 | **Setups** | Is the price still at the entry? Reward:risk, earnings soon, position size, take or pass |
+| 🎯 | **Setups** | Is the price still at the entry? Reward:risk, odds of target before stop, earnings, lock-up or index change inside the hold, position size, take or pass |
 | 🏆 | **Author scorecard** | Whose calls actually beat SPY: follow, fade or mute |
-| 🧪 | **Signal lab** | Which signals predict returns, plus a strategy backtest with no hindsight |
+| 🧪 | **Signal lab** | Which signals predict returns, a strategy backtest with no hindsight, and which tickers are unusually busy (is the crowd early or late?) |
 | 🧩 | **Confluence** | Tickers where several independent authors, or all three sources, agree |
 | 📒 | **Trade journal** | Your real trades with order-flow context, a pre-trade checklist and results checked against 5-minute bars |
 | 🔗 | **Schwab** (read-only) | Free daily gamma levels from the option chain, and your fills imported into the journal |
@@ -285,7 +285,7 @@ flowchart LR
 | **Detail is only a bar** | A post must give an entry, stop, target or thesis to count. More detail doesn't rank it higher |
 | **Evidence** | The author's average past return vs SPY. Few calls are pulled toward the average, and one huge move is capped |
 | **Safety flags** | Penny stock, thin volume, earnings within 14 days, the move already happened, possible hype. Flagged ideas sink and never alert |
-| **Market regime** | SPY trend and VIX level from the last close. A long in a down trend, or a short in an up trend, is flagged *Against market* |
+| **Market regime** | SPY trend, VIX level and the 10-year yield from the last close, as one state: calm, choppy or stressed. A long in a down trend, or a short in an up trend, is flagged *Against market*. The Market brief shows how your calls did in each state and mutes longs (or shorts) that have lost money in today's state |
 | **Variety** | At most 2 ideas per author |
 | **Honest scoring** | Entry at the first 5-minute bar after the post, slippage both ways, returns vs SPY |
 
@@ -313,7 +313,7 @@ every page and by the pipeline.
 | | Author scorecard | Whose calls actually worked (Follow / Fade) |
 | | Signal lab | Which signals predict returns; strategy backtest |
 | | Confluence | Tickers where several people, or all three sources, agree or disagree |
-| | Journal | Paper trades, exposure, decisions in hindsight |
+| | Journal | Paper trades, exposure, decisions in hindsight, your edge versus the app's top picks |
 | | Trade journal | Real trades with order-flow context, checklist, notes, results; Schwab import and gamma levels |
 | | Track record | Do the top-ranked ideas beat a random idea? |
 

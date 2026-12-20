@@ -358,6 +358,70 @@ def load_bars(path: Path, symbols=None, since: str | None = None) -> pd.DataFram
         )
 
 
+# ------------------------------------------------------------------ long daily history (market look-alikes)
+
+_LONG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS price_bars_long (
+    symbol   TEXT NOT NULL,
+    bar_date TEXT NOT NULL,
+    close    REAL NOT NULL,
+    PRIMARY KEY (symbol, bar_date)
+);
+CREATE TABLE IF NOT EXISTS price_bars_long_fetches (
+    symbol     TEXT PRIMARY KEY,
+    fetched_at REAL NOT NULL,
+    status     TEXT NOT NULL,
+    error      TEXT
+);
+"""
+
+
+def refresh_long(path: Path, symbol: str, *, max_age_days: float = 7.0, fetch: Callable[..., Any] = fetch_bars,
+                 now: float | None = None) -> dict[str, Any]:
+    """Download a symbol's whole daily history (Yahoo range "max") into its own table, at most once every
+    `max_age_days`. Kept apart from ``price_bars`` so the usual one-year cache and everything reading it stay
+    as they are. Never raises: ``{"fetched": bool, "error": str | None}``."""
+    now = time.time() if now is None else now
+    symbol = symbol.strip().upper()
+    with closing(medallion.connect(path)) as db:
+        db.executescript(_LONG_SCHEMA)
+        row = db.execute("SELECT fetched_at, status FROM price_bars_long_fetches WHERE symbol=?", (symbol,)).fetchone()
+    if row and row[1] == "ok" and now - float(row[0]) < max_age_days * 86400:
+        return {"fetched": False, "error": None}
+    try:
+        bars, _price = fetch(symbol, "max", float(settings.edge().get("request_timeout_s", 8.0)) * 3)
+        bars = drop_unfinished(bars, now)
+    except Exception as error:  # noqa: BLE001 - never raise into the page
+        with closing(medallion.connect(path)) as db:
+            db.execute("INSERT OR REPLACE INTO price_bars_long_fetches VALUES (?,?,?,?)", (symbol, now, "error", str(error)))
+            db.commit()
+        return {"fetched": False, "error": str(error)}
+    with closing(medallion.connect(path)) as db:
+        db.execute("DELETE FROM price_bars_long WHERE symbol=?", (symbol,))
+        db.executemany("INSERT OR REPLACE INTO price_bars_long VALUES (?,?,?)",
+                       [(symbol, str(r.bar_date), float(r.close)) for r in bars.itertuples(index=False)])
+        db.execute("INSERT OR REPLACE INTO price_bars_long_fetches VALUES (?,?,?,?)", (symbol, now, "ok", None))
+        db.commit()
+    return {"fetched": True, "error": None}
+
+
+def load_long(path: Path, symbol: str) -> pd.DataFrame:
+    """The longest daily close history saved for `symbol`: the long table where present, joined with the
+    newer closes of the usual cache (so it runs up to the latest refresh)."""
+    symbol = symbol.strip().upper()
+    with closing(medallion.connect(path)) as db:
+        db.executescript(_LONG_SCHEMA)
+        ensure_schema(db)
+        long = pd.read_sql_query("SELECT bar_date, close FROM price_bars_long WHERE symbol=? ORDER BY bar_date", db,
+                                 params=(symbol,))
+        recent = pd.read_sql_query("SELECT bar_date, close FROM price_bars WHERE symbol=? ORDER BY bar_date", db,
+                                   params=(symbol,))
+    if long.empty:
+        return recent
+    newer = recent[recent["bar_date"] > long["bar_date"].iloc[-1]]
+    return pd.concat([long, newer], ignore_index=True)
+
+
 def quotes(path: Path, symbols) -> dict[str, dict[str, Any]]:
     """Latest known price per symbol: the last downloaded quote, else the last cached close."""
     wanted = normalize_symbols(symbols)

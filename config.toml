@@ -120,6 +120,7 @@ cluster_days = 5                # repeat calls by one author on one ticker/direc
 recent_fraction = 0.4           # share of an author's latest calls that must also be profitable to earn Follow
 plan_fill_bars = 3              # a trade plan must fill within this many daily bars or it is "not triggered"
 plan_hold_bars = 10             # a filled plan still unresolved after this many bars is closed at that close
+odds_min_similar = 20           # Setups "target first" odds: past plans needed before the match is loosened
 intraday_interval = "5m"        # intraday bars used for honest entries and the first days of a plan (Yahoo keeps 60 days)
 intraday_stale_minutes = 30     # cached intraday bars younger than this are not re-downloaded
 slippage_bps = 10               # cost charged on each side of a paper trade (0.10%)
@@ -145,6 +146,20 @@ momentum_days = 20              # the stock's move over this many sessions befor
 momentum_strong_pct = 5.0       # a move beyond this % is "strongly" with or against
 stock_vol_low_pct = 2.0         # 14-day ATR below this % of price = a quiet stock
 stock_vol_high_pct = 4.0        # ATR above this % = a wild one
+# Unusual attention (trade_ideas/edge/attention.py): Signal lab's attention tab and its "crowd early or late" signal
+attention_days = 5              # mentions over this many days ...
+attention_baseline_days = 30    # ... against the usual rate over this many days before them
+attention_ratio = 3.0           # this many times the usual rate = unusual attention
+attention_min_mentions = 3      # ... with at least this many mentions
+attention_late_atr = 1.5        # the price already moved this many ATRs the crowd's way = the crowd is late
+# Building or fading on Stocktwits (trade_ideas/stocktwits/attention_trends.py), checked from the attention tab
+trend_symbols = 8               # tickers checked per click (2 Stocktwits calls each, ~5 s per call)
+trend_budget_s = 90
+trend_recent_days = 5           # chatter: Stocktwits' daily message-volume score over these days ...
+trend_base_days = 20            # ... against the days before them ...
+trend_min_points = 10.0         # ... this many points (0-100) up = building, down = fading
+trend_watch_days = 5            # watchers: now against the oldest saved count at least this many days back ...
+trend_watch_pct = 1.0           # ... this % up = building, down = fading
 
 # Safety filters: flagged ideas are pushed down the ranking, never sent as alerts.
 [safety]
@@ -157,6 +172,41 @@ earnings_backfill_per_run = 30  # at most this many past days fetched per pipeli
 hype_window_days = 3            # mention burst window for the coordinated-hype check
 hype_new_author_days = 14       # an author first seen this recently counts as "new"
 hype_min_authors = 3
+
+# Catalysts besides earnings shown on Setups ("catalysts in hold"): estimated IPO lock-up expiries (pricing date
+# from Nasdaq's free IPO calendar + lockup_days) and S&P 500 adds/removals (Wikipedia's change list). No sign-up.
+[catalysts]
+enabled = true
+lockup_days = 180               # most IPO lock-ups end this many days after pricing (the day shown is an estimate)
+ipo_refresh_days = 7            # refetch a recent IPO month after this many days
+index_refresh_hours = 24        # refetch the S&P 500 change list after this many hours
+ipo_history_days = 365          # IPO base template: fetch this many days of priced IPOs (with offer prices)
+
+# Fractal price tools (trade_ideas/edge/fractal.py, trade_ideas/edge/ipo_base.py), from cached daily bars:
+# past look-alikes and measured-move targets on Setups, the Hurst exponent in Signal lab, the IPO base template
+# on Setups and the market look-alike on Market brief. Signal lab tests the look-alike, base-breakout and Hurst
+# calls; none of them is added to an idea's evidence score.
+[fractal]
+window = 20                     # look-alikes: the last this-many closes form the shape that is matched
+horizons = [5, 10, 20]          # ... and what each match did this many sessions later
+matches = 10                    # ... how many matches (no two from one ticker within a window of each other)
+stride = 2                      # ... past windows start every this-many sessions (1 = every session; slower)
+agree_share = 0.7               # Signal lab: "look-alikes agree" when at least this share moved the call's way
+hurst_window = 100              # Hurst exponent over this many sessions (about 0.5 for a random walk)
+hurst_trending = 0.55           # at or above: moves tend to keep going (trade breakouts)
+hurst_reverting = 0.45          # at or below: moves tend to snap back (trade fades)
+base_min_bars = 10              # measured move: a base lasts at least this many sessions ...
+base_max_bars = 40              # ... and at most this many
+base_tightness = 0.7            # ... and spans no more than this × ATR × √(its length) from high to low
+breakout_window = 5             # ... and ended at most this many sessions ago
+ipo_recent_days = 120           # IPO base template for IPOs priced within this many days
+ipo_horizons = [10, 20]         # ... compared with past IPOs this many sessions after the same stage
+ipo_compare_max = 60            # ... the newest this-many saved IPOs get their prices refreshed with Setups
+market_symbol = "SPY"           # Market brief look-alike: this index against its own history
+market_window = 60              # ... its last this-many sessions form the shape
+market_matches = 5              # ... best matches shown
+market_horizons = [20, 60]      # ... and what followed them
+long_history_days = 7           # ... its full history is downloaded again at most this often
 
 # Market regime: the index trend and volatility on the day before each call. Calls are tagged
 # "with" / "against" the market and by volatility, and Signal lab tests whether that predicts returns;
@@ -172,6 +222,11 @@ vix_calm = 15.0                 # VIX below this = calm
 vix_stressed = 25.0             # VIX above this = stressed
 vix_avg_days = 20               # VIX spike: compare the close with its average over this many sessions
 vix_spike_pct = 20.0            # VIX this % or more above that average = "spike" (Signal lab)
+rates = "TNX"                   # 10-year Treasury yield (Yahoo ^TNX); "" turns the rates check off
+rates_days = 20                 # rates "jump": the yield moved this many sessions ago ...
+rates_move_bp = 30.0            # ... by at least this many basis points, either way
+mute_min_calls = 20             # Market brief mutes longs (or shorts) in today's state only with this many past calls
+mute_min_se = 1.0               # ... whose average return is at least this many standard errors below zero
 hard_filter = false             # true: alerts also skip ideas flagged "against market"
 
 # Gemini chats on Combined ideas are saved and readable at Combined > Chat history.
@@ -309,7 +364,17 @@ watchlist = ""                  # Stocktwits watchlist name; "" = your first wat
 watchlist_pages = 2             # 50 watchlist messages per page
 trending_limit = 25             # trending symbols fetched
 sentiment_symbols = 15          # Stocktwits sentiment looked up for this many of the busiest names
-stocktwits_budget_s = 90        # stop calling Stocktwits after this long (its rate limit is ~1 call / 5 s)
+stocktwits_budget_s = 200       # stop calling Stocktwits after this long (its rate limit is ~1 call / 5 s)
+why_symbols = 8                 # "why it's trending": read the top posts of this many trending names ...
+why_fetch = 20                  # ... fetching this many of their most-engaged posts ...
+why_posts = 8                   # ... and sending Gemini at most this many with real text (most-liked first)
+theme_days = 60                 # theme groups: candidates whose daily returns over this many sessions ...
+theme_min_corr = 0.6            # ... average at least this correlation are grouped, one summary per group
+max_themes = 4
+mood_symbols = 10               # mood change: Stocktwits' daily mood history for this many of the busiest names ...
+mood_days = 5                   # ... how far the mood moved over this many sessions ...
+mood_min_move = 8               # ... a move of at least this many points (0-100 scale) ...
+mood_min_price_pct = 2.0        # ... against a 5-day price move of at least this % says momentum or contrarian
 watchlist_symbols = 10          # candidates: the most-discussed watchlist names ...
 trending_symbols = 10           # ... the top trending names ...
 local_symbols = 8               # ... and the names your own sources called most
@@ -357,6 +422,7 @@ account_size = 25000            # paper account size in $
 risk_per_trade_pct = 1.0        # % of the account lost if the stop is hit
 atr_stop_multiple = 1.5         # stop distance used when a post gives no stop
 max_open_positions = 8
+max_portfolio_risk_pct = 6.0    # most of the account at risk to stops across open trades; new sizes shrink to fit
 correlation_threshold = 0.7     # 60-day return correlation above this counts as the same bet
 correlation_top_n = 10          # "moves with" notes compare this many top ideas with each other
 

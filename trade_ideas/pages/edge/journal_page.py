@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
 
 from datetime import date, timedelta
@@ -12,6 +13,7 @@ from trade_ideas.core import market_data
 from trade_ideas.edge import risk
 from trade_ideas.core import settings
 from trade_ideas.edge import setups
+from trade_ideas.edge import your_edge
 from trade_ideas.pages.edge import _common
 
 RISK = settings.risk()
@@ -44,23 +46,36 @@ def main() -> None:
     quotes = market_data.quotes(path, symbols)
     evaluated = edge_store.evaluate_journal(entries, bars, quotes, _calendar(path, entries, "created_at"))
 
-    summary = risk.exposure(entries, bars)
+    benchmark = str(settings.edge().get("benchmark") or "SPY").upper()
+    summary = risk.exposure(entries, bars if bars.empty or (bars["symbol"] == benchmark).any()
+                            else pd.concat([bars, market_data.load_bars(path, [benchmark])], ignore_index=True))
     if summary["open"]:
-        e1, e2, e3, e4 = st.columns(4)
+        e1, e2, e3, e4, e5 = st.columns(5)
         e1.metric("Open + watching", summary["open"], help=f"Limit: {RISK['max_open_positions']} ([risk] max_open_positions)")
         e2.metric("Long / short", f"{summary['long']} / {summary['short']}")
         e3.metric("$ at risk to stops", f"${summary['risk_dollars']:,.0f}",
-                  help=f"Sized at {RISK['risk_per_trade_pct']:g}% of ${RISK['account_size']:,.0f} per trade.")
-        e4.metric("Correlated pairs", len(summary["pairs"]),
-                  help=f"60-day return correlation ≥ {RISK['correlation_threshold']:g}: effectively the same bet.")
+                  help=f"Trades marked open only ({summary['in_position']}): the shares saved with each, else sized at "
+                       f"{RISK['risk_per_trade_pct']:g}% of ${RISK['account_size']:,.0f}. A trade with no stop counts at "
+                       f"a {RISK['atr_stop_multiple']:g} ATR stop. Watching entries aren't money at risk.")
+        cap = float(RISK.get("max_portfolio_risk_pct", 6.0))
+        e3.caption(f"Cap {cap:g}% of the account: ${risk.risk_room(summary['risk_dollars']):,.0f} of room left.")
+        e4.metric("Separate bets", summary["bets"],
+                  help=f"Tickers whose 60-day returns correlate ≥ {RISK['correlation_threshold']:g} count as one bet "
+                       f"({len(summary['pairs'])} correlated pairs).")
+        e5.metric("Beta-weighted net", "—" if summary["beta_net_pct"] is None else f"{summary['beta_net_pct']:+.0f}%",
+                  help=f"Long minus short, each position weighted by its 60-day beta to {benchmark}, as % of the "
+                       "account. +100% moves like owning the account's value in the index.")
         for warning in summary["warnings"]:
             st.warning(warning)
 
     alerts = evaluated[evaluated["alert"].notna()] if not evaluated.empty else evaluated
-    if not alerts.empty:
+    shorts = _short_warnings(entries, bars)
+    if not alerts.empty or shorts:
         st.subheader("🔔 Needs attention")
         for row in alerts.itertuples(index=False):
             st.warning(f"**{row.ticker}** {row.side} (entry {row.entry:g}): {row.alert}")
+        for ticker, entry, note in shorts:
+            st.error(f"**{ticker}** short (entry {entry:g}): {note}")
 
     if evaluated.empty:
         st.info("Nothing journaled yet. Add a setup from the Setups page, or use the form below.")
@@ -75,14 +90,16 @@ def main() -> None:
             m3.metric("Avg R", f"{closed['r_multiple'].dropna().mean():+.2f}" if closed["r_multiple"].notna().any() else "n/a")
         st.dataframe(
             _common.with_author_links(
-                view[["id", "status", "outcome", "ticker", "side", "entry", "target", "stop", "price", "pnl_pct",
-                      "r_multiple", "earnings", "source", "author", "created_at", "notes", "url"]]
+                view[["id", "status", "outcome", "ticker", "side", "shares", "entry", "target", "stop", "price",
+                      "pnl_pct", "r_multiple", "earnings", "source", "author", "created_at", "notes", "url"]]
             ),
             hide_index=True,
             width="stretch",
             column_config={
                 "author": _common.AUTHOR_LINK,
                 "url": _common.POST_LINK,
+                "shares": st.column_config.NumberColumn(
+                    "shares", format="%d", help="Shares you hold, set below. Blank: risk is sized from the stop."),
                 "pnl_pct": st.column_config.NumberColumn("P&L %", format="%+.2f"),
                 "r_multiple": st.column_config.NumberColumn("R", format="%+.2f"),
                 "price": st.column_config.NumberColumn(format="$%.2f"),
@@ -95,17 +112,21 @@ def main() -> None:
         labels = [f"#{r.id} {r.ticker} {r.side} ({r.status})" for r in evaluated.itertuples(index=False)]
         pick = st.selectbox("Entry", labels, key="journal_pick")
         row = evaluated.iloc[labels.index(pick)]
-        c1, c2, _ = st.columns([2, 2, 3])
+        c1, c2, c3, _ = st.columns([2, 2, 2, 1])
         status = c1.selectbox("Status", ["watching", "open", "closed"],
                               index=["watching", "open", "closed"].index(row["status"]), key="journal_status")
         exit_price = c2.number_input("Exit price (when closing)", min_value=0.0, value=0.0, key="journal_exit")
+        held = row.get("shares")
+        shares = c3.number_input("Shares held", min_value=0, step=1, key=f"journal_shares_{int(row['id'])}",
+                                 value=0 if held is None or pd.isna(held) else int(held),
+                                 help="Sets this trade's $ at risk and beta weight. 0 = size it from the stop.")
         notes = st.text_area("Notes", value=row["notes"] or "", key=f"journal_notes_{int(row['id'])}",
                              placeholder="Your own thoughts on this trade")
         b1, b2, _ = st.columns([1, 1, 4])
         if b1.button("Save", key="journal_save"):
             edge_store.update_trade(
                 path, int(row["id"]), status=status, notes=notes,
-                exit_price=exit_price if status == "closed" and exit_price > 0 else None,
+                exit_price=exit_price if status == "closed" and exit_price > 0 else None, shares=int(shares),
             )
             st.rerun()
         if b2.button("Delete", key="journal_delete"):
@@ -113,6 +134,7 @@ def main() -> None:
             st.rerun()
 
     _decisions_section(path)
+    _edge_section(path)
 
     with st.expander("➕ Add a trade manually"):
         a, b, c = st.columns(3)
@@ -163,6 +185,81 @@ def _decisions_section(path) -> None:
                                                          "unknown = calendar not saved for those dates. "
                                                          "A result that came from a report says little about the call.")},
     )
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _edge(db_path: str, version: tuple, journal_version: tuple) -> dict:
+    del version, journal_version
+    from pathlib import Path
+
+    return your_edge.compare(Path(db_path))
+
+
+def _journal_version(path) -> tuple:
+    entries, decided = edge_store.journal(path), risk.decisions(path)
+    return (len(entries), tuple(entries["status"]) if not entries.empty else (), len(decided))
+
+
+def _edge_section(path) -> None:
+    """🆚 Your edge versus the app's: the trades you took against the app's top-3 ideas, scored alike."""
+    st.subheader("🆚 Your edge versus the app's")
+    try:
+        result = _edge(str(path), _common.bars_version(path), _journal_version(path))
+    except Exception as error:  # noqa: BLE001 - a comparison must never break the page
+        st.caption(f"Couldn't compare yet ({error}).")
+        return
+    horizon, table = result["horizon"], result["table"]
+    if table.empty:
+        st.caption("Mark a trade **open** (or Take one on Setups) and this compares the trades you take with the "
+                   "ideas the app ranked 1 to 3 over the same period.")
+        return
+    word = "excess vs SPY" if result["key"] == "avg_excess_pct" else "return"
+    yours, top = table.set_index("group").loc[your_edge.GROUPS[0]], table.set_index("group").loc[your_edge.GROUPS[1]]
+    c1, c2, c3 = st.columns(3)
+    c1.metric(f"Your trades ({horizon}d {word})", "—" if pd.isna(yours[result["key"]]) else f"{yours[result['key']]:+.2f}%",
+              help=f"{int(yours['scored'])} of {int(yours['ideas'])} trades have a full {horizon}-day window.")
+    c2.metric(f"App's top 3 ({horizon}d {word})", "—" if pd.isna(top[result["key"]]) else f"{top[result['key']]:+.2f}%",
+              help=f"{int(top['scored'])} of {int(top['ideas'])} top-3 ideas since your first trade.")
+    c3.metric("Your edge per trade", "—" if result["edge"] is None else f"{result['edge']:+.2f} pp",
+              help="Your average minus the app's top 3. Positive: your own choices add money.")
+    if result["edge"] is not None:
+        few = min(int(yours["scored"]), int(top["scored"])) < 10
+        verdict = (f"Your trades beat the app's top 3 by {result['edge']:+.2f} pp per trade"
+                   if result["edge"] > 0 else f"The app's top 3 beat your trades by {-result['edge']:.2f} pp per trade")
+        st.markdown(verdict + (f". Inside the top 3, the ones you took did {result['filter']:+.2f} pp against the ones "
+                               "you skipped" if result["filter"] is not None else "") + "."
+                    + (" Fewer than 10 on one side, so this is still mostly luck." if few else ""))
+    st.dataframe(table.assign(hit_rate=table["hit_rate"].astype(float) * 100), hide_index=True, width="stretch",
+                 column_config={
+                     "ideas": st.column_config.NumberColumn("trades / ideas"),
+                     "scored": st.column_config.NumberColumn(f"scored ({horizon}d)"),
+                     "hit_rate": st.column_config.ProgressColumn("hit rate", min_value=0.0, max_value=100.0, format="%.0f%%"),
+                     "avg_excess_pct": st.column_config.NumberColumn(f"avg excess {horizon}d", format="%+.2f%%"),
+                     "avg_return_pct": st.column_config.NumberColumn(f"avg return {horizon}d", format="%+.2f%%"),
+                     "se_pct": st.column_config.NumberColumn("std error", format="%.2f"),
+                 })
+    st.caption(f"Scored like the Track record: the first price you could have traded after logging a trade (or after "
+               f"the app first ranked an idea), slippage both ways, the return {horizon} trading days later. Your own "
+               f"picks are trades the app didn't rank in its top 3 in the {your_edge.MATCH_DAYS} days before you logged "
+               "them. Watching entries don't count.")
+
+
+def _short_warnings(entries: pd.DataFrame, bars: pd.DataFrame) -> list[tuple[str, float, str]]:
+    """Open or watching shorts that fight a strong uptrend or have no stop: (ticker, entry, warning)."""
+    if entries.empty:
+        return []
+    live = entries[(entries["status"] != "closed") & (entries["side"] == "short")]
+    out = []
+    for row in live.itertuples(index=False):
+        symbol_bars = bars[bars["symbol"] == row.ticker] if not bars.empty else bars
+        try:  # sized without the portfolio cap: this trade's own risk is already part of the open risk
+            check = hold_risk.short_check("short", float(row.entry), None if pd.isna(row.stop) else float(row.stop),
+                                          symbol_bars, held_shares=getattr(row, "shares", None))
+        except Exception:  # noqa: BLE001 - a warning must never break the page
+            continue
+        if check is not None and check.warn:
+            out.append((row.ticker, float(row.entry), check.note))
+    return out
 
 
 def _calendar(path, frame, column: str):

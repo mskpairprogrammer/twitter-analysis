@@ -180,6 +180,107 @@ class AlertGateTests(TempDb):
         self.assertIn("TWO", sent[0])
 
 
+class AlertGateThinRecordTests(TempDb):
+    """Second review: one lucky call, or a losing record in a losing feed, doesn't pass the gate."""
+
+    def seed(self, authors):
+        with contextlib.closing(medallion.connect(self.path)) as db:
+            db.execute("INSERT INTO combined_ranking_jobs (job_id,created_at,model,x_count,st_count,status) "
+                       "VALUES ('j','2026-12-08T15:00:00+00:00','m',3,0,'completed')")
+            db.executemany(
+                "INSERT INTO combined_ranking_items (job_id,rank,source,message_id,ticker,direction,entry,target,stop,"
+                "author,rationale) VALUES ('j',?,'x',?,?,'long','100','110','95',?, 'r')",
+                [(i + 1, str(i + 1), symbol, f"@{author}") for i, (symbol, author) in enumerate(authors)],
+            )
+            db.commit()
+        for symbol, _ in authors:
+            self.add_bars(bars([(99, 100, 98, 99)] * 25, start="2026-11-03").assign(symbol=symbol))
+
+    def alerted(self, ev) -> list[str]:
+        sent = []
+        with patch.object(safety, "hype_tickers", return_value={}):
+            alerts.send(self.path, ev=ev, channels={"t": lambda title, body: sent.append(body) or True})
+        return sent
+
+    def test_one_lucky_call_no_longer_beats_the_average(self):
+        self.seed([("LUCK", "lucky"), ("PRO", "pro")])
+        k, mean = 20, 0.5
+        lucky = ((1 * 6.0 + k * mean) / (1 + k), 1, 6.0)   # +0.76: above the average on one call
+        pro = ((30 * 1.5 + k * mean) / (30 + k), 30, 1.5)
+        sent = self.alerted(evidence.Evidence(global_mean=mean, authors={("x", "lucky"): lucky, ("x", "pro"): pro}))
+        self.assertEqual(len(sent), 1)
+        self.assertIn("PRO", sent[0])
+        self.assertNotIn("LUCK", sent[0])
+
+    def test_beating_a_negative_average_is_not_a_positive_record(self):
+        self.seed([("LOSS", "loser")])
+        k, mean = 20, -1.0
+        loser = ((30 * -0.4 + k * mean) / (30 + k), 30, -0.4)  # -0.64: better than the feed, still losing
+        self.assertGreater(loser[0], mean)
+        self.assertEqual(self.alerted(evidence.Evidence(global_mean=mean, authors={("x", "loser"): loser})), [])
+
+
+class AlertRetryTests(TempDb):
+    """Second review: an alert nobody received is not recorded as sent."""
+
+    def test_a_failed_delivery_is_tried_again_next_run(self):
+        with contextlib.closing(medallion.connect(self.path)) as db:
+            db.execute("INSERT INTO combined_ranking_jobs (job_id,created_at,model,x_count,st_count,status) "
+                       "VALUES ('j','2026-12-08T15:00:00+00:00','m',1,0,'completed')")
+            db.execute("INSERT INTO combined_ranking_items (job_id,rank,source,message_id,ticker,direction,entry,"
+                       "target,stop,author,rationale) VALUES ('j',1,'x','1','GOOD','long','100','110','95','@pro','r')")
+            db.commit()
+        self.add_bars(bars([(99, 100, 98, 99)] * 25, start="2026-11-03").assign(symbol="GOOD"))
+        ev = evidence.Evidence(authors={("x", "pro"): (1.0, 30, 1.2)}, verdicts={("x", "pro"): "Follow"})
+
+        def broken(title, body):
+            raise OSError("no toast here")
+
+        with patch.object(safety, "hype_tickers", return_value={}):
+            failed = alerts.send(self.path, ev=ev, channels={"toast": broken, "email": lambda t, b: False})
+            delivered = alerts.send(self.path, ev=ev, channels={"toast": lambda t, b: True})
+        self.assertEqual(failed, [])
+        self.assertEqual(len(delivered), 1)
+        self.assertEqual(alerts.recent(self.path)["channels"].tolist(), ["toast"])
+
+    def test_a_failed_confluence_alert_is_tried_again(self):
+        def dossier(path, *, days, as_of):
+            return pd.DataFrame([{"ticker": "MU", "consensus": "Bullish", "sources_agree": 3, "x_net": 4,
+                                  "st_net": 2, "yt_net": 2, "authors": 8}])
+
+        now = datetime(2026, 12, 12, 15, tzinfo=timezone.utc)
+        failed = alerts.send_confluence(self.path, channels={"t": lambda t, b: False}, now=now, dossier=dossier)
+        sent = alerts.send_confluence(self.path, channels={"t": lambda t, b: True}, now=now, dossier=dossier)
+        self.assertEqual((failed, len(sent)), ([], 1))
+
+
+class ReplayStartTests(unittest.TestCase):
+    """Second review: a journaled plan or a decision is replayed from the first bar after it was logged."""
+
+    def test_the_start_day_follows_the_new_york_session(self):
+        self.assertEqual(setups.replay_start("2026-12-08T13:00:00+00:00"), "2026-12-08")  # 8:00 NY, before the open
+        self.assertEqual(setups.replay_start("2026-12-08T18:00:00+00:00"), "2026-12-09")  # 13:00 NY, mid-session
+        self.assertEqual(setups.replay_start("2026-12-09T02:00:00+00:00"), "2026-12-09")  # 21:00 NY on the 8th
+        self.assertEqual(setups.replay_start("2026-12-12T15:00:00+00:00"), "2026-12-13")  # Saturday
+        self.assertEqual(setups.replay_start("2026-12-08"), "2026-12-08")  # a bare date: from that day
+
+    def test_a_stop_hit_before_the_trade_was_logged_does_not_count(self):
+        # Day 1 dips to 94 in the morning; the trade (entry 100, stop 95) is journaled that afternoon.
+        # Day 1's bar touches both, but its dip came first: the replay starts on day 2, which fills at 100.
+        day_bars = bars([(100, 101, 94, 100), (100, 103, 99, 102), (102, 104, 101, 103)])
+        entries = pd.DataFrame([{"id": 1, "created_at": "2026-12-07T19:00:00+00:00", "source": "manual",
+                                 "author": None, "ticker": "AAA", "side": "long", "entry": 100.0, "target": 120.0,
+                                 "stop": 95.0, "url": None, "thesis": None, "status": "open", "notes": None,
+                                 "closed_at": None, "exit_price": None}])
+        out = edge_store.evaluate_journal(entries, day_bars, {"AAA": {"price": 103.0}})
+        self.assertEqual(out["outcome"].iloc[0], "Open")
+        from trade_ideas.edge import risk
+
+        decided = pd.DataFrame([{"decision": "take", "ticker": "AAA", "side": "long", "entry": 100.0,
+                                 "target": 120.0, "stop": 95.0, "created_at": "2026-12-07T19:00:00+00:00"}])
+        self.assertEqual(risk.review_decisions(decided, day_bars)["outcome"].iloc[0], "Open")
+
+
 class FreshCallTests(unittest.TestCase):
     """Fix 6: an optional filter scores authors only on calls seen soon after posting."""
 

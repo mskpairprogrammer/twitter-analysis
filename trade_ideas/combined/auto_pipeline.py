@@ -297,9 +297,9 @@ def run_prices(path: Path, first: str, last: str) -> str:
     """Daily bars for every candidate idea, 5-minute bars for recent tracked ideas, and earnings dates."""
     edge = settings.edge()
     pool = int(edge["candidate_pool"])
-    market = settings.regime()
-    symbols: set[str] = {str(edge["benchmark"]).upper(), "SPY", "QQQ",
-                         str(market["index"]).upper(), str(market["volatility"]).upper()}
+    from trade_ideas.edge import regime  # index, VIX and 10-year yield for the market state
+
+    symbols: set[str] = {str(edge["benchmark"]).upper(), "SPY", "QQQ", *regime.symbols()}
     for source in ("x", "stocktwits"):
         for idea in stocktwits_rankings.top_ideas(path, source=source, limit=pool, start_date=first, end_date=last):
             if (symbol := setups.normalize_symbol(idea.get("ticker"))):
@@ -312,11 +312,16 @@ def run_prices(path: Path, first: str, last: str) -> str:
     intraday = market_data.refresh_intraday(path, sorted((tracked & symbols) | {"SPY"} | set(journal.get("ticker", []))))
     calendar = earnings.refresh(path, days=hold_risk.earnings_window_days())
     past = backfill_earnings(path)
+    from trade_ideas.core import catalysts  # lock-up expiries and S&P 500 changes for the Setups page
+
+    others = catalysts.refresh(path, days=hold_risk.hold_calendar_days())
     failed = len(daily["failed"]) + len(intraday["failed"])
     detail = (f"{daily['fetched']} daily + {intraday['fetched']} intraday downloads, "
               f"{daily['skipped']} up to date, {calendar['fetched']} earnings days")
     if past["fetched"] or past["failed"]:
         detail += f", {past['fetched']} past earnings days ({past['missing']} still to fetch)"
+    if others["fetched"] or others["failed"]:
+        detail += f", {others['fetched']} catalyst lists" + (f" ({len(others['failed'])} failed)" if others["failed"] else "")
     if failed:
         detail += f", {failed} failed"
     if daily["fetched"] == 0 and daily["failed"] and len(daily["failed"]) >= len(symbols | tracked):

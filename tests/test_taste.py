@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pandas as pd
 
 from trade_ideas.combined import auto_pipeline
 from trade_ideas.taste import images
@@ -354,6 +355,27 @@ class TrainingTests(TempDb):
             self.assertNotIn("\\$MU weekly chart breakout", shown(reopened))
             self.assertIn("\\$AAA weekly chart breakout", shown(reopened))
 
+    def test_for_you_cards_show_the_crowd_mood_from_the_latest_brief(self):
+        import os
+        from streamlit.testing.v1 import AppTest
+        from trade_ideas.combined import market_brief
+
+        self.taste_world()
+        taste.train(self.path)
+        an_hour_ago = (NOW - datetime.now(timezone.utc)).total_seconds() / 86400 + 1 / 24
+        self.add_st(3002, "chartguy", "$MU weekly chart breakout", an_hour_ago, symbols=["MU"])
+        mood = {"score": 60, "days": 5, "change": 20, "vs_price": "contrarian", "read": "x", "bullish_pct": 70}
+        market_brief.make(self.path, gather_fn=lambda _p: {"notes": [], "candidates": [{"symbol": "MU", "mood": mood}]},
+                          ask=lambda m, s: market_brief.Brief(backdrop="b", ideas=[]))
+        root = Path(__file__).resolve().parents[1]
+        with patch.dict(os.environ, {"DB_PATH": str(self.path)}):
+            app = AppTest.from_file(str(root / "app.py"), default_timeout=60).run()
+            app.switch_page("trade_ideas/pages/combined/taste_page.py").run()
+            self.assertFalse(app.exception, app.exception)
+            captions = [c.value for c in app.caption]
+            self.assertTrue(any("Crowd mood on Stocktwits (Market brief" in c and "MU 60 ↑20 in 5d ⚖️ against the price move" in c
+                                for c in captions), captions)
+
     def test_for_you_good_picks_and_hidden_tabs_can_undo(self):
         import os
         from streamlit.testing.v1 import AppTest
@@ -392,6 +414,24 @@ class TrainingTests(TempDb):
             self.assertIn("weekly chart breakout", hidden["text"])
             app.button(key=f"taste_undo_dismiss_stocktwits_{hidden['post_id']}").click().run()
             self.assertIn("Hidden (0)", app.tabs[2].label)
+
+    def test_for_you_shows_last_months_best_authors(self):
+        import os
+        from streamlit.testing.v1 import AppTest
+        from trade_ideas.edge import leaders
+
+        board = pd.DataFrame([{"source": "x", "author": "ace", "author_key": "ace", "calls": 4, "hit_rate": 0.75,
+                               "avg_return_pct": 3.1, "best_ticker": "MU", "best_pct": 9.0, "verdict": "Follow",
+                               "basis": "excess vs benchmark"}], columns=leaders.COLUMNS)
+        root = Path(__file__).resolve().parents[1]
+        with patch.dict(os.environ, {"DB_PATH": str(self.path)}), patch.object(leaders, "board", return_value=board):
+            app = AppTest.from_file(str(root / "app.py"), default_timeout=60).run()
+            app.switch_page("trade_ideas/pages/combined/taste_page.py").run()
+            self.assertFalse(app.exception, app.exception)
+            self.assertIn("🏅 Best authors over the last 30 days", [e.label for e in app.expander])
+            table = next(d.value for d in app.dataframe if "best_ticker" in d.value.columns)
+            self.assertEqual(table.iloc[0]["author"], "https://x.com/ace")
+            self.assertEqual(table.iloc[0]["verdict"], "✅ Follow")
 
     def test_embeddings_are_cached_and_used(self):
         self.taste_world()
