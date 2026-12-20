@@ -276,8 +276,12 @@ def beta_net_pct(live: pd.DataFrame, beta: dict[str, float], cfg: dict[str, Any]
 
 
 def checklist(row: Any, *, regime: dict[str, float | None] | None = None, flags: str = "",
-              author_verdict: str | None = None, min_rr: float | None = None) -> list[tuple[str, bool | None]]:
-    """``[(check, passed)]``; ``None`` means unknown. `row` needs direction/entry/target/stop/price."""
+              author_verdict: str | None = None, min_rr: float | None = None,
+              uptrend: list[str] | None = None) -> list[tuple[str, bool | None]]:
+    """``[(check, passed)]``; ``None`` means unknown. `row` needs direction/entry/target/stop/price.
+
+    For a short, `uptrend` (``hold_risk.uptrend_reasons`` of the stock's bars; None = not checked) adds
+    "Not shorting into a strong uptrend"."""
     min_rr = float(settings.edge()["min_rr"] if min_rr is None else min_rr)
     plan = setups.evaluate(getattr(row, "direction", None), getattr(row, "entry", None),
                            getattr(row, "target", None), getattr(row, "stop", None), getattr(row, "price", None),
@@ -285,7 +289,7 @@ def checklist(row: Any, *, regime: dict[str, float | None] | None = None, flags:
     trend = None
     if regime and regime.get("dist_sma50_pct") is not None and plan.side:
         trend = (regime["dist_sma50_pct"] > 0) == (plan.side == "long")
-    return [
+    checks = [
         ("Entry, stop and target are all stated", bool(plan.entry_px and plan.stop_px and plan.target_px)),
         (f"Reward:risk at least {min_rr:g}", None if plan.rr is None else plan.rr >= min_rr),
         ("Price is at or before the entry (not chasing)", None if plan.state == "No price" else plan.state in ("At entry", "Waiting")),
@@ -294,6 +298,9 @@ def checklist(row: Any, *, regime: dict[str, float | None] | None = None, flags:
         ("No safety flags (earnings, liquidity, hype, stale)", not flags),
         ("Author's record is not 'Fade'", None if author_verdict in (None, "Insufficient data") else author_verdict != "Fade"),
     ]
+    if plan.side == "short":
+        checks.append(("Not shorting into a strong uptrend", None if uptrend is None else not uptrend))
+    return checks
 
 
 def log_decision(path: Path, *, decision: str, ticker: str, side: str, entry: float, target: float | None,

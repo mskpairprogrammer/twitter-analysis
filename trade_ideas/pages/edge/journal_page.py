@@ -68,10 +68,13 @@ def main() -> None:
             st.warning(warning)
 
     alerts = evaluated[evaluated["alert"].notna()] if not evaluated.empty else evaluated
-    if not alerts.empty:
+    shorts = _short_warnings(entries, bars)
+    if not alerts.empty or shorts:
         st.subheader("🔔 Needs attention")
         for row in alerts.itertuples(index=False):
             st.warning(f"**{row.ticker}** {row.side} (entry {row.entry:g}): {row.alert}")
+        for ticker, entry, note in shorts:
+            st.error(f"**{ticker}** short (entry {entry:g}): {note}")
 
     if evaluated.empty:
         st.info("Nothing journaled yet. Add a setup from the Setups page, or use the form below.")
@@ -180,6 +183,24 @@ def _decisions_section(path) -> None:
                                                          "unknown = calendar not saved for those dates. "
                                                          "A result that came from a report says little about the call.")},
     )
+
+
+def _short_warnings(entries: pd.DataFrame, bars: pd.DataFrame) -> list[tuple[str, float, str]]:
+    """Open or watching shorts that fight a strong uptrend or have no stop: (ticker, entry, warning)."""
+    if entries.empty:
+        return []
+    live = entries[(entries["status"] != "closed") & (entries["side"] == "short")]
+    out = []
+    for row in live.itertuples(index=False):
+        symbol_bars = bars[bars["symbol"] == row.ticker] if not bars.empty else bars
+        try:  # sized without the portfolio cap: this trade's own risk is already part of the open risk
+            check = hold_risk.short_check("short", float(row.entry), None if pd.isna(row.stop) else float(row.stop),
+                                          symbol_bars, held_shares=getattr(row, "shares", None))
+        except Exception:  # noqa: BLE001 - a warning must never break the page
+            continue
+        if check is not None and check.warn:
+            out.append((row.ticker, float(row.entry), check.note))
+    return out
 
 
 def _calendar(path, frame, column: str):
