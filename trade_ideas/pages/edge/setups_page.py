@@ -13,6 +13,7 @@ from trade_ideas.core import earnings
 from trade_ideas.edge import edge_store
 from trade_ideas.edge import evidence
 from trade_ideas.edge import hold_risk
+from trade_ideas.edge import odds
 from trade_ideas.edge import regime
 from trade_ideas.core import market_data
 from trade_ideas.edge import risk
@@ -97,6 +98,13 @@ def main() -> None:
                                         stop_label=label).shares if plan.side and plan.entry_px else None)
     frame["shares"] = sizes
     frame["short_risk"] = [c.note if c is not None and c.warn else "" for c in shorts]
+    past = _odds_history(str(path), _common.bars_version(path))
+    chances = [odds.estimate(past, setups.evaluate(r.direction, r.entry, r.target, r.stop, None).side,
+                             None if pd.isna(r.rr) else float(r.rr), None if pd.isna(r.stop_atr) else float(r.stop_atr))
+               for r in frame.itertuples(index=False)]
+    frame["target_first"] = [None if o.target is None else round(o.target * 100, 0) for o in chances]
+    frame["exp_r"] = [o.expected_r for o in chances]
+    frame["odds_note"] = [o.note() for o in chances]
     upcoming = _catalysts(path, frame)
     frame["catalysts"] = [catalysts.note(upcoming.get(s or "")) for s in frame["symbol"]]
     frame["moves_with"] = _moves_with(path, frame)
@@ -133,7 +141,7 @@ def main() -> None:
     shown = view[
         ["rank", "source", "ticker", "direction", "state", "evidence", "safety_flags", "short_risk", "catalysts", "moves_with",
          "price", "entry",
-         "target", "stop", "rr", "shares", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
+         "target", "stop", "rr", "target_first", "exp_r", "shares", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
          "iv_rv", "iv_rank", "flags", "score", "author", "url"]
     ]
     st.caption(f"Showing {len(shown)} of {len(frame)}.")
@@ -146,6 +154,16 @@ def main() -> None:
             "url": _common.POST_LINK,
             "price": st.column_config.NumberColumn(format="$%.2f"),
             "rr": st.column_config.NumberColumn("R:R", format="%.2f"),
+            "target_first": st.column_config.NumberColumn(
+                "target first", format="%.0f%%",
+                help="How often similar past plans (same side, reward:risk and stop distance in ATRs, loosened until "
+                     f"there are {odds.config()['min_similar']}) reached the target before the stop. Needs a target "
+                     "and a stop. The take/pass panel says which plans were used."),
+            "exp_r": st.column_config.NumberColumn(
+                "exp. R", format="%+.2f",
+                help="Expected result per trade in R (multiples of the risk to the stop), before costs: the chance of "
+                     "the target times this idea's R:R, plus the chance of the stop and of a time-out times what "
+                     "those really paid in similar past plans."),
             "dist_entry_pct": st.column_config.NumberColumn("vs entry %", format="%+.2f%%"),
             "progress_pct": st.column_config.NumberColumn("to target %", format="%.0f%%"),
             "stop_atr": st.column_config.NumberColumn("stop (ATRs)", format="%.2f"),
@@ -183,6 +201,12 @@ def main() -> None:
         },
     )
 
+    held_up = odds.check(past)
+    if held_up:
+        st.caption(f"**Target-first odds, checked:** on the newest {held_up['plans']} past plans, each estimated from "
+                   f"plans that had ended before it was posted, the odds said {held_up['predicted']:.0%} would reach the "
+                   f"target first and {held_up['actual']:.0%} did; expected {held_up['expected_r']:+.2f}R per trade, "
+                   f"actual {held_up['actual_r']:+.2f}R.")
     st.subheader("Decide: take or pass")
     trackable = view[view["state"] != "Bad levels"].reset_index(drop=True)
     labels = [f"#{int(r.rank)} {r.ticker} · {r.direction} · {r.state}" for r in trackable.itertuples(index=False)]
@@ -209,6 +233,12 @@ def main() -> None:
         for name, ok in checks:
             st.markdown(f"{'✅' if ok else '⬜ unknown —' if ok is None else '❌'} {name}")
     with right:
+        if row["target_first"] is not None and not pd.isna(row["target_first"]):
+            st.metric("Target before stop", f"{row['target_first']:.0f}%", delta=f"{row['exp_r']:+.2f}R expected",
+                      delta_color="normal", help=row["odds_note"])
+            st.caption(row["odds_note"] + " Before costs.")
+        else:
+            st.caption("No odds: the idea needs both a target and a stop, and past plans to compare with.")
         st.metric("Position size", f"{size.shares:,} shares", help=size.note)
         st.caption(size.note)
         if short is not None and short.warn:
@@ -238,6 +268,23 @@ def main() -> None:
                 f"Took {row['symbol']} {parsed.side} @ {parsed.entry_px:g} ({size.shares} shares) — it's in the Journal."
                 if decision == "take" else f"Logged a pass on {row['symbol']}. The Journal will show if passing was right."
             )
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _odds_history(db_path: str, version: tuple) -> pd.DataFrame:
+    """Past plans with a target and a stop that filled and ended (see edge/odds.py), from cached prices."""
+    del version
+    from trade_ideas.edge import scorecard
+
+    path = Path(db_path)
+    try:
+        plans = scorecard.collect_plans(path)
+        if plans.empty:
+            return odds.history(plans, plans, plans)
+        bars = market_data.load_bars(path, sorted(plans["ticker"].unique()))
+        return odds.history(plans, scorecard.plan_outcomes(plans, bars), bars)
+    except Exception:  # noqa: BLE001 - odds must never break the page
+        return odds.history(pd.DataFrame(), pd.DataFrame(), pd.DataFrame())
 
 
 @st.cache_data(ttl=300, show_spinner=False)

@@ -288,6 +288,7 @@ def edge() -> dict[str, Any]:
         "recent_fraction": 0.4,
         "plan_fill_bars": 3,
         "plan_hold_bars": 10,
+        "odds_min_similar": 20,
         "intraday_interval": "5m",
         "intraday_stale_minutes": 30,
         "slippage_bps": 10,

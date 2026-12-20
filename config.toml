@@ -120,6 +120,7 @@ cluster_days = 5                # repeat calls by one author on one ticker/direc
 recent_fraction = 0.4           # share of an author's latest calls that must also be profitable to earn Follow
 plan_fill_bars = 3              # a trade plan must fill within this many daily bars or it is "not triggered"
 plan_hold_bars = 10             # a filled plan still unresolved after this many bars is closed at that close
+odds_min_similar = 20           # Setups "target first" odds: past plans needed before the match is loosened
 intraday_interval = "5m"        # intraday bars used for honest entries and the first days of a plan (Yahoo keeps 60 days)
 intraday_stale_minutes = 30     # cached intraday bars younger than this are not re-downloaded
 slippage_bps = 10               # cost charged on each side of a paper trade (0.10%)
