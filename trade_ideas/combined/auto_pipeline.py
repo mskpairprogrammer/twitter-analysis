@@ -36,6 +36,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from trade_ideas.combined import alerts
+from trade_ideas.combined import health
 from trade_ideas.youtube import yt_client
 from trade_ideas.youtube import yt_rerank
 from trade_ideas.taste import taste_rerank
@@ -738,6 +739,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         write_status(result)
         _log(f"Pipeline run finished ({'ok' if result['ok'] else 'with errors'})")
+        try:  # tell you what broke or recovered since the last run
+            health.check_and_notify(settings.database_path(), result, log=_log)
+        except Exception as error:  # noqa: BLE001 - a notification problem must never fail the run
+            _log(f"Health check failed: {type(error).__name__}: {error}")
         return 0 if result["ok"] else 1
     finally:
         lock.__exit__(None, None, None)

@@ -401,6 +401,21 @@ def risk() -> dict[str, Any]:
     return _with_defaults("risk", RISK_DEFAULTS)
 
 
+HEALTH_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "remind_hours": 24,
+    "notify_recovered": True,
+    "x_likes_stale_days": 3,
+    "youtube_stale_hours": 24,
+    "x_scrape_zero_runs": 3,
+}
+
+
+def health() -> dict[str, Any]:
+    """Problem notifications after pipeline runs (`[health]` in config.toml)."""
+    return _with_defaults("health", HEALTH_DEFAULTS)
+
+
 def alerts() -> dict[str, Any]:
     """When and how strong-setup alerts are sent."""
     return _with_defaults("alerts", ALERT_DEFAULTS)
