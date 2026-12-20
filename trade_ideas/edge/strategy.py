@@ -86,6 +86,45 @@ def prior_record(frame: pd.DataFrame, column: str, *, k: float, cap: float) -> p
     return out
 
 
+AUTHOR_RECORD_EDGE_PCT = 0.25  # shrunk record beyond +/- this % counts as winning / losing
+AUTHOR_RECORD_MIN_CALLS = 3
+
+
+def trading_calendar(bars: pd.DataFrame, benchmark: str | None = None) -> list[str]:
+    """Sessions from the benchmark's bars, else every day any symbol traded."""
+    if bars.empty:
+        return []
+    benchmark = (benchmark or str(settings.edge().get("benchmark") or "SPY")).upper()
+    calendar = sorted(bars.loc[bars["symbol"] == benchmark, "bar_date"].astype(str).unique())
+    return calendar or sorted(bars["bar_date"].astype(str).unique())
+
+
+def add_author_record(frame: pd.DataFrame, calendar: list[str], *, horizon: int | None = None,
+                      basis: str = "excess") -> pd.DataFrame:
+    """Tag each call with the author's record at the time: ``author_record`` (bucket) and ``author_prior``.
+
+    Only the author's calls whose `horizon`-day exit came before this call's entry count, shrunk toward
+    zero as in the strategy backtest, so the tag never uses an outcome that wasn't known yet."""
+    cfg = settings.edge()
+    horizon = int(cfg["scorecard_horizon"] if horizon is None else horizon)
+    out = frame.copy()
+    if out.empty:
+        return out.assign(author_record=pd.Series(dtype=object), author_prior=pd.Series(dtype=float))
+    column, _label = scorecard.pick_basis(out, horizon, basis)
+    if column not in out:
+        return out.assign(author_record="fewer than 3 closed calls", author_prior=np.nan)
+    timed = prior_record(timing(out, calendar, horizon), column, k=float(cfg["shrinkage_calls"]),
+                         cap=float(cfg["return_cap_pct"]))
+    calls, prior = timed["prior_calls"].to_numpy(), timed["prior_score"].to_numpy(dtype=float)
+    enough = calls >= AUTHOR_RECORD_MIN_CALLS
+    edge = AUTHOR_RECORD_EDGE_PCT
+    out["author_record"] = np.where(~enough, f"fewer than {AUTHOR_RECORD_MIN_CALLS} closed calls",
+                                    np.where(prior > edge, "winning record",
+                                             np.where(prior < -edge, "losing record", "about flat")))
+    out["author_prior"] = np.where(enough, prior, np.nan)
+    return out
+
+
 def candidates(frame: pd.DataFrame, rule: Rule, calendar: list[str]) -> pd.DataFrame:
     """Calls the rule would consider, with timing, P&L column `pnl_pct` and the point-in-time author record."""
     cfg = settings.edge()
@@ -209,9 +248,7 @@ def backtest(frame: pd.DataFrame, bars: pd.DataFrame, rule: Rule) -> dict[str, A
     stats, periods (a row per period: all, older, newer, with the benchmark's return), basis label."""
     cfg = settings.edge()
     benchmark = str(cfg.get("benchmark") or "SPY").upper()
-    calendar = sorted(bars.loc[bars["symbol"] == benchmark, "bar_date"].astype(str).unique()) if not bars.empty else []
-    if not calendar and not bars.empty:  # no benchmark history: fall back to every day any symbol traded
-        calendar = sorted(bars["bar_date"].astype(str).unique())
+    calendar = trading_calendar(bars, benchmark)
     _column, label = scorecard.pick_basis(frame, rule.horizon, rule.basis)
     picks = candidates(frame, rule, calendar)
     result = simulate(picks, rule, calendar)

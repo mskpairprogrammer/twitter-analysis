@@ -54,7 +54,8 @@ class Evidence:
 
 # Features measured in the Signal lab but never added to an idea's evidence score: the author's own
 # record already depends on the source, so adding a source effect on top counts the same thing twice.
-NOT_STACKED = {"source"}
+# The author's record so far is the same record again, measured at each call.
+NOT_STACKED = {"source", "author_record"}
 
 
 def walk_forward(outcomes: pd.DataFrame, column: str, *, oos_fraction: float, min_calls: int, k: float,
