@@ -152,6 +152,14 @@ attention_baseline_days = 30    # ... against the usual rate over this many days
 attention_ratio = 3.0           # this many times the usual rate = unusual attention
 attention_min_mentions = 3      # ... with at least this many mentions
 attention_late_atr = 1.5        # the price already moved this many ATRs the crowd's way = the crowd is late
+# Building or fading on Stocktwits (trade_ideas/stocktwits/attention_trends.py), checked from the attention tab
+trend_symbols = 8               # tickers checked per click (2 Stocktwits calls each, ~5 s per call)
+trend_budget_s = 90
+trend_recent_days = 5           # chatter: Stocktwits' daily message-volume score over these days ...
+trend_base_days = 20            # ... against the days before them ...
+trend_min_points = 10.0         # ... this many points (0-100) up = building, down = fading
+trend_watch_days = 5            # watchers: now against the oldest saved count at least this many days back ...
+trend_watch_pct = 1.0           # ... this % up = building, down = fading
 
 # Safety filters: flagged ideas are pushed down the ranking, never sent as alerts.
 [safety]

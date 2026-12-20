@@ -75,7 +75,9 @@ def main() -> None:
 
     signals, backtest, crowd = st.tabs(["📊 Signals", "📈 Strategy backtest", "👀 Unusual attention"])
     with crowd:
-        attention_tab(_attention_now(str(path), version, pd.Timestamp.now().date().isoformat()), featured)
+        now = _attention_now(str(path), version, pd.Timestamp.now().date().isoformat())
+        attention_tab(now, featured)
+        stocktwits_trends_section(path, now)
     with signals:
         signals_tab(featured, horizons)
     with backtest:
@@ -278,6 +280,66 @@ def attention_tab(now: pd.DataFrame, featured: pd.DataFrame) -> None:
         "move_atr": st.column_config.NumberColumn("moved (ATRs)", format="%+.1f"),
         "timing": st.column_config.TextColumn("crowd", help="early / late / against the move: see above."),
     })
+
+
+TREND_ICONS = {"building": "📈 building", "fading": "📉 fading", "steady": "➖ steady", "mixed": "↕️ mixed",
+               "new": "🆕 first count", "unknown": "…"}
+
+
+def trend_targets(now: pd.DataFrame, limit: int) -> list[str]:
+    """Tickers worth a Stocktwits check: unusual ones first, then the busiest."""
+    if now is None or now.empty:
+        return []
+    unusual = now[~now["timing"].isin(["usual attention"])]["ticker"].tolist()
+    busiest = now.sort_values("mentions", ascending=False)["ticker"].tolist()
+    return list(dict.fromkeys(str(t).upper() for t in [*unusual, *busiest] if t))[:limit]
+
+
+def stocktwits_trends_section(path: Path, now: pd.DataFrame) -> None:
+    """Is attention on these tickers building or fading across all of Stocktwits (watchers and chatter)?"""
+    from trade_ideas.stocktwits import attention_trends
+    from trade_ideas.ui import bg_ui
+
+    c = attention_trends.config()
+    st.markdown("#### 📡 Building or fading on Stocktwits")
+    targets = trend_targets(now, int(c["trend_symbols"]))
+    head, slot = st.columns([4, 1], vertical_alignment="bottom")
+    head.caption(
+        f"Across all of Stocktwits, not just your feeds. **Chatter** is Stocktwits' daily message-volume score (0-100) "
+        f"over the last {c['trend_recent_days']} closed days against the {c['trend_base_days']} before; "
+        f"{c['trend_min_points']:g} points either way is building or fading. **Watchers** is how many people watch the "
+        f"ticker against the oldest saved count at least {c['trend_watch_days']} days back (from earlier checks and "
+        f"the trending lists saved with each Market brief); {c['trend_watch_pct']:g}% either way counts.")
+    if slot.button("📡 Check Stocktwits", key="siglab_trends", width="stretch", disabled=not targets
+                   or bg_ui.running(path, "attention_trends"),
+                   help=f"Reads watchers and message volume for {', '.join(targets) or 'the busiest tickers'} "
+                        f"(2 calls each, about {len(targets) * 10} seconds)."):
+        bg_ui.start(path, "attention_trends", {"symbols": targets})
+    bg_ui.show(path, "attention_trends", "Checking attention on Stocktwits…")
+    table = attention_trends.trends(path, targets or None)
+    if table.empty:
+        st.info("Not checked yet. Click **📡 Check Stocktwits** to read watchers and message volume for "
+                + (", ".join(targets) if targets else "the busiest tickers") + ".")
+        return
+    timing = dict(zip(now["ticker"].astype(str).str.upper(), now["timing"])) if not now.empty else {}
+    lines = []
+    for r in table.itertuples(index=False):
+        bits = [f"chatter {TREND_ICONS[r.chatter]}" + (f" ({r.chatter_before:g} → {r.chatter_now:g})"
+                                                      if r.chatter_now is not None and not pd.isna(r.chatter_now) else "")]
+        if r.watchers is not None and not pd.isna(r.watchers):
+            bits.append(f"watchers {TREND_ICONS[r.watching]}" + (f" ({r.watchers_pct:+.1f}% since {r.watchers_since})"
+                                                               if r.watchers_pct is not None and not pd.isna(r.watchers_pct)
+                                                               else f" ({int(r.watchers):,})"))
+        crowd = timing.get(r.symbol)
+        tail = f" · your feeds: {crowd}" if crowd and crowd != "usual attention" else ""
+        lines.append(f"- **{r.symbol}** {TREND_ICONS[r.attention]}: " + ", ".join(bits) + tail)
+    st.markdown("\n".join(lines))
+    from trade_ideas.core import analytics
+
+    checked = pd.to_datetime(table["checked_at"], utc=True).max().tz_convert(analytics._zone(settings.display_timezone()))
+    st.caption(f"Last checked {checked.strftime('%b %d %I:%M %p')}. Building attention while your "
+               "feeds are early can mean the crowd is still arriving; fading attention after a late move often marks "
+               "the end of it. This is context, not a tested signal: there's no saved history to test it on yet.")
 
 
 MIN_TRUSTED_TRADES = 30
