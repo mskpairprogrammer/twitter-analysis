@@ -8,10 +8,13 @@ Each brief is built in two steps and saved, so the Market brief page always has 
    bars (1-day and 5-day change, distance from the 50-day average and the 52-week high), and upcoming
    earnings. The market backdrop adds SPY, QQQ, the YouTube channel agreement panel and the market
    regime (calm / choppy / stressed, with any side that has lost money in that state muted). For the top
-   `why_symbols` trending names it also reads their most-engaged Stocktwits posts right now.
+   `why_symbols` trending names it also reads their most-engaged Stocktwits posts right now, and it puts
+   candidates whose daily moves have tracked each other over the last `theme_days` sessions into theme
+   groups (average correlation of daily returns at least `theme_min_corr`).
 2. **Write**: Gemini turns that snapshot into a short backdrop and a handful of ideas (stance, the signal
    behind it, what argues against it, and a plan with a trigger and a stop), using only the numbers given,
-   plus one line per trending name on why people are talking about it, from those posts only. The posts
+   plus one line per trending name on why people are talking about it, from those posts only, and a name
+   and one shared summary for each theme group. The posts
    themselves are not saved with the brief (only how many were read), since they can hold anything.
 
 If Stocktwits can't be reached (sign-in expired, rate limit), the brief is still written from your stored
@@ -69,7 +72,8 @@ action and gamma, and which way YouTube channels agree on markets. Use walls as 
 and the 10-year yield) and `muted`: sides (long or short) whose past calls lost money in this state. When a
 side is muted, don't give it high confidence; prefer the other stance, `watch` or `avoid`, and say why.
 `trending_posts` has, for some trending symbols, their most-engaged Stocktwits posts right now (`text`,
-`likes`).
+`likes`). `themes` lists groups of candidate symbols whose daily moves have tracked each other lately
+(`corr`: average correlation of daily returns; `chg_5d_pct`: the group's average 5-day move).
 
 Write:
 - `backdrop`: 2-3 sentences on the market (index trend, risk mood, this week's key events from the data).
@@ -91,6 +95,10 @@ Write:
   "valuation worries after the run", "short squeeze talk"). Say what the posters say, not whether it's true.
   When the posts give no reason (jokes, tickers only), write "no clear reason in the posts". Never repeat
   names, addresses or other details about private people, insults or links.
+- `theme_notes`: one entry per group in `themes`, in the same order: `tickers` exactly as given for that
+  group, `name`: 2 to 4 words for what ties them together (for example "AI infrastructure", "regional
+  banks", "crypto miners"; "moving together" when nothing in the data says why), and `summary`: one
+  sentence on what the group is doing as a whole, from the numbers and posts given.
 Use only the data given; don't invent news, prices or levels. Plain language, no hype, no disclaimers."""
 
 
@@ -109,10 +117,17 @@ class TrendingWhy(BaseModel):
     why: str
 
 
+class ThemeNote(BaseModel):
+    tickers: list[str] = Field(default_factory=list)
+    name: str
+    summary: str
+
+
 class Brief(BaseModel):
     backdrop: str
     ideas: list[Idea] = Field(default_factory=list)
     trending_why: list[TrendingWhy] = Field(default_factory=list)  # older briefs have none
+    theme_notes: list[ThemeNote] = Field(default_factory=list)  # older briefs have none
 
 
 def ensure_schema(db) -> None:
@@ -254,6 +269,57 @@ def price_action(path: Path, symbols: list[str]) -> dict[str, dict[str, float | 
     return out
 
 
+def themes(bars: pd.DataFrame, symbols: list[str], *, as_of: str, days: int, min_corr: float,
+           max_groups: int, max_size: int = 6) -> list[dict[str, Any]]:
+    """Groups of symbols whose daily returns tracked each other over the last `days` sessions up to `as_of`.
+
+    Average-linkage clustering: two groups join while the average correlation between their members is at
+    least `min_corr`. Only groups of two or more come back, the most tightly linked first, each with its
+    average pairwise correlation and average 5-day move. Uses closes on or before `as_of` only."""
+    if bars is None or bars.empty or len(symbols) < 2:
+        return []
+    frame = bars[(bars["symbol"].isin(symbols)) & (bars["bar_date"].astype(str) <= as_of)]
+    closes = frame.pivot_table(index="bar_date", columns="symbol", values="close", aggfunc="last").sort_index()
+    returns = closes.tail(int(days) + 1).pct_change(fill_method=None).iloc[1:]
+    need = max(int(days * 2 / 3), 10)
+    returns = returns.loc[:, returns.notna().sum() >= need]
+    if returns.shape[1] < 2:
+        return []
+    corr = returns.corr(min_periods=need)
+    names = [s for s in symbols if s in corr.columns]
+    groups: list[list[str]] = [[s] for s in names]
+
+    def link(a: list[str], b: list[str]) -> float:
+        values = [corr.at[x, y] for x in a for y in b]
+        values = [v for v in values if pd.notna(v)]
+        return sum(values) / len(values) if len(values) == len(a) * len(b) else float("nan")
+
+    while True:
+        best, pair = min_corr, None
+        for i in range(len(groups)):
+            for j in range(i + 1, len(groups)):
+                if len(groups[i]) + len(groups[j]) > max_size:
+                    continue
+                value = link(groups[i], groups[j])
+                if pd.notna(value) and value >= best:
+                    best, pair = value, (i, j)
+        if pair is None:
+            break
+        i, j = pair
+        groups[i] = groups[i] + groups[j]
+        del groups[j]
+    out = []
+    for group in groups:
+        if len(group) < 2:
+            continue
+        pairs = [corr.at[x, y] for n, x in enumerate(group) for y in group[n + 1:]]
+        five = [float(closes[s].dropna().iloc[-1] / closes[s].dropna().iloc[-6] - 1) * 100
+                for s in group if closes[s].dropna().size >= 6]
+        out.append({"tickers": group, "corr": round(float(sum(pairs) / len(pairs)), 2),
+                    "chg_5d_pct": round(sum(five) / len(five), 1) if five else None})
+    return sorted(out, key=lambda g: -g["corr"])[: int(max_groups)]
+
+
 def regime_view(path: Path, today: str | None = None) -> dict[str, Any]:
     """Today's market state and how past calls did in each state (see ``edge.regime``).
 
@@ -353,6 +419,15 @@ def gather(path: Path, *, now: datetime | None = None, stocktwits: Callable[...,
             "earnings": upcoming.get(quoted),
             "gamma": levels.get(quoted),
         })
+    groups: list[dict[str, Any]] = []
+    try:
+        quoted_as = dict(zip(priced, candidates))
+        found = themes(market_data.load_bars(path, priced), priced, as_of=today.isoformat(),
+                       days=int(cfg["theme_days"]), min_corr=float(cfg["theme_min_corr"]),
+                       max_groups=int(cfg["max_themes"]))
+        groups = [{**g, "tickers": [quoted_as[t] for t in g["tickers"]]} for g in found]
+    except Exception as error:  # noqa: BLE001 - themes are context; the brief still works without them
+        notes.append(f"Theme groups unavailable ({error}).")
     market_regime: dict[str, Any] | None = None
     try:
         market_regime = regime_snapshot(regime_view(path, today.isoformat()))
@@ -371,6 +446,7 @@ def gather(path: Path, *, now: datetime | None = None, stocktwits: Callable[...,
         "watchlist": st.get("watchlist"), "watchlist_messages": st.get("watchlist_messages", 0),
         "trending": st["trending"], "mentions": st["mentions"][:20],
         "trending_posts": st.get("trending_posts") or {},
+        "themes": groups,
         "backdrop": {"prices": {s: prices.get(s) for s in BACKDROP},
                      "gamma": {s: levels[s] for s in BACKDROP if s in levels},
                      "your_calls": {m: calls.get(m, {}) for m in ("SPX", "NDX")},
@@ -417,7 +493,8 @@ def model_name() -> str:
 
 
 def checked(brief: Brief, snapshot: dict[str, Any]) -> Brief:
-    """Keep only the why-lines for symbols whose posts were actually read (one each, first wins)."""
+    """Keep only the why-lines for symbols whose posts were actually read (one each, first wins), and one theme
+    note per theme group in the snapshot (notes for groups that weren't computed are dropped)."""
     read = set((snapshot or {}).get("trending_posts") or {})
     seen: set[str] = set()
     kept = []
@@ -426,7 +503,14 @@ def checked(brief: Brief, snapshot: dict[str, Any]) -> Brief:
         if symbol in read and symbol not in seen and line.why.strip():
             seen.add(symbol)
             kept.append(TrendingWhy(symbol=symbol, why=" ".join(line.why.split())))
-    return brief.model_copy(update={"trending_why": kept})
+    # One note per computed theme group, matched by its tickers; a group the model skipped gets a plain name.
+    notes = {frozenset(str(t).upper().lstrip("$") for t in n.tickers): n for n in brief.theme_notes}
+    themed = []
+    for group in (snapshot or {}).get("themes") or []:
+        note = notes.get(frozenset(group["tickers"]))
+        themed.append(ThemeNote(tickers=list(group["tickers"]), name=" ".join(note.name.split()) if note else "Moving together",
+                                summary=" ".join(note.summary.split()) if note else ""))
+    return brief.model_copy(update={"trending_why": kept, "theme_notes": themed})
 
 
 def saved(snapshot: dict[str, Any]) -> dict[str, Any]:

@@ -122,6 +122,7 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(snap["backdrop"]["market_regime"]["muted"], {})
         self.assertEqual(snap["notes"], [])
         self.assertEqual(list(snap["trending_posts"]), ["ORCL"])
+        self.assertEqual(snap["themes"], [])  # no cached bars: no groups
 
     def test_gather_without_stocktwits_still_uses_your_data(self):
         def down(_cfg, _local):
@@ -182,6 +183,61 @@ class BriefTests(unittest.TestCase):
             self.assertTrue(any("Stocktwits unavailable" in w.value for w in at.warning))
             self.assertTrue(any("No reasons for this brief" in c.value for c in at.caption))
 
+    def test_themes_group_names_that_move_together_using_only_past_closes(self):
+        import numpy as np
+
+        days = pd.bdate_range("2026-09-01", periods=80).strftime("%Y-%m-%d").tolist()
+        rng = np.random.default_rng(7)
+        common, other = rng.normal(0, 0.02, 80), rng.normal(0, 0.02, 80)
+        series = {"NVDA": common + rng.normal(0, 0.004, 80), "AVGO": common + rng.normal(0, 0.004, 80),
+                  "MU": common + rng.normal(0, 0.004, 80), "XOM": other, "RH": rng.normal(0, 0.02, 80)}
+        rows = []
+        for symbol, moves in series.items():
+            close = 100 * np.cumprod(1 + moves)
+            rows += [{"symbol": symbol, "bar_date": d, "close": c} for d, c in zip(days, close)]
+        bars = pd.DataFrame(rows)
+        found = market_brief.themes(bars, list(series), as_of=days[-1], days=60, min_corr=0.6, max_groups=4)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(sorted(found[0]["tickers"]), ["AVGO", "MU", "NVDA"])
+        self.assertGreater(found[0]["corr"], 0.8)
+        # A crash after as_of can't change the groups or the 5-day move.
+        later = pd.concat([bars, pd.DataFrame([{"symbol": "NVDA", "bar_date": "2026-12-31", "close": 1.0}])])
+        self.assertEqual(market_brief.themes(later, list(series), as_of=days[-1], days=60, min_corr=0.6, max_groups=4),
+                         found)
+        self.assertEqual(market_brief.themes(bars, ["NVDA"], as_of=days[-1], days=60, min_corr=0.6, max_groups=4), [])
+        self.assertEqual(market_brief.themes(bars, list(series), as_of=days[-1], days=60, min_corr=0.99, max_groups=4), [])
+
+    def test_theme_notes_follow_the_computed_groups(self):
+        snap = {"notes": [], "candidates": [], "themes": [{"tickers": ["NVDA", "MU"], "corr": 0.8, "chg_5d_pct": 4.0},
+                                                          {"tickers": ["XLE", "XOM"], "corr": 0.7, "chg_5d_pct": -1.0}]}
+        made = brief("MU").model_copy(update={"theme_notes": [
+            market_brief.ThemeNote(tickers=["MU", "$NVDA"], name="AI  memory", summary="Chips led the week."),
+            market_brief.ThemeNote(tickers=["TSLA", "RIVN"], name="EVs", summary="not a computed group")]})
+        saved = market_brief.make(self.path, gather_fn=lambda _p: snap, ask=lambda m, s: made, now=NOW)
+        self.assertEqual(saved["brief"]["theme_notes"], [
+            {"tickers": ["NVDA", "MU"], "name": "AI memory", "summary": "Chips led the week."},
+            {"tickers": ["XLE", "XOM"], "name": "Moving together", "summary": ""}])
+
+    def test_page_shows_theme_groups_with_one_summary(self):
+        snap = {"notes": [], "mentions": [], "trending": [{"symbol": "NVDA", "change_pct": 2.0}, {"symbol": "RH", "change_pct": -9.0}],
+                "trending_posts": {"NVDA": [{"text": "x", "likes": 1}], "RH": [{"text": "y", "likes": 1}]},
+                "themes": [{"tickers": ["NVDA", "MU"], "corr": 0.81, "chg_5d_pct": 4.2}], "candidates": []}
+        made = brief("MU").model_copy(update={
+            "trending_why": [market_brief.TrendingWhy(symbol="NVDA", why="new chip orders"),
+                             market_brief.TrendingWhy(symbol="RH", why="guidance cut")],
+            "theme_notes": [market_brief.ThemeNote(tickers=["NVDA", "MU"], name="AI chips", summary="Both up on demand.")]})
+        market_brief.make(self.path, gather_fn=lambda _p: snap, ask=lambda m, s: made)
+        page = str(ROOT / "trade_ideas" / "pages" / "combined" / "brief_page.py")
+        with patch.dict(os.environ, {"DB_PATH": str(self.path)}):
+            at = AppTest.from_file(page, default_timeout=30).run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        text = " ".join(m.value for m in at.markdown)
+        self.assertIn("**AI chips** · [NVDA](https://stocktwits.com/symbol/NVDA) +2.0% / [MU]", text)
+        self.assertIn("move together (0.81) · 5d +4.2%: Both up on demand.", text)
+        self.assertIn("Posts say: NVDA: new chip orders", text)
+        self.assertIn("-9.0% today: guidance cut", text)  # not in a group: its own line
+        self.assertNotIn("+2.0% today", text)  # NVDA is under its group, not a separate row
+
     def test_page_says_why_each_name_is_trending(self):
         snap = {"notes": [], "mentions": [], "trending": [{"symbol": "MU", "change_pct": 3.2}, {"symbol": "RH", "change_pct": -22.6}],
                 "trending_posts": {"MU": [{"text": "x", "likes": 1}], "RH": [{"text": "y", "likes": 1}]},
@@ -195,7 +251,7 @@ class BriefTests(unittest.TestCase):
             at = AppTest.from_file(page, default_timeout=30).run()
         self.assertEqual(len(at.exception), 0, at.exception)
         text = " ".join(m.value for m in at.markdown)
-        self.assertIn("Why it's trending", " ".join(h.value for h in at.subheader))
+        self.assertIn("What's trending and why", " ".join(h.value for h in at.subheader))
         self.assertIn("+3.2% today · Stocktwits 71: memory prices up, \\$200 target talk", text)
         self.assertIn("-22.6% today: guidance cut", text)
         self.assertTrue(any("Trending on Stocktwits: memory prices up" in c.value for c in at.caption))  # on MU's card
