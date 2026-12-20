@@ -201,7 +201,7 @@ def evaluate_journal(entries: pd.DataFrame, bars: pd.DataFrame, quotes: dict[str
                 group, entry.side, entry.entry,
                 None if pd.isna(entry.target) else float(entry.target),
                 None if pd.isna(entry.stop) else float(entry.stop),
-                str(entry.created_at)[:10],
+                setups.replay_start(entry.created_at),
             )
             outcome, exit_px = result.outcome, result.exit_px
         mark = exit_px if exit_px is not None else (price if outcome == "Open" else None)

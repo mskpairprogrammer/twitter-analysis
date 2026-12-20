@@ -186,7 +186,7 @@ def review_decisions(frame: pd.DataFrame, bars: pd.DataFrame, calendar: Any = No
         result = setups.replay_plan(
             by_symbol.get(row.ticker), row.side, float(row.entry),
             None if pd.isna(row.target) else float(row.target), None if pd.isna(row.stop) else float(row.stop),
-            str(row.created_at)[:10], fill_within=int(cfg["plan_fill_bars"]), hold_for=int(cfg["plan_hold_bars"]),
+            setups.replay_start(row.created_at), fill_within=int(cfg["plan_fill_bars"]), hold_for=int(cfg["plan_hold_bars"]),
         )
         outcomes.append(result.outcome)
         marks.append(calendar.crossing(row.ticker, result.fill_date, result.last_date)
