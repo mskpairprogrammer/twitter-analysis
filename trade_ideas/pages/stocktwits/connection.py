@@ -28,7 +28,9 @@ def main() -> None:
         try:
             profile = fetch_profile()
         except stocktwits_client.StocktwitsError as error:
-            st.warning(f"Saved sign-in no longer works: {error}")
+            st.warning(
+                f"Saved sign-in no longer works: {error}. Click **Connect to Stocktwits** below to sign in again."
+            )
         else:
             st.success(f"Connected as **@{profile.get('username')}**")
             columns = st.columns(2)

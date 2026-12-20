@@ -171,6 +171,13 @@ class LookalikeTests(unittest.TestCase):
                                                  (self.pool.symbol == _symbol)])
             self.assertTrue(all(b - a >= self.pool.window for a, b in zip(positions, positions[1:])))
 
+    def test_the_vix_and_the_yield_are_never_look_alikes(self):
+        noise = ar_series(0.2, n=120, seed=3)
+        bars = pd.concat([bars_of("AAA", noise), bars_of("VIX", noise), bars_of("TNX", noise), bars_of("SPY", noise)])
+        pool = fractal.build_pool(bars)
+        self.assertEqual(set(pool.symbol), {"AAA", "SPY"})  # the index trades; the VIX and the yield don't
+        self.assertEqual(set(fractal.build_pool(bars, exclude=set()).symbol), {"AAA", "VIX", "TNX", "SPY"})
+
     def test_calls_are_tagged_by_whether_the_look_alikes_moved_their_way(self):
         day = pd.Timestamp(self.bars[self.bars["symbol"] == "A"]["bar_date"].iloc[-1]) + pd.offsets.BDay(1)
         day = day.strftime("%Y-%m-%d")

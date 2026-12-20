@@ -43,6 +43,10 @@ def author_url(source: object, author: object) -> str | None:
     handle = str(author or "").strip().lstrip("@")
     if not handle:
         return None
+    if source == "youtube":  # a person or a channel: YouTube's search for the exact name
+        from urllib.parse import quote_plus
+
+        return f"https://www.youtube.com/results?search_query={quote_plus(chr(34) + handle + chr(34))}"
     return f"https://{'x' if source == 'x' else 'stocktwits'}.com/{handle}"
 
 

@@ -360,9 +360,22 @@ def shape(closes: np.ndarray) -> tuple[np.ndarray | None, float | None]:
     return ((logs - logs.mean()) / spread).astype(np.float32), vol
 
 
+def not_tradable() -> set[str]:
+    """Symbols cached only to read the market state (the VIX and the 10-year yield): levels, not prices anyone
+    trades, so their shapes are no look-alike for a stock. The index (SPY) is tradable and stays."""
+    try:
+        cfg = settings.regime()
+    except KeyError:
+        return set()
+    return {str(cfg.get(k) or "").strip().upper() for k in ("volatility", "rates")} - {""}
+
+
 def build_pool(bars: pd.DataFrame | None, cfg: dict[str, Any] | None = None, *, window: int | None = None,
-               horizons: tuple[int, ...] | None = None, stride: int | None = None) -> Pool:
+               horizons: tuple[int, ...] | None = None, stride: int | None = None,
+               exclude: set[str] | None = None) -> Pool:
+    """Every past window of every cached ticker but `exclude` (default: the market-state symbols, `not_tradable`)."""
     c = config(cfg)
+    skip = not_tradable() if exclude is None else {str(x).upper() for x in exclude}
     window = int(window or c["window"])
     horizons = tuple(int(h) for h in (horizons or c["horizons"]))
     stride = max(1, int(stride or c["stride"]))
@@ -374,6 +387,8 @@ def build_pool(bars: pd.DataFrame | None, cfg: dict[str, Any] | None = None, *, 
     shapes, symbols, ends, positions, vols, ready = [], [], [], [], [], []
     fwd: dict[int, list[np.ndarray]] = {h: [] for h in horizons}
     for symbol, group in bars.groupby("symbol"):
+        if str(symbol).upper() in skip:
+            continue
         frame = _series(group)
         close = frame["close"].astype(float).to_numpy()
         dates = frame["bar_date"].astype(str).to_numpy()
@@ -665,7 +680,7 @@ def market_lookalikes(closes: pd.DataFrame, cfg: dict[str, Any] | None = None) -
     frame = _series(closes.assign(symbol=c["market_symbol"]))
     if len(frame) < 2 * window + max(horizons):
         return pd.DataFrame(columns=cols)
-    pool = build_pool(frame, window=window, horizons=horizons, stride=1)
+    pool = build_pool(frame, window=window, horizons=horizons, stride=1, exclude=set())  # the index against itself
     pool = _subset(pool, pool.end_pos <= len(frame) - 1 - window)  # no stretch that overlaps today's
     found = match(pool, frame["close"].astype(float).to_numpy(), k=int(c["market_matches"]))
     if found.matches.empty:

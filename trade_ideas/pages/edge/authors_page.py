@@ -31,7 +31,7 @@ FRESH_HOURS = float(CFG.get("fresh_capture_hours") or 0)
 @st.cache_data(ttl=120, show_spinner=False)
 def _calls(db_path: str, version: tuple, fresh_hours: float | None = None) -> pd.DataFrame:
     del version
-    return scorecard.backtest_calls(Path(db_path), fresh_hours=fresh_hours)
+    return scorecard.backtest_calls(Path(db_path), fresh_hours=fresh_hours, youtube=True)
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -70,7 +70,7 @@ AUTHORS, TRACK, VIEW_KEY = "Authors", "Track record", "scorecard_view"
 def authors(path: Path) -> None:
     """Which accounts make money, shown as the Author scorecard page's **Authors** view."""
     st.markdown(
-        "**Find out which X & Stocktwits accounts actually make money — and mute the noisy ones:**\n"
+        "**Find out which X & Stocktwits accounts and YouTube voices actually make money — and mute the noisy ones:**\n"
         "1. Click **🔄 Refresh price history** (downloads all tickers in parallel in a few seconds).\n"
         "2. Check the table below — authors are ranked best-to-worst against **" + BENCHMARK + "** "
         "(**✅ Follow** = proven winners · **➖ Neutral** = mixed, sorted best → worst · **⛔ Fade** = consistent losers).\n"
@@ -81,7 +81,7 @@ def authors(path: Path) -> None:
     str_path = str(path)
     calls = _calls(str_path, version)
     if calls.empty:
-        st.info("No directional X tips or Stocktwits messages with a single ticker yet.")
+        st.info("No directional X tips, Stocktwits messages or YouTube views with a single ticker yet.")
         return
 
     counts = calls.groupby("ticker").size().sort_values(ascending=False)
@@ -125,7 +125,12 @@ def authors(path: Path) -> None:
         key="authors_min_calls",
         help=f"Minimum calls with {horizon}-day price outcomes required to rate an author (highest at {horizon}d is {max_scored}).",
     )
-    source = c3.selectbox("Source", ["All", "x", "stocktwits"], key="authors_source")
+    source = c3.selectbox(
+        "Source", ["All", "x", "stocktwits", "youtube"], key="authors_source",
+        format_func={"All": "All", "x": "X", "stocktwits": "Stocktwits", "youtube": "YouTube"}.get,
+        help="YouTube calls count under the person who gave the view when the video's summary names them "
+             "(a guest on any channel), otherwise under the channel.",
+    )
     basis_choice = c4.selectbox(
         "Return basis",
         ["excess", "raw"],
@@ -150,6 +155,8 @@ def authors(path: Path) -> None:
                    "(**fresh_capture_hours**). The last two columns show each author's record on all calls.")
     if source != "All":
         raw_card = raw_card[raw_card["source"] == source]
+    if source == "youtube":
+        _youtube_speakers(path)
 
     n_follow = int((raw_card["verdict"] == "Follow").sum())
     n_fade = int((raw_card["verdict"] == "Fade").sum())
@@ -308,6 +315,35 @@ def authors(path: Path) -> None:
         edge_store.set_tier(path, row["source"], row["author_key"], tier)
         st.success(f"{row['author']} set to {edge_store.TIER_LABELS[tier]}.")
         st.rerun()
+
+
+def _youtube_speakers(path: Path) -> None:
+    """How YouTube calls are credited, and the cheap pass that names the speakers of older summaries."""
+    from trade_ideas.ui import bg_ui
+    from trade_ideas.youtube import yt_speakers
+
+    cfg = settings.youtube()
+    st.caption(
+        "YouTube calls count under the person who gave the view when the summary names them, so a guest's "
+        "TV interviews and their own channel add up to one record. Otherwise they count under the channel. "
+        "A video needs " + str(int(CFG["scorecard_horizon"])) + " trading days before it's scored. Add other "
+        "spellings of a name under **speaker_aliases** in config.toml."
+    )
+    try:
+        waiting = len(yt_speakers.pending(path))
+    except Exception:  # noqa: BLE001 - the note must never break the page
+        waiting = 0
+    if waiting or bg_ui.running(path, "youtube_speakers"):
+        local = cfg.get("summary_engine", "gemini") == "local"
+        engine = "your local model (free)" if local else f"Gemini ({cfg['summary_model']}, about 2,000 tokens a video)"
+        left, right = st.columns([4, 1], vertical_alignment="bottom")
+        left.caption(f"{waiting:,} older summaries with calls don't say who's speaking, so their calls count under "
+                     f"the channel. The button asks {engine} to name the speakers from the saved summary, title "
+                     "and description, without re-watching or re-summarizing (up to 200 a run).")
+        if right.button("🗣️ Find speakers", key="authors_find_speakers", width="stretch",
+                        disabled=bg_ui.running(path, "youtube_speakers")):
+            bg_ui.start(path, "youtube_speakers", {"limit": 200})
+        bg_ui.show(path, "youtube_speakers", "Finding speakers in older YouTube videos…", on_done=lambda: (_calls.clear(), _outcomes.clear()))
 
 
 if __name__ == "__main__":

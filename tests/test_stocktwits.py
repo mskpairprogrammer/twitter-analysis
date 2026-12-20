@@ -791,6 +791,124 @@ class ClientTests(unittest.TestCase):
             self.assertEqual(storage.load(), {"tokens": {"access_token": "secret"}})
             self.assertEqual([p.name for p in Path(directory).iterdir()], ["oauth.json"])
 
+    def test_connect_sets_stale_tokens_aside_and_restores_them_when_abandoned(self):
+        for saved_browser, mode in ((False, stocktwits_client.TAB), (True, stocktwits_client.SAVED_BROWSER)):
+            with self.subTest(saved_browser=saved_browser), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "oauth.json"
+                storage = stocktwits_client.FileTokenStorage(path)
+                storage._save("tokens", {"access_token": "stale"})
+                storage._save("client_info", {"client_id": "id"})
+                seen = []
+
+                def fake_whoami(*, login):
+                    seen.append((login, stocktwits_client.FileTokenStorage(path).load()))
+                    raise stocktwits_client.StocktwitsError("closed the tab")
+
+                with patch.object(stocktwits_client, "token_path", return_value=path), patch.object(
+                    stocktwits_client, "whoami", side_effect=fake_whoami
+                ):
+                    with self.assertRaises(stocktwits_client.StocktwitsError):
+                        stocktwits_client.login(saved_browser=saved_browser)
+                self.assertEqual(seen, [(mode, {"client_info": {"client_id": "id"}})])
+                self.assertEqual(storage.load()["tokens"], {"access_token": "stale"})
+
+    def test_connect_keeps_the_new_sign_in_when_it_succeeds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "oauth.json"
+            storage = stocktwits_client.FileTokenStorage(path)
+            storage._save("tokens", {"access_token": "stale"})
+
+            def fake_whoami(*, login):
+                storage._save("tokens", {"access_token": "fresh"})
+                return {"username": "sen"}
+
+            with patch.object(stocktwits_client, "token_path", return_value=path), patch.object(
+                stocktwits_client, "whoami", side_effect=fake_whoami
+            ):
+                self.assertEqual(stocktwits_client.login(), {"username": "sen"})
+            self.assertEqual(storage.load()["tokens"], {"access_token": "fresh"})
+
+    def test_errors_without_a_message_still_say_what_went_wrong(self):
+        import httpx2
+
+        self.assertEqual(
+            stocktwits_client.describe_error(httpx2.ReadTimeout("")), "Stocktwits didn't answer in time (ReadTimeout)"
+        )
+        group = BaseExceptionGroup("tg", [asyncio.CancelledError(), ExceptionGroup("inner", [ConnectionResetError()])])
+        self.assertEqual(stocktwits_client.describe_error(group), "ConnectionResetError")
+        self.assertEqual(stocktwits_client.describe_error(MCPError(-32603, "Server returned an error response")),
+                         "Server returned an error response")
+
+        def boom(_coro):
+            _coro.close()
+            raise BaseExceptionGroup("unhandled errors in a TaskGroup", [httpx2.ConnectTimeout("")])
+
+        with patch.object(stocktwits_client.asyncio, "run", side_effect=boom):
+            with self.assertRaisesRegex(stocktwits_client.StocktwitsError, r"didn't answer in time \(ConnectTimeout\)"):
+                stocktwits_client.run(lambda s: s.call("whoami"))
+
+    def test_connect_opens_the_browser_even_when_the_stale_token_gets_no_answer(self):
+        """End to end against a local server that never answers a stale token but asks a fresh client to sign in."""
+        import http.server
+        import socketserver
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):  # metadata discovery: nothing published, use the legacy endpoints
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.headers.get("Authorization"):
+                    time.sleep(5)  # the stale token: no answer before the client gives up
+                    return
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Bearer error="invalid_token"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        class Opened(Exception):
+            pass
+
+        server = Server(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "oauth.json"
+                storage = stocktwits_client.FileTokenStorage(path)
+                storage._save("tokens", {"access_token": "stale", "token_type": "Bearer"})
+                storage._save("client_info", {"client_id": "id", "redirect_uris": ["http://127.0.0.1:1/callback"]})
+                cfg = {"url": f"http://127.0.0.1:{server.server_address[1]}/mcp", "token_file": str(path),
+                       "callback_port": 0, "auto_renew_login": False}
+                opened = []
+
+                def fake_open(url):
+                    opened.append(url)
+                    raise Opened
+
+                with patch.object(stocktwits_client, "token_path", return_value=path), patch.object(
+                    stocktwits_client.settings, "stocktwits", return_value=cfg
+                ), patch.object(stocktwits_client, "QUICK_READ_TIMEOUT_S", 1.0), patch.object(
+                    stocktwits_client.webbrowser, "open", side_effect=fake_open
+                ):
+                    with self.assertRaisesRegex(stocktwits_client.StocktwitsError, r"didn't answer in time"):
+                        stocktwits_client.whoami(login=stocktwits_client.CHECK_ONLY)
+                    with self.assertRaises(stocktwits_client.StocktwitsError):
+                        stocktwits_client.login()
+                self.assertEqual(len(opened), 1)
+                self.assertIn("/authorize?", opened[0])
+                self.assertEqual(storage.load()["tokens"]["access_token"], "stale")  # abandoned: kept
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 class UiHelperTests(unittest.TestCase):
     def test_chart_labels_unresolved_stocktwits_sentiment_as_unknown(self):

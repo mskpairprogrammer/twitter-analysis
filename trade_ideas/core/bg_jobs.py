@@ -40,6 +40,7 @@ JOBS: dict[str, str] = {
     "taste_rerank": "trade_ideas.taste.taste_rerank:job",
     "youtube_judge": "trade_ideas.youtube.yt_judge:job",
     "youtube_people": "trade_ideas.youtube.yt_people:job",
+    "youtube_speakers": "trade_ideas.youtube.yt_speakers:job",
     "youtube_summary": "trade_ideas.youtube.yt_summary:job",
     "refresh_all": "trade_ideas.combined.refresh_all:job",
 }
