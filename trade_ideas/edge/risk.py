@@ -1,9 +1,13 @@
 """Risk layer: position size from the stop, exposure and correlation warnings, and a take/pass checklist.
 
 * **Size.** Shares = (account x risk %) / distance to the stop. With no stop in the post, a stop at
-  `atr_stop_multiple` x ATR is assumed and labelled as such.
+  `atr_stop_multiple` x ATR is assumed and labelled as such. The risk budget is cut to whatever room is
+  left under `max_portfolio_risk_pct` of the account across all open and watching trades.
 * **Exposure.** Open and watching journal trades: count, net long/short, total $ at risk, and pairs whose
   60-day daily returns correlate above `correlation_threshold` (several longs in one theme are one bet).
+  Correlated trades are grouped, so the summary says how many *separate* bets there really are, and the
+  book's net exposure is weighted by each stock's beta to the benchmark (a long in a 2-beta stock moves
+  like two of the index).
 * **Checklist.** Plain yes/no checks computed from data, recorded with each take/pass decision so the
   Journal can later show whether passing or taking was right.
 """
@@ -61,10 +65,24 @@ class Size:
     note: str
 
 
+def risk_room(open_risk: float, cfg: dict[str, Any] | None = None) -> float:
+    """Dollars of risk still allowed under the portfolio cap, given the risk already open (never below 0)."""
+    cfg = cfg or settings.risk()
+    cap = float(cfg["account_size"]) * float(cfg.get("max_portfolio_risk_pct", 6.0)) / 100
+    return max(cap - float(open_risk or 0.0), 0.0)
+
+
 def position_size(side: str, entry: float, stop: float | None, atr_pct: float | None,
-                  cfg: dict[str, Any] | None = None) -> Size:
+                  cfg: dict[str, Any] | None = None, open_risk: float | None = None) -> Size:
+    """Shares for one trade. With `open_risk` (the $ already at risk in open trades), the trade's budget is
+    cut to fit under the portfolio cap."""
     cfg = cfg or settings.risk()
     budget = float(cfg["account_size"]) * float(cfg["risk_per_trade_pct"]) / 100
+    capped = False
+    if open_risk is not None:
+        room = risk_room(open_risk, cfg)
+        if room < budget:
+            budget, capped = room, True
     sign = 1 if side == "long" else -1
     source = "post"
     if stop is None or (entry - stop) * sign <= 0:
@@ -78,6 +96,10 @@ def position_size(side: str, entry: float, stop: float | None, atr_pct: float | 
     shares = min(shares, int(float(cfg["account_size"]) // entry)) if entry > 0 else 0
     value = shares * entry
     note = f"{shares} shares (${value:,.0f}) risks ${shares * per_share:,.0f} to a {source} stop at {stop:,.2f}"
+    if capped:
+        cap_pct = float(cfg.get("max_portfolio_risk_pct", 6.0))
+        note += (f", cut to fit the {cap_pct:g}% portfolio risk cap (${budget:,.0f} of room left)" if budget > 0 else
+                 f": none, because open trades already use the {cap_pct:g}% portfolio risk cap")
     return Size(shares, round(value, 2), round(shares * per_share, 2), round(stop, 4), source, note)
 
 
@@ -85,7 +107,8 @@ def exposure(trades: pd.DataFrame, bars: pd.DataFrame, cfg: dict[str, Any] | Non
     """Summary of the open/watching journal: counts, net direction, $ at risk, correlated pairs."""
     cfg = cfg or settings.risk()
     live = trades[trades["status"] != "closed"] if not trades.empty else trades
-    out: dict[str, Any] = {"open": 0, "long": 0, "short": 0, "risk_dollars": 0.0, "pairs": [], "warnings": []}
+    out: dict[str, Any] = {"open": 0, "long": 0, "short": 0, "risk_dollars": 0.0, "pairs": [], "warnings": [],
+                           "bets": 0, "clusters": [], "beta_net_pct": None, "betas": {}}
     if live.empty:
         return out
     out["open"] = len(live)
@@ -96,6 +119,7 @@ def exposure(trades: pd.DataFrame, bars: pd.DataFrame, cfg: dict[str, Any] | Non
         if pd.notna(row.stop):
             total += position_size(row.side, float(row.entry), float(row.stop), None, cfg).risk_dollars
     out["risk_dollars"] = round(total, 2)
+    symbols: list[str] = []
     if not bars.empty:
         closes = bars.pivot_table(index="bar_date", columns="symbol", values="close").sort_index().tail(61)
         returns = closes.pct_change().dropna(how="all")
@@ -108,6 +132,10 @@ def exposure(trades: pd.DataFrame, bars: pd.DataFrame, cfg: dict[str, Any] | Non
                     corr = float(pair[a].corr(pair[b]))
                     if corr >= threshold:
                         out["pairs"].append((a, b, round(corr, 2)))
+        out["betas"] = betas(returns, symbols, str(settings.edge().get("benchmark") or "SPY").upper())
+        out["beta_net_pct"] = beta_net_pct(live, out["betas"], cfg)
+    out["clusters"] = clusters(list(dict.fromkeys(live["ticker"])), out["pairs"])
+    out["bets"] = len(dict.fromkeys(live["ticker"])) - sum(len(c) - 1 for c in out["clusters"])
     limit = int(cfg["max_open_positions"])
     if out["open"] > limit:
         out["warnings"].append(f"{out['open']} open/watching trades, above your limit of {limit}.")
@@ -116,10 +144,69 @@ def exposure(trades: pd.DataFrame, bars: pd.DataFrame, cfg: dict[str, Any] | Non
     if out["pairs"]:
         listed = ", ".join(f"{a}/{b} ({c:.2f})" for a, b, c in out["pairs"][:6])
         out["warnings"].append(f"Highly correlated positions, effectively the same bet: {listed}.")
+        groups = "; ".join("/".join(c) for c in out["clusters"][:4])
+        out["warnings"].append(f"{len(dict.fromkeys(live['ticker']))} tickers are really {out['bets']} separate "
+                               f"bets: {groups} move together.")
     budget = float(cfg["account_size"]) * float(cfg["risk_per_trade_pct"]) / 100
     if total > budget * limit:
         out["warnings"].append(f"${total:,.0f} at risk across trades, more than {limit} full-risk positions.")
+    cap_pct = float(cfg.get("max_portfolio_risk_pct", 6.0))
+    if total > float(cfg["account_size"]) * cap_pct / 100:
+        out["warnings"].append(f"${total:,.0f} at risk to stops, above your {cap_pct:g}% portfolio risk cap: new "
+                               "trades size to zero until some close.")
     return out
+
+
+def clusters(symbols: list[str], pairs: list[tuple[str, str, float]]) -> list[list[str]]:
+    """Groups of tickers linked by correlated pairs (a moves with b, b with c: one group), 2 or more each."""
+    parent = {s: s for s in symbols}
+
+    def root(s: str) -> str:
+        while parent[s] != s:
+            parent[s] = parent[parent[s]]
+            s = parent[s]
+        return s
+
+    for a, b, _ in pairs:
+        if a in parent and b in parent:
+            parent[root(a)] = root(b)
+    groups: dict[str, list[str]] = {}
+    for s in symbols:
+        groups.setdefault(root(s), []).append(s)
+    return sorted((g for g in groups.values() if len(g) > 1), key=len, reverse=True)
+
+
+def betas(returns: pd.DataFrame, symbols: list[str], benchmark: str, min_days: int = 20) -> dict[str, float]:
+    """Each symbol's beta to the benchmark from the daily returns given (symbols with too few days are left out)."""
+    if benchmark not in returns:
+        return {}
+    out = {}
+    for symbol in symbols:
+        if symbol == benchmark:
+            out[symbol] = 1.0
+            continue
+        pair = returns[[symbol, benchmark]].dropna()
+        variance = float(pair[benchmark].var(ddof=1)) if len(pair) >= min_days else 0.0
+        if variance > 0:
+            out[symbol] = round(float(pair[symbol].cov(pair[benchmark])) / variance, 2)
+    return out
+
+
+def beta_net_pct(live: pd.DataFrame, beta: dict[str, float], cfg: dict[str, Any]) -> float | None:
+    """Net market exposure of the open book as % of the account: sum of side x beta x position value.
+
+    Position value is the size this layer would give each trade (from its stop). None when no trade has
+    both a stop and a beta."""
+    account = float(cfg["account_size"])
+    total, counted = 0.0, 0
+    for row in live.itertuples(index=False):
+        b = beta.get(row.ticker)
+        if b is None or pd.isna(row.stop):
+            continue
+        size = position_size(row.side, float(row.entry), float(row.stop), None, cfg)
+        total += (1 if row.side == "long" else -1) * b * size.position_value
+        counted += 1
+    return round(total / account * 100, 1) if counted and account else None
 
 
 def checklist(row: Any, *, regime: dict[str, float | None] | None = None, flags: str = "",

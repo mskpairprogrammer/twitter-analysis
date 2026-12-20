@@ -19,6 +19,7 @@ from trade_ideas.edge import idea_tracker
 from trade_ideas.core import market_data
 from trade_ideas.core import medallion
 from trade_ideas.edge import risk
+from trade_ideas.core import settings
 from trade_ideas.edge import safety
 from trade_ideas.edge import scorecard
 from trade_ideas.stocktwits import stocktwits_store
@@ -270,6 +271,54 @@ class RiskTests(TempDb):
         self.assertIn("above your limit of 2", joined)
         self.assertIn("All 3 trades are long", joined)
         self.assertIn("same bet", joined)
+
+    def test_new_sizes_shrink_to_fit_the_portfolio_risk_cap(self):
+        cfg = {**self.cfg, "max_portfolio_risk_pct": 3.0}  # $300 of total risk on a $10,000 account
+        full = risk.position_size("long", 50.0, 48.0, None, cfg, open_risk=0.0)
+        self.assertEqual(full.shares, 50)  # $100 budget fits
+        squeezed = risk.position_size("long", 50.0, 48.0, None, cfg, open_risk=250.0)
+        self.assertEqual((squeezed.shares, squeezed.risk_dollars), (25, 50.0))  # only $50 of room left
+        self.assertIn("portfolio risk cap", squeezed.note)
+        none = risk.position_size("long", 50.0, 48.0, None, cfg, open_risk=400.0)
+        self.assertEqual(none.shares, 0)
+        self.assertIn("already use", none.note)
+        self.assertEqual(risk.position_size("long", 50.0, 48.0, None, cfg).shares, 50)  # no open_risk: as before
+        self.assertEqual(risk.risk_room(250.0, cfg), 50.0)
+        self.assertEqual(risk.risk_room(900.0, cfg), 0.0)
+
+    def test_exposure_counts_separate_bets_and_beta_weighted_net(self):
+        rng = np.random.default_rng(5)
+        spy = np.cumprod(1 + rng.normal(0, 0.01, 61)) * 100
+        moves = np.diff(spy) / spy[:-1]
+        double = np.concatenate([[100.0], 100 * np.cumprod(1 + 2 * moves)])  # beta 2
+        other = np.cumprod(1 + rng.normal(0, 0.02, 61)) * 50                   # unrelated
+        bars = pd.concat([daily("SPY", list(spy)), daily("AAA", list(double)), daily("BBB", list(double * 1.1)),
+                          daily("CCC", list(other))])
+        trades = pd.DataFrame({"ticker": ["AAA", "BBB", "CCC"], "side": ["long", "long", "short"],
+                               "entry": [100.0, 110.0, 50.0], "stop": [95.0, 104.5, 52.5],
+                               "status": ["open", "open", "open"]})
+        cfg = {**self.cfg, "max_open_positions": 8, "max_portfolio_risk_pct": 6.0}
+        with patch.object(settings, "edge", return_value={**settings.edge(), "benchmark": "SPY"}):
+            summary = risk.exposure(trades, bars, cfg)
+        self.assertEqual(summary["clusters"], [["AAA", "BBB"]])
+        self.assertEqual(summary["bets"], 2)
+        self.assertAlmostEqual(summary["betas"]["AAA"], 2.0, places=1)
+        self.assertIn("really 2 separate bets", " ".join(summary["warnings"]))
+        # AAA: 20 shares ($2,000) x beta 2; BBB: 18 shares ($1,980) x beta 2; CCC short, beta about 0.
+        expected = (2000 * summary["betas"]["AAA"] + 1980 * summary["betas"]["BBB"]
+                    - 2000 * summary["betas"]["CCC"]) / 10_000 * 100
+        self.assertAlmostEqual(summary["beta_net_pct"], round(expected, 1))
+
+    def test_clusters_chain_pairs_and_the_cap_warning(self):
+        self.assertEqual(risk.clusters(["A", "B", "C", "D"], [("A", "B", 0.9), ("B", "C", 0.8)]), [["A", "B", "C"]])
+        self.assertEqual(risk.clusters(["A", "B"], []), [])
+        trades = pd.DataFrame({"ticker": ["AAA", "BBB"], "side": ["long", "long"], "entry": [10.0, 10.0],
+                               "stop": [9.0, 9.0], "status": ["open", "open"]})
+        cfg = {**self.cfg, "max_open_positions": 8, "max_portfolio_risk_pct": 1.5}  # $150 cap, $200 at risk
+        summary = risk.exposure(trades, pd.DataFrame(), cfg)
+        self.assertIn("above your 1.5% portfolio risk cap", " ".join(summary["warnings"]))
+        self.assertEqual(summary["bets"], 2)
+        self.assertIsNone(summary["beta_net_pct"])
 
     def test_checklist_and_decisions_are_replayed_in_hindsight(self):
         row = pd.Series({"direction": "long", "entry": "100", "target": "110", "stop": "95", "price": 99.8, "atr_pct": 2.0})

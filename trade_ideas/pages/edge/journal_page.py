@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
 
 from datetime import date, timedelta
@@ -44,15 +45,23 @@ def main() -> None:
     quotes = market_data.quotes(path, symbols)
     evaluated = edge_store.evaluate_journal(entries, bars, quotes, _calendar(path, entries, "created_at"))
 
-    summary = risk.exposure(entries, bars)
+    benchmark = str(settings.edge().get("benchmark") or "SPY").upper()
+    summary = risk.exposure(entries, bars if bars.empty or (bars["symbol"] == benchmark).any()
+                            else pd.concat([bars, market_data.load_bars(path, [benchmark])], ignore_index=True))
     if summary["open"]:
-        e1, e2, e3, e4 = st.columns(4)
+        e1, e2, e3, e4, e5 = st.columns(5)
         e1.metric("Open + watching", summary["open"], help=f"Limit: {RISK['max_open_positions']} ([risk] max_open_positions)")
         e2.metric("Long / short", f"{summary['long']} / {summary['short']}")
         e3.metric("$ at risk to stops", f"${summary['risk_dollars']:,.0f}",
                   help=f"Sized at {RISK['risk_per_trade_pct']:g}% of ${RISK['account_size']:,.0f} per trade.")
-        e4.metric("Correlated pairs", len(summary["pairs"]),
-                  help=f"60-day return correlation ≥ {RISK['correlation_threshold']:g}: effectively the same bet.")
+        cap = float(RISK.get("max_portfolio_risk_pct", 6.0))
+        e3.caption(f"Cap {cap:g}% of the account: ${risk.risk_room(summary['risk_dollars']):,.0f} of room left.")
+        e4.metric("Separate bets", summary["bets"],
+                  help=f"Tickers whose 60-day returns correlate ≥ {RISK['correlation_threshold']:g} count as one bet "
+                       f"({len(summary['pairs'])} correlated pairs).")
+        e5.metric("Beta-weighted net", "—" if summary["beta_net_pct"] is None else f"{summary['beta_net_pct']:+.0f}%",
+                  help=f"Long minus short, each position weighted by its 60-day beta to {benchmark}, as % of the "
+                       "account. +100% moves like owning the account's value in the index.")
         for warning in summary["warnings"]:
             st.warning(warning)
 
