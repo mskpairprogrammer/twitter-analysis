@@ -405,6 +405,17 @@ def risk() -> dict[str, Any]:
     return _with_defaults("risk", RISK_DEFAULTS)
 
 
+USAGE_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "window_days": 30,
+}
+
+
+def usage() -> dict[str, Any]:
+    """Feature usage tracking for the Usage page (`[usage]` in config.toml)."""
+    return _with_defaults("usage", USAGE_DEFAULTS)
+
+
 HEALTH_DEFAULTS: dict[str, Any] = {
     "enabled": True,
     "remind_hours": 24,

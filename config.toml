@@ -356,6 +356,12 @@ correlation_threshold = 0.7     # 60-day return correlation above this counts as
 correlation_top_n = 10          # "moves with" notes compare this many top ideas with each other
 
 # Alerts when a strong setup appears (sent by the pipeline after each ranking).
+[usage]
+# Count which pages and controls you use (page names, control keys and times only; stays in the local database),
+# so Combined > App usage can suggest what to keep, learn or drop. Pages you drop are hidden from the sidebar.
+enabled = true
+window_days = 30                # the Usage page's default window
+
 [health]
 # After each pipeline run, tell me when a step starts failing (once), remind me while it stays broken, and say when
 # it works again. Sent like [alerts]: Windows pop-up, plus email / ntfy if set in .env (Claude Duet sees the email).

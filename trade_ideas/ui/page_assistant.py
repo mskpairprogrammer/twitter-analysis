@@ -463,6 +463,11 @@ def _ask(question: str, written: str) -> None:
 
     _key, page = _here()
     title = page.get("title", "this page")
+    try:  # a question about a page is a sign it needs explaining (App usage page)
+        from trade_ideas.core import usage
+        usage.question(st.session_state, str(_key))
+    except Exception:  # noqa: BLE001
+        pass
     chat = _chat()
     model = st.session_state.get("assistant_last_model")
     chat["messages"] += [{"role": "user", "text": question, "page": title},

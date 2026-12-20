@@ -11,6 +11,7 @@ import streamlit as st
 from streamlit.runtime.scriptrunner_utils.exceptions import StopException
 
 from trade_ideas.core import settings
+from trade_ideas.core import usage
 from trade_ideas.ui import bg_ui
 from trade_ideas.ui import page_assistant
 
@@ -33,6 +34,7 @@ SOURCES: dict[str, list[st.Page]] = {
         st.Page("trade_ideas/pages/combined/youtube_page.py", title="YouTube for you", icon="📺", url_path="youtube"),
         st.Page("trade_ideas/pages/combined/automation_page.py", title="Automation", icon="⏱️", url_path="automation"),
         st.Page("trade_ideas/pages/combined/chat_history_page.py", title="Chat history", icon="🗂️", url_path="chat-history"),
+        st.Page("trade_ideas/pages/combined/usage_page.py", title="App usage", icon="📊", url_path="usage"),
     ],
     "Edge": [
         st.Page("trade_ideas/pages/edge/setups_page.py", title="Setups", icon="🎯", url_path="edge-setups"),
@@ -79,8 +81,10 @@ def render_switcher(current: st.Page):
             st.rerun()
         if choice != source:
             st.switch_page(remembered.get(choice) or SOURCES[choice][0])
+        hidden = usage.hidden_pages(settings.database_path())  # pages you dropped on the App usage page
         for page in SOURCES[source]:
-            st.page_link(page)
+            if page.url_path not in hidden or page.url_path == current.url_path:
+                st.page_link(page)
         slot = st.container()
         st.divider()
     return slot
@@ -97,6 +101,10 @@ def main() -> None:
     page_assistant.start()
     script = getattr(current, "_page", None)
     script = str(script) if isinstance(script, (str, Path)) else None
+    st.session_state["_page_catalog"] = [{"section": name, "title": page.title, "page": page.url_path,
+                                          "script": _relative(getattr(page, "_page", None))}
+                                         for name, pages in SOURCES.items() for page in pages]
+    _usage(usage.before_page, st.session_state, current.url_path)
     try:
         current.run()
     except StopException:  # st.stop() part-way: what the page showed so far still counts
@@ -105,7 +113,27 @@ def main() -> None:
     except BaseException:
         page_assistant.stop()
         raise
+    finally:
+        _usage(usage.after_page, st.session_state)
     page_assistant.finish(slot, current.url_path, current.title, script)
+
+
+def _relative(script) -> str:
+    """A page's file as st.page_link wants it: relative to the app folder."""
+    if not isinstance(script, (str, Path)):
+        return ""
+    try:
+        return Path(script).resolve().relative_to(Path(__file__).resolve().parent).as_posix()
+    except ValueError:
+        return str(script)
+
+
+def _usage(step, *args) -> None:
+    """Feature usage tracking (App usage page) must never break a page."""
+    try:
+        step(*args)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 if __name__ == "__main__":
