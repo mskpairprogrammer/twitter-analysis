@@ -28,9 +28,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+import httpx2
 from mcp import Client, MCPError
 from mcp.client.auth import OAuthClientProvider
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+from mcp.shared._httpx_utils import MCP_DEFAULT_SSE_READ_TIMEOUT, MCP_DEFAULT_TIMEOUT
 from mcp.shared.auth import (
     AuthorizationCodeResult,
     OAuthClientInformationFull,
@@ -44,6 +46,10 @@ CLIENT_NAME = "X Trade Scraper"
 LOGIN_TIMEOUT_S = 300
 AUTO_RENEW_TIMEOUT_S = 60
 RATE_LIMIT_RETRIES = 8
+# A sign-in check or "whoami" is one small request: don't let a server that never answers hold the page
+# for the 5-minute stream timeout. (Waiting for you to approve in the browser isn't an HTTP read, so it
+# isn't cut short by this.)
+QUICK_READ_TIMEOUT_S = 30.0
 # How a sign-in that needs the authorization page is handled.
 UNATTENDED = ""  # renew from the saved browser session if allowed, else raise NotConnectedError
 TAB = "tab"  # open the authorization page in your default browser
@@ -313,6 +319,20 @@ def _is_transient(exc: BaseException) -> bool:
     return False
 
 
+def describe_error(exc: BaseException) -> str:
+    """A readable reason for a failed request, even when the exception has no message (e.g. ReadTimeout(''))."""
+    exc = _unwrap(exc)
+    name = type(exc).__name__
+    text = str(exc).strip()
+    if isinstance(exc, MCPError):
+        text = exc.message.strip() or text
+    if not text and "timeout" in name.lower():
+        return f"Stocktwits didn't answer in time ({name})"
+    if not text:
+        return name
+    return text if name in text or isinstance(exc, (StocktwitsError, MCPError)) else f"{text} ({name})"
+
+
 def _decode(result: Any) -> Any:
     """Return a tool result as parsed JSON (structured content, else JSON text, else text)."""
     text = "\n".join(
@@ -367,12 +387,12 @@ class Session:
                     await self._sleep_for_retry(delay)
                     delay = min(delay * 1.5, 8.0)
                     continue
-                raise StocktwitsError(f"Stocktwits {tool} failed: {exc}") from exc
+                raise StocktwitsError(f"Stocktwits {tool} failed: {describe_error(exc)}") from exc
         raise AssertionError("unreachable")  # pragma: no cover
 
 
 @asynccontextmanager
-async def open_session(*, login: str = UNATTENDED):
+async def open_session(*, login: str = UNATTENDED, read_timeout_s: float = MCP_DEFAULT_SSE_READ_TIMEOUT):
     if login == UNATTENDED and not is_connected() and not can_auto_renew():
         raise NotConnectedError(
             "Stocktwits isn't connected. Use Settings > Stocktwits connection "
@@ -380,7 +400,8 @@ async def open_session(*, login: str = UNATTENDED):
         )
     storage = FileTokenStorage(token_path())
     cleanup: list[_Loopback] = []
-    http = create_mcp_http_client(auth=_provider(storage, login=login, cleanup=cleanup))
+    timeout = httpx_timeout(read_timeout_s)
+    http = create_mcp_http_client(timeout=timeout, auth=_provider(storage, login=login, cleanup=cleanup))
     try:
         async with http:
             async with Client(streamable_http_client(settings.stocktwits()["url"], http_client=http)) as client:
@@ -390,17 +411,29 @@ async def open_session(*, login: str = UNATTENDED):
             listener.close()
 
 
+def httpx_timeout(read_timeout_s: float) -> httpx2.Timeout:
+    """The MCP client's timeouts with a chosen read timeout (connect/write/pool stay at MCP's default)."""
+    return httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=read_timeout_s)
+
+
 def _unwrap(exc: BaseException) -> BaseException:
+    """The first real error inside (possibly nested) exception groups, skipping cancellations."""
     while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
-        exc = exc.exceptions[0]
+        inner = [e for e in exc.exceptions if not isinstance(e, asyncio.CancelledError)]
+        exc = (inner or list(exc.exceptions))[0]
     return exc
 
 
-def run(work: Callable[[Session], Awaitable[Any]], *, login: str = UNATTENDED) -> Any:
+def run(
+    work: Callable[[Session], Awaitable[Any]],
+    *,
+    login: str = UNATTENDED,
+    read_timeout_s: float = MCP_DEFAULT_SSE_READ_TIMEOUT,
+) -> Any:
     """Run `work(session)` against Stocktwits from synchronous code (e.g. Streamlit)."""
 
     async def main() -> Any:
-        async with open_session(login=login) as session:
+        async with open_session(login=login, read_timeout_s=read_timeout_s) as session:
             return await work(session)
 
     try:
@@ -409,11 +442,11 @@ def run(work: Callable[[Session], Awaitable[Any]], *, login: str = UNATTENDED) -
         error = _unwrap(group)
         if isinstance(error, StocktwitsError):
             raise error from None
-        raise StocktwitsError(f"Stocktwits request failed: {error}") from error
+        raise StocktwitsError(f"Stocktwits request failed: {describe_error(error)}") from error
     except StocktwitsError:
         raise
     except Exception as exc:
-        raise StocktwitsError(f"Stocktwits request failed: {exc}") from exc
+        raise StocktwitsError(f"Stocktwits request failed: {describe_error(exc)}") from exc
 
 
 def call(tool: str, **arguments: Any) -> Any:
@@ -421,22 +454,22 @@ def call(tool: str, **arguments: Any) -> Any:
 
 
 def whoami(*, login: str = UNATTENDED) -> dict[str, Any]:
-    return run(lambda session: session.call("whoami"), login=login)
+    return run(lambda session: session.call("whoami"), login=login, read_timeout_s=QUICK_READ_TIMEOUT_S)
 
 
 def login(*, saved_browser: bool = False) -> dict[str, Any]:
-    """Sign in (if needed), then return your Stocktwits profile.
+    """Start a fresh sign-in, then return your Stocktwits profile.
 
-    `saved_browser` signs in inside a visible Chrome on the dedicated profile, so later expired sign-ins
-    can be renewed from it without you. Otherwise the page opens in your default browser.
+    The saved tokens are set aside first, so the authorization page always opens: a stale token could
+    otherwise make Stocktwits fail or never answer before the sign-in starts. If you abandon the sign-in,
+    the old tokens are put back. `saved_browser` signs in inside a visible Chrome on the dedicated profile,
+    so later expired sign-ins can be renewed from it without you. Otherwise the page opens in your default
+    browser.
     """
-    if not saved_browser:
-        return whoami(login=TAB)
-    # Force the authorization page even when the tokens still work, so the profile gets the session.
     storage = FileTokenStorage(token_path())
     previous = storage.pop("tokens")
     try:
-        return whoami(login=SAVED_BROWSER)
+        return whoami(login=SAVED_BROWSER if saved_browser else TAB)
     except BaseException:
         if previous is not None and "tokens" not in storage.load():
             storage._save("tokens", previous)  # abandoned: keep the sign-in that still worked
