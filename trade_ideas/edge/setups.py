@@ -183,6 +183,37 @@ def stop_exit(sign: int, stop: float, bar_open: object, after_fill_bar: bool) ->
     return bar_open if gapped else stop
 
 
+_OPEN_MINUTES = 9 * 60 + 30
+
+
+def replay_start(logged_at: object) -> str:
+    """The first day whose whole bar came after a plan was logged at `logged_at` (an ISO time, UTC if naive).
+
+    Logged before the New York open on a weekday: that day. Logged during the session, after the close
+    or on a weekend: the next calendar day (the replay then finds the next session's bar). A daily bar
+    can't show which of its moves came after the plan was logged, so the day it was logged in the
+    middle of never counts: a stop hit that morning isn't charged to a plan made that afternoon.
+    A bare date (no time) is taken as logged before that day's open."""
+    from datetime import date, datetime, timedelta, timezone
+
+    text = str(logged_at or "").strip()
+    if len(text) <= 10:
+        return text[:10]
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text[:10]
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    from trade_ideas.core import medallion  # here: setups stays importable without the database layer
+
+    local = moment.astimezone(medallion.EXCHANGE_TZ)
+    day: date = local.date()
+    if day.weekday() < 5 and local.hour * 60 + local.minute < _OPEN_MINUTES:
+        return day.isoformat()
+    return (day + timedelta(days=1)).isoformat()
+
+
 def replay_plan(
     bars: pd.DataFrame | None,
     side: str,
