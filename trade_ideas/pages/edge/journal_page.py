@@ -13,6 +13,7 @@ from trade_ideas.core import market_data
 from trade_ideas.edge import risk
 from trade_ideas.core import settings
 from trade_ideas.edge import setups
+from trade_ideas.edge import your_edge
 from trade_ideas.pages.edge import _common
 
 RISK = settings.risk()
@@ -133,6 +134,7 @@ def main() -> None:
             st.rerun()
 
     _decisions_section(path)
+    _edge_section(path)
 
     with st.expander("➕ Add a trade manually"):
         a, b, c = st.columns(3)
@@ -183,6 +185,63 @@ def _decisions_section(path) -> None:
                                                          "unknown = calendar not saved for those dates. "
                                                          "A result that came from a report says little about the call.")},
     )
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _edge(db_path: str, version: tuple, journal_version: tuple) -> dict:
+    del version, journal_version
+    from pathlib import Path
+
+    return your_edge.compare(Path(db_path))
+
+
+def _journal_version(path) -> tuple:
+    entries, decided = edge_store.journal(path), risk.decisions(path)
+    return (len(entries), tuple(entries["status"]) if not entries.empty else (), len(decided))
+
+
+def _edge_section(path) -> None:
+    """🆚 Your edge versus the app's: the trades you took against the app's top-3 ideas, scored alike."""
+    st.subheader("🆚 Your edge versus the app's")
+    try:
+        result = _edge(str(path), _common.bars_version(path), _journal_version(path))
+    except Exception as error:  # noqa: BLE001 - a comparison must never break the page
+        st.caption(f"Couldn't compare yet ({error}).")
+        return
+    horizon, table = result["horizon"], result["table"]
+    if table.empty:
+        st.caption("Mark a trade **open** (or Take one on Setups) and this compares the trades you take with the "
+                   "ideas the app ranked 1 to 3 over the same period.")
+        return
+    word = "excess vs SPY" if result["key"] == "avg_excess_pct" else "return"
+    yours, top = table.set_index("group").loc[your_edge.GROUPS[0]], table.set_index("group").loc[your_edge.GROUPS[1]]
+    c1, c2, c3 = st.columns(3)
+    c1.metric(f"Your trades ({horizon}d {word})", "—" if pd.isna(yours[result["key"]]) else f"{yours[result['key']]:+.2f}%",
+              help=f"{int(yours['scored'])} of {int(yours['ideas'])} trades have a full {horizon}-day window.")
+    c2.metric(f"App's top 3 ({horizon}d {word})", "—" if pd.isna(top[result["key"]]) else f"{top[result['key']]:+.2f}%",
+              help=f"{int(top['scored'])} of {int(top['ideas'])} top-3 ideas since your first trade.")
+    c3.metric("Your edge per trade", "—" if result["edge"] is None else f"{result['edge']:+.2f} pp",
+              help="Your average minus the app's top 3. Positive: your own choices add money.")
+    if result["edge"] is not None:
+        few = min(int(yours["scored"]), int(top["scored"])) < 10
+        verdict = (f"Your trades beat the app's top 3 by {result['edge']:+.2f} pp per trade"
+                   if result["edge"] > 0 else f"The app's top 3 beat your trades by {-result['edge']:.2f} pp per trade")
+        st.markdown(verdict + (f". Inside the top 3, the ones you took did {result['filter']:+.2f} pp against the ones "
+                               "you skipped" if result["filter"] is not None else "") + "."
+                    + (" Fewer than 10 on one side, so this is still mostly luck." if few else ""))
+    st.dataframe(table.assign(hit_rate=table["hit_rate"].astype(float) * 100), hide_index=True, width="stretch",
+                 column_config={
+                     "ideas": st.column_config.NumberColumn("trades / ideas"),
+                     "scored": st.column_config.NumberColumn(f"scored ({horizon}d)"),
+                     "hit_rate": st.column_config.ProgressColumn("hit rate", min_value=0.0, max_value=100.0, format="%.0f%%"),
+                     "avg_excess_pct": st.column_config.NumberColumn(f"avg excess {horizon}d", format="%+.2f%%"),
+                     "avg_return_pct": st.column_config.NumberColumn(f"avg return {horizon}d", format="%+.2f%%"),
+                     "se_pct": st.column_config.NumberColumn("std error", format="%.2f"),
+                 })
+    st.caption(f"Scored like the Track record: the first price you could have traded after logging a trade (or after "
+               f"the app first ranked an idea), slippage both ways, the return {horizon} trading days later. Your own "
+               f"picks are trades the app didn't rank in its top 3 in the {your_edge.MATCH_DAYS} days before you logged "
+               "them. Watching entries don't count.")
 
 
 def _short_warnings(entries: pd.DataFrame, bars: pd.DataFrame) -> list[tuple[str, float, str]]:

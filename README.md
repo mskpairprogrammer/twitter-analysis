@@ -313,7 +313,7 @@ every page and by the pipeline.
 | | Author scorecard | Whose calls actually worked (Follow / Fade) |
 | | Signal lab | Which signals predict returns; strategy backtest |
 | | Confluence | Tickers where several people, or all three sources, agree or disagree |
-| | Journal | Paper trades, exposure, decisions in hindsight |
+| | Journal | Paper trades, exposure, decisions in hindsight, your edge versus the app's top picks |
 | | Trade journal | Real trades with order-flow context, checklist, notes, results; Schwab import and gamma levels |
 | | Track record | Do the top-ranked ideas beat a random idea? |
 
