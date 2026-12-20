@@ -4,6 +4,10 @@
   is a different bet from one that didn't. Replays mark it; live ideas and open trades get a note.
 * **Ideas that move together.** Two longs whose daily returns track each other are one bet sized twice.
   The top of a ranking, and a new idea next to your open trades, get a "moves with" note.
+* **Shorts into strength.** A short against a strong uptrend (above rising 20- and 50-day averages, near
+  its recent high after a climb, or a new listing near its day-1 high) is a bet on a reversal before any
+  sign of one, and a squeeze has no ceiling. Such a short, and any short with no stop, gets a warning
+  with a stop level and the size and dollar risk that stop gives.
 
 The earnings calendar is Nasdaq's, cached per day (``core.earnings``). A hold whose days were never
 fetched is marked ``unknown``, not clear: missing data is not the same as no report.
@@ -218,3 +222,99 @@ def moves_with_summary(notes: list[str], top: int | None = None) -> str:
         return ""
     return (f"{len(head)} of the top {min(top, len(notes))} ideas move with a higher-ranked one (see **moves with**): "
             "taking them all is closer to one bigger bet than to separate trades.")
+
+
+# ------------------------------------------------------------------ shorts into strength
+
+NEW_LISTING_BARS = 60     # fewer daily bars than this: treated as a new listing (an IPO's first months)
+NEAR_HIGH_PCT = 5.0       # within this % of the 20-day high counts as "near" it
+CLIMB_PCT = 10.0          # ... after at least this much of a rise over 20 sessions
+NEAR_DAY1_PCT = 10.0      # a new listing within this % of its first day's high (or above it)
+STOP_BUFFER_PCT = 1.0     # suggested stop: this % above the 20-day high
+
+
+def uptrend_reasons(bars: pd.DataFrame | None) -> list[str]:
+    """Why a stock is in a strong uptrend right now, in plain words (empty when it isn't, or no bars)."""
+    if bars is None or bars.empty or "close" not in bars:
+        return []
+    frame = bars.sort_values("bar_date").drop_duplicates("bar_date", keep="last").reset_index(drop=True)
+    close = frame["close"].astype(float)
+    highs = frame["high"].astype(float) if "high" in frame else close
+    last, n = float(close.iloc[-1]), len(frame)
+    reasons = []
+    if n >= 55:
+        sma20, sma50 = close.rolling(20).mean(), close.rolling(50).mean()
+        if last > sma20.iloc[-1] > sma50.iloc[-1] and sma20.iloc[-1] > sma20.iloc[-6]:
+            reasons.append("above its rising 20- and 50-day averages")
+    high20 = float(highs.iloc[-20:].max())
+    climb = (last / float(close.iloc[-21]) - 1) * 100 if n >= 21 else (last / float(close.iloc[0]) - 1) * 100
+    if high20 and last >= high20 * (1 - NEAR_HIGH_PCT / 100) and climb >= CLIMB_PCT:
+        gap = (1 - last / high20) * 100
+        where = "at its 20-day high" if gap < 0.5 else f"{gap:.0f}% under its 20-day high"
+        reasons.append(f"{where} after a {climb:.0f}% climb")
+    if n < NEW_LISTING_BARS:
+        day1 = float(highs.iloc[0])
+        if day1 and last >= day1 * (1 - NEAR_DAY1_PCT / 100):
+            spot = "above" if last > day1 else f"{(1 - last / day1) * 100:.0f}% under"
+            reasons.append(f"a new listing ({n} sessions) trading {spot} its day-1 high of {day1:,.2f}")
+    return reasons
+
+
+@dataclass(frozen=True)
+class ShortCheck:
+    warn: bool                 # True: show it (a short into strength, or a short with no stop)
+    reasons: list[str]
+    stop: float | None         # the post's stop, or the suggested one when it has none
+    stop_source: str           # "post" or "suggested"
+    shares: int
+    risk_dollars: float
+    note: str
+
+
+def suggested_stop(bars: pd.DataFrame | None, entry: float) -> float | None:
+    """Just above the 20-day high, or a new listing's high since it listed (the level a squeeze has to
+    clear), never at or below the entry."""
+    if bars is None or bars.empty:
+        return None
+    frame = bars.sort_values("bar_date")
+    highs = frame["high"].astype(float) if "high" in frame else frame["close"].astype(float)
+    window = highs if len(highs) < NEW_LISTING_BARS else highs.iloc[-20:]
+    level = max(float(window.max()), float(entry)) * (1 + STOP_BUFFER_PCT / 100)
+    return round(level, 2)
+
+
+def short_check(side: str | None, entry: float | None, stop: float | None, bars: pd.DataFrame | None, *,
+                cfg: dict[str, Any] | None = None, open_risk: float | None = None) -> ShortCheck | None:
+    """Warn on a short against a strong uptrend or with no stop, with a stop level and its size and $ risk.
+
+    None for longs. `entry` defaults to the last close; the size comes from ``risk.position_size`` (so the
+    portfolio cap applies when `open_risk` is given)."""
+    from trade_ideas.edge import risk  # here: risk is the sizing layer, imported only when a short needs it
+
+    if side != "short":
+        return None
+    if entry is None or not entry or pd.isna(entry):
+        if bars is None or bars.empty:
+            return None
+        entry = float(bars.sort_values("bar_date")["close"].iloc[-1])
+    entry = float(entry)
+    reasons = uptrend_reasons(bars)
+    has_stop = stop is not None and not pd.isna(stop) and float(stop) > entry
+    level = float(stop) if has_stop else suggested_stop(bars, entry)
+    size = risk.position_size("short", entry, level, None, cfg, open_risk=open_risk) if level else None
+    shares, dollars = (size.shares, size.risk_dollars) if size else (0, 0.0)
+    sizing = (f"{shares:,} shares risk ${dollars:,.0f}" if shares else
+              "the portfolio risk cap leaves no room for it" if size and "cap" in size.note else "")
+    suggestion = ("Set a stop before entering." if not level else
+                  f"A stop just above the recent high at {level:,.2f} would mean {sizing}." if sizing else
+                  f"A stop just above the recent high would be {level:,.2f}.")
+    if reasons and has_stop:
+        note = (f"Short against a strong uptrend: {'; '.join(reasons)}. With the stop at {level:,.2f}"
+                + (f", {sizing}." if sizing else "."))
+    elif reasons:
+        note = f"Short against a strong uptrend with no stop: {'; '.join(reasons)}. A short's loss has no ceiling. {suggestion}"
+    elif not has_stop:
+        note = f"Short with no stop: a short's loss has no ceiling. {suggestion}"
+    else:
+        return ShortCheck(False, [], level, "post", shares, dollars, "")
+    return ShortCheck(True, reasons, level, "post" if has_stop else "suggested", shares, dollars, note)

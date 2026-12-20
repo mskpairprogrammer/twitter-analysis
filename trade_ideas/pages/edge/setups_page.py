@@ -91,6 +91,7 @@ def main() -> None:
         sizes.append(risk.position_size(plan.side, plan.entry_px, plan.stop_px, row.atr_pct, open_risk=open_risk).shares
                      if plan.side and plan.entry_px else None)
     frame["shares"] = sizes
+    frame["short_risk"] = _short_risk(frame, bars, open_risk)
     frame["moves_with"] = _moves_with(path, frame)
     together = hold_risk.moves_with_summary(list(frame["moves_with"]))
     if together:
@@ -123,7 +124,7 @@ def main() -> None:
     view = view.sort_values("state", key=lambda s: s.map(lambda v: setups.STATE_ORDER.get(v, 99)), kind="stable")
 
     shown = view[
-        ["rank", "source", "ticker", "direction", "state", "evidence", "safety_flags", "moves_with", "price", "entry",
+        ["rank", "source", "ticker", "direction", "state", "evidence", "safety_flags", "short_risk", "moves_with", "price", "entry",
          "target", "stop", "rr", "shares", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
          "iv_rv", "iv_rank", "flags", "score", "author", "url"]
     ]
@@ -158,6 +159,10 @@ def main() -> None:
                 "size", help=f"Shares risking {RISK['risk_per_trade_pct']:g}% of ${RISK['account_size']:,.0f} to the stop "
                              f"(or {RISK['atr_stop_multiple']:g} ATR when the post has none). Set in [risk]."),
             "flags": st.column_config.TextColumn("plan notes"),
+            "short_risk": st.column_config.TextColumn(
+                "short risk", help="A short against a strong uptrend (above rising 20/50-day averages, near its recent "
+                                   "high after a climb, or a new listing near its day-1 high), or a short with no stop. "
+                                   "Shows a stop level and the size and $ risk it gives."),
             "moves_with": st.column_config.TextColumn(
                 "moves with", help=f"A higher-ranked idea or an open journal trade in the same direction whose last 60 "
                                    f"daily returns correlate ≥ {RISK['correlation_threshold']:g} with this one "
@@ -179,7 +184,10 @@ def main() -> None:
         return
     spy = market_data.technicals(bars[bars["symbol"] == "SPY"]) if not bars.empty else {}
     verdict = scorecard_verdicts(path).get((row["source"], edge_store.author_key(row["author"])))
-    checks = risk.checklist(row, regime=spy, flags=row["safety_flags"] or "", author_verdict=verdict)
+    symbol_bars = bars[bars["symbol"] == row["symbol"]] if not bars.empty else bars
+    checks = risk.checklist(row, regime=spy, flags=row["safety_flags"] or "", author_verdict=verdict,
+                            uptrend=hold_risk.uptrend_reasons(symbol_bars) if not symbol_bars.empty else None)
+    short = hold_risk.short_check(parsed.side, parsed.entry_px, parsed.stop_px, symbol_bars, open_risk=open_risk)
     size = risk.position_size(parsed.side, parsed.entry_px, parsed.stop_px, row["atr_pct"], open_risk=open_risk)
     left, right = st.columns([3, 2])
     with left:
@@ -189,6 +197,8 @@ def main() -> None:
     with right:
         st.metric("Position size", f"{size.shares:,} shares", help=size.note)
         st.caption(size.note)
+        if short is not None and short.warn:
+            st.error(short.note)
         if row["safety_flags"]:
             st.warning(row["safety_flags"])
         if row["moves_with"]:
@@ -232,6 +242,21 @@ def _moves_with(path, frame: pd.DataFrame) -> list[str]:
         return hold_risk.moves_with(frame, market_data.load_bars(path, symbols), held=held)
     except Exception:  # noqa: BLE001 - a warning must never break the page
         return [""] * len(frame)
+
+
+def _short_risk(frame: pd.DataFrame, bars: pd.DataFrame, open_risk: float) -> list[str]:
+    """The short-into-strength / no-stop warning per idea ("" for longs and safe shorts)."""
+    by_symbol = {s: g for s, g in bars.groupby("symbol")} if not bars.empty else {}
+    notes = []
+    for row in frame.itertuples(index=False):
+        plan = setups.evaluate(row.direction, row.entry, row.target, row.stop, None)
+        try:
+            check = hold_risk.short_check(plan.side, plan.entry_px, plan.stop_px, by_symbol.get(row.symbol),
+                                          open_risk=open_risk)
+        except Exception:  # noqa: BLE001 - a warning must never break the page
+            check = None
+        notes.append(check.note if check is not None and check.warn else "")
+    return notes
 
 
 def _exposure(path) -> float:

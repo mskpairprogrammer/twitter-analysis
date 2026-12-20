@@ -18,6 +18,7 @@ from trade_ideas.edge import evidence
 from trade_ideas.edge import idea_tracker
 from trade_ideas.core import market_data
 from trade_ideas.core import medallion
+from trade_ideas.edge import hold_risk
 from trade_ideas.edge import risk
 from trade_ideas.core import settings
 from trade_ideas.edge import safety
@@ -245,6 +246,84 @@ class TrackerTests(TempDb):
         self.assertEqual(idea_tracker.auto_journal(self.path, "j", top=3), 1)  # BBB has no stop or target
         journal = edge_store.journal(self.path)
         self.assertEqual((journal["ticker"][0], journal["notes"][0]), ("AAA", "auto: Gemini rank 1"))
+
+
+class ShortIntoStrengthTests(unittest.TestCase):
+    cfg = {"account_size": 10_000, "risk_per_trade_pct": 1.0, "atr_stop_multiple": 2.0, "max_open_positions": 8,
+           "correlation_threshold": 0.7, "max_portfolio_risk_pct": 6.0}
+
+    @staticmethod
+    def new_listing() -> pd.DataFrame:
+        """A fresh IPO: day 1 spikes to a 115 high, dips, then climbs steadily to 112 over 30 sessions."""
+        closes = [105.0] + [90 + i * 0.75 for i in range(29)]  # ends at 111
+        closes[-1] = 112.0
+        highs = [115.0] + [c * 1.01 for c in closes[1:]]
+        return daily("ANT", closes, highs=highs, lows=[c * 0.99 for c in closes])
+
+    @staticmethod
+    def downtrend() -> pd.DataFrame:
+        closes = [150 - i for i in range(80)]
+        return daily("DWN", closes)
+
+    def test_shorting_a_new_listing_near_its_day1_high_with_no_stop_warns_with_a_stop_and_size(self):
+        bars = self.new_listing()
+        reasons = hold_risk.uptrend_reasons(bars)
+        self.assertTrue(any("new listing (30 sessions)" in r and "day-1 high of 115.00" in r for r in reasons))
+        check = hold_risk.short_check("short", 112.0, None, bars, cfg=self.cfg)
+        self.assertTrue(check.warn)
+        self.assertEqual(check.stop_source, "suggested")
+        self.assertAlmostEqual(check.stop, round(115.0 * 1.01, 2))  # just above the recent (day-1) high
+        per_share = check.stop - 112.0
+        self.assertEqual(check.shares, int(100 // per_share))       # 1% of $10,000 to that stop
+        self.assertAlmostEqual(check.risk_dollars, round(check.shares * per_share, 2))
+        self.assertIn("with no stop", check.note)
+        self.assertIn(f"{check.shares:,} shares risk ${check.risk_dollars:,.0f}", check.note)
+
+    def test_a_short_into_strength_with_a_stop_still_warns_and_shows_its_risk(self):
+        check = hold_risk.short_check("short", 112.0, 118.0, self.new_listing(), cfg=self.cfg)
+        self.assertTrue(check.warn)
+        self.assertEqual((check.stop, check.stop_source, check.shares), (118.0, "post", 16))
+        self.assertIn("With the stop at 118.00, 16 shares risk $96.", check.note)
+
+    def test_rising_averages_and_a_climb_to_the_high_count_as_strength(self):
+        closes = [100 * 1.004 ** i for i in range(80)]
+        closes[-20:] = [closes[-21] * (1 + 0.006 * (i + 1)) for i in range(20)]  # +12% into the high
+        reasons = hold_risk.uptrend_reasons(daily("UP", closes))
+        self.assertIn("above its rising 20- and 50-day averages", reasons)
+        self.assertTrue(any("20-day high after a 1" in r for r in reasons))
+
+    def test_a_short_with_a_stop_in_a_downtrend_is_fine_but_without_a_stop_it_warns(self):
+        bars = self.downtrend()
+        self.assertEqual(hold_risk.uptrend_reasons(bars), [])
+        fine = hold_risk.short_check("short", 71.0, 75.0, bars, cfg=self.cfg)
+        self.assertFalse(fine.warn)
+        bare = hold_risk.short_check("short", 71.0, None, bars, cfg=self.cfg)
+        self.assertTrue(bare.warn)
+        self.assertTrue(bare.note.startswith("Short with no stop"))
+        wrong_side = hold_risk.short_check("short", 71.0, 65.0, bars, cfg=self.cfg)  # a "stop" below a short's entry
+        self.assertTrue(wrong_side.warn)
+
+    def test_longs_are_skipped_and_the_entry_defaults_to_the_last_close(self):
+        self.assertIsNone(hold_risk.short_check("long", 112.0, None, self.new_listing(), cfg=self.cfg))
+        self.assertIsNone(hold_risk.short_check("short", None, None, None, cfg=self.cfg))
+        check = hold_risk.short_check("short", None, None, self.new_listing(), cfg=self.cfg)
+        self.assertTrue(check.warn)
+
+    def test_a_full_portfolio_cap_says_there_is_no_room(self):
+        check = hold_risk.short_check("short", 112.0, None, self.new_listing(), cfg=self.cfg, open_risk=600.0)
+        self.assertEqual(check.shares, 0)
+        self.assertIn("the portfolio risk cap leaves no room for it", check.note)
+
+    def test_the_checklist_asks_about_strength_only_for_shorts(self):
+        row = pd.Series({"direction": "short", "entry": "112", "target": "98", "stop": "116", "price": 112.0,
+                         "atr_pct": 3.0})
+        checks = dict(risk.checklist(row, uptrend=["above its rising 20- and 50-day averages"]))
+        self.assertFalse(checks["Not shorting into a strong uptrend"])
+        self.assertTrue(dict(risk.checklist(row, uptrend=[]))["Not shorting into a strong uptrend"])
+        self.assertIsNone(dict(risk.checklist(row))["Not shorting into a strong uptrend"])
+        long_row = row.copy()
+        long_row["direction"], long_row["target"], long_row["stop"] = "long", "120", "108"
+        self.assertNotIn("Not shorting into a strong uptrend", dict(risk.checklist(long_row, uptrend=[])))
 
 
 class RiskTests(TempDb):
