@@ -297,9 +297,9 @@ def run_prices(path: Path, first: str, last: str) -> str:
     """Daily bars for every candidate idea, 5-minute bars for recent tracked ideas, and earnings dates."""
     edge = settings.edge()
     pool = int(edge["candidate_pool"])
-    market = settings.regime()
-    symbols: set[str] = {str(edge["benchmark"]).upper(), "SPY", "QQQ",
-                         str(market["index"]).upper(), str(market["volatility"]).upper()}
+    from trade_ideas.edge import regime  # index, VIX and 10-year yield for the market state
+
+    symbols: set[str] = {str(edge["benchmark"]).upper(), "SPY", "QQQ", *regime.symbols()}
     for source in ("x", "stocktwits"):
         for idea in stocktwits_rankings.top_ideas(path, source=source, limit=pool, start_date=first, end_date=last):
             if (symbol := setups.normalize_symbol(idea.get("ticker"))):

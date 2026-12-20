@@ -390,6 +390,11 @@ REGIME_DEFAULTS: dict[str, Any] = {
     "vix_stressed": 25.0,
     "vix_avg_days": 20,
     "vix_spike_pct": 20.0,
+    "rates": "TNX",
+    "rates_days": 20,
+    "rates_move_bp": 30.0,
+    "mute_min_calls": 20,
+    "mute_min_se": 1.0,
     "hard_filter": False,
 }
 
