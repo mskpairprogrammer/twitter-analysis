@@ -17,6 +17,7 @@ import argparse
 import html
 import json
 import random
+import re
 import sys
 import time
 import urllib.request
@@ -25,6 +26,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
+from urllib.parse import urlsplit
 
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
@@ -244,6 +246,86 @@ def x_handle_from_page(page) -> str | None:
     return handle or None
 
 
+def _tweet_nodes(node: Any) -> Iterable[dict[str, Any]]:
+    """Every `tweet_results.result` in an X GraphQL payload, wherever the timeline nests it."""
+    if isinstance(node, dict):
+        result = (node.get("tweet_results") or {}).get("result") if isinstance(node.get("tweet_results"), dict) else None
+        if isinstance(result, dict):
+            yield result.get("tweet", result)  # TweetWithVisibilityResults wraps the tweet
+            return
+        for value in node.values():
+            yield from _tweet_nodes(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _tweet_nodes(value)
+
+
+def _x_text(tweet: dict[str, Any]) -> str:
+    """A post's text as X shows it: the long-post text if any, without the trailing media link, links expanded."""
+    note = (((tweet.get("note_tweet") or {}).get("note_tweet_results") or {}).get("result") or {}).get("text")
+    details = tweet.get("details") or {}
+    text = note or details.get("full_text") or ""
+    if not note:
+        start, end = (list(details.get("display_text_range") or []) + [0, len(text)])[:2]
+        text = text[int(start):int(end)]
+    for link in tweet.get("url_entities") or []:
+        if link.get("url") and link.get("expanded_url"):
+            text = text.replace(link["url"], link["expanded_url"])
+    return html.unescape(text).strip()
+
+
+def x_likes_from_json(payload: Any):
+    """Liked posts from the JSON X's likes page loads (x.com/i/history/likes, the `likesQuery` call).
+
+    X moved likes there in Dec 2026 with new markup that has none of the old `data-testid` hooks; this data is the
+    same everywhere the page shows it, so it doesn't break when X restyles the page."""
+    from trade_ideas.x import x_trade_scraper as xs
+
+    tweets = []
+    for tweet in _tweet_nodes(payload):
+        tweet_id = str(tweet.get("rest_id") or "")
+        user = (((tweet.get("core") or {}).get("user_results") or {}).get("result") or {}).get("core") or {}
+        handle = str(user.get("screen_name") or "")
+        if not (tweet_id.isdigit() and handle):
+            continue
+        millis = (tweet.get("details") or {}).get("created_at_ms")
+        posted = (datetime.fromtimestamp(int(millis) / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+                  if str(millis or "").isdigit() else None)
+        pictures = []
+        for media in tweet.get("media_entities2") or []:
+            link = media.get("media_url_https") or ""
+            if media.get("type") == "photo" and link.startswith("https://pbs.twimg.com/media/"):
+                base, _, ext = link.rpartition(".")
+                pictures.append((images.x_image_url(f"{base}?format={ext}&name=small"), media.get("ext_alt_text") or ""))
+        quoted = ((tweet.get("quoted_tweet_results") or {}).get("result") or {})
+        quoted = quoted.get("tweet", quoted)
+        values = {item.get("key"): (item.get("value") or {}).get("string_value") or ""
+                  for item in (((tweet.get("card") or {}).get("legacy") or {}).get("binding_values") or [])}
+        card = f"{values.get('vanity_url') or values.get('domain') or ''} {values.get('title') or ''}".strip()
+        tweets.append(xs.Tweet(
+            tweet_id, f"@{handle}", f"https://x.com/{handle}/status/{tweet_id}", _x_text(tweet), posted,
+            tuple(pictures), _x_text(quoted) if quoted else "", card if values.get("title") else "",
+        ))
+    return tweets
+
+
+_JS_STRING = re.compile(r'"((?:[^"\\]|\\.){200,})"')
+
+
+def x_likes_from_html(page_html: str):
+    """The newest likes, which x.com/i/history/likes embeds in its HTML (as an escaped JSON string in a script) instead
+    of loading them; `likesQuery` only brings the older ones as you scroll."""
+    tweets = []
+    for match in _JS_STRING.finditer(page_html):
+        if "tweet_results" not in match.group(1):
+            continue
+        try:
+            tweets.extend(x_likes_from_json(json.loads(json.loads(f'"{match.group(1)}"'))))
+        except ValueError:
+            continue
+    return tweets
+
+
 def collect_x(db, *, full: bool = False, max_scrolls: int | None = None, headless: bool | None = None) -> tuple[int, int]:
     """Scroll your X likes with the saved profile; returns (new, seen)."""
     from playwright.sync_api import sync_playwright
@@ -278,17 +360,35 @@ def collect_x(db, *, full: bool = False, max_scrolls: int | None = None, headles
                 if not handle:
                     raise RuntimeError("Couldn't find your X handle; set [taste] x_handle in config.toml.")
                 set_setting(db, "x_handle", handle)
+            # X's likes page now (x.com/i/history/likes) has no data-testid hooks, so also read the likes from the
+            # data the page loads; the old layout's posts are still read from the page.
+            loaded: list = []
+
+            def on_response(response) -> None:
+                path = urlsplit(response.url).path
+                try:
+                    if path.rsplit("/", 1)[-1] in ("likesQuery", "Likes"):  # older likes, loaded as you scroll
+                        loaded.extend(x_likes_from_json(response.json()))
+                    elif path.rstrip("/") == "/i/history/likes" and response.request.resource_type == "document":
+                        loaded.extend(x_likes_from_html(response.text()))  # the newest likes come with the page
+                except Exception:  # noqa: BLE001 - one unreadable batch must not stop the scroll
+                    pass
+
+            page.on("response", on_response)
             xs.open_feed(context, page, f"https://x.com/{handle}/likes",
                          auto_relogin=bool(settings.get("scraper.auto_relogin")))
-            try:
-                page.locator(xs.TWEET_SELECTOR).first.wait_for(state="attached", timeout=30000)
-            except Exception as error:  # noqa: BLE001
-                raise RuntimeError(f"No liked posts loaded at {page.url} (empty likes, or not signed in).") from error
+            deadline = time.monotonic() + 30
+            while not loaded and not page.locator(xs.TWEET_SELECTOR).count():
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"No liked posts loaded at {page.url} (empty likes, or not signed in).")
+                page.wait_for_timeout(500)
             page.wait_for_timeout(2500)
             stale = 0  # scrolls in a row that showed nothing new to store
             stagnant = 0  # scrolls in a row that showed nothing at all we hadn't seen this run
             for _ in range(scrolls + 1):
-                batch = xs.read_tweets(page, skip_reposts=False, skip_reply_parents=False)
+                batch = list({t.id: t for t in [*xs.read_tweets(page, skip_reposts=False, skip_reply_parents=False),
+                                                 *loaded]}.values())
+                loaded.clear()
                 fresh_on_page = [t for t in batch if t.id not in seen_ids]
                 for tweet in fresh_on_page:  # also for likes stored before images were kept
                     if tweet.images:
@@ -306,7 +406,7 @@ def collect_x(db, *, full: bool = False, max_scrolls: int | None = None, headles
                 if stagnant >= 5 or (not full and stale >= 4 and seen_ids):
                     break
                 try:  # bring the last loaded post into view so X fetches the next batch
-                    page.locator(xs.TWEET_SELECTOR).last.scroll_into_view_if_needed(timeout=5000)
+                    page.locator(f"{xs.TWEET_SELECTOR}, main article").last.scroll_into_view_if_needed(timeout=5000)
                 except Exception:  # noqa: BLE001 - virtualized away mid-scroll; the wheel still moves on
                     pass
                 page.mouse.wheel(0, random.randint(700, 1200))

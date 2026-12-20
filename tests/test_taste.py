@@ -128,6 +128,59 @@ class StocktwitsCollectionTests(TempDb):
             self.assertEqual(likes.counts(db), {"x": 1, "stocktwits": 0})
 
 
+def x_like(tweet_id, handle, text, **extra):
+    """One entry of X's likes data (the `likesQuery` shape), trimmed to the fields that are read."""
+    tweet = {"__typename": "Tweet", "rest_id": tweet_id,
+             "core": {"user_results": {"result": {"core": {"screen_name": handle, "name": handle.title()}}}},
+             "details": {"full_text": text, "display_text_range": [0, len(text)], "created_at_ms": "1797109412000"},
+             **extra}
+    return {"content": {"__typename": "TimelineTimelineItem",
+                        "itemContent": {"__typename": "TimelineTweet", "tweet_results": {"rest_id": tweet_id, "result": tweet}}}}
+
+
+def x_likes_payload(*entries):
+    return {"data": {"user_result_by_rest_id": {"result": {"favorites_by_time_timeline_v2": {"timeline": {
+        "instructions": [{"__typename": "TimelineAddEntries", "entries": [
+            *entries, {"content": {"__typename": "TimelineTimelineCursor", "cursor_type": "Bottom", "value": "c"}}]}]}}}}}}
+
+
+class XLikesDataTests(unittest.TestCase):
+    """X moved likes to x.com/i/history/likes (Dec 2026) with markup that has no data-testid hooks: read its data."""
+
+    def test_likes_data_becomes_the_same_posts_the_page_reader_made(self):
+        text = "S&amp;P setup https://t.co/abc https://t.co/media"
+        payload = x_likes_payload(
+            x_like("101", "BobAtDT", text,
+                   details={"full_text": text, "display_text_range": [0, 30], "created_at_ms": "1797109412000"},
+                   url_entities=[{"url": "https://t.co/abc", "expanded_url": "https://youtu.be/x"}],
+                   media_entities2=[{"type": "photo", "media_url_https": "https://pbs.twimg.com/media/HZ0k.jpg",
+                                     "ext_alt_text": "chart"}],
+                   card={"legacy": {"binding_values": [{"key": "title", "value": {"string_value": "Gold update"}},
+                                                       {"key": "vanity_url", "value": {"string_value": "youtube.com"}}]}}),
+            x_like("102", "firstnameyates", "short", note_tweet={"note_tweet_results": {"result": {"text": "long text"}}},
+                   quoted_tweet_results={"result": {"__typename": "Tweet", "rest_id": "9",
+                                                    "details": {"full_text": "the quoted post"}}}),
+            {"content": {"itemContent": {"tweet_results": {"result": {"__typename": "TweetWithVisibilityResults",
+                                                                       "tweet": x_like("103", "SPXVIX", "wrapped")["content"]["itemContent"]["tweet_results"]["result"]}}}}},
+        )
+        first, second, third = likes.x_likes_from_json(payload)
+        self.assertEqual((first.id, first.author, first.url),
+                         ("101", "@BobAtDT", "https://x.com/BobAtDT/status/101"))
+        self.assertEqual(first.text, "S&P setup https://youtu.be/x")  # media link cut, link expanded, &amp; decoded
+        self.assertEqual(first.posted_at, "2026-12-12T21:03:32.000Z")
+        self.assertEqual(first.images, (("https://pbs.twimg.com/media/HZ0k?format=jpg&name=medium", "chart"),))
+        self.assertEqual(first.card, "youtube.com Gold update")
+        self.assertEqual((second.text, second.quoted), ("long text", "the quoted post"))  # long posts in full
+        self.assertEqual((third.id, third.author), ("103", "@SPXVIX"))
+
+    def test_newest_likes_are_read_from_the_page_html(self):
+        data = json.dumps(x_likes_payload(x_like("201", "JC_GetRichSlow", "2018 repeat? " + "x" * 200)))
+        page = f'<script nonce="n">($R=>$R[30].next({{key:"q",response:{json.dumps(data)}}}))</script>'
+        [post] = likes.x_likes_from_html(page)
+        self.assertEqual((post.id, post.author), ("201", "@JC_GetRichSlow"))
+        self.assertEqual(likes.x_likes_from_html("<html>no likes here</html>"), [])
+
+
 class MathTests(unittest.TestCase):
     def test_sparse_products_match_dense(self):
         rows = [{0: 1.0, 3: 2.0}, {}, {1: 0.5, 3: -1.0}]
