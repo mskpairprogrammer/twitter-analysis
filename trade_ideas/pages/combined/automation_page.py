@@ -9,6 +9,7 @@ import streamlit as st
 from trade_ideas.core import admin_ops
 from trade_ideas.core import analytics
 from trade_ideas.combined import alerts
+from trade_ideas.combined import health
 from trade_ideas.combined import auto_pipeline
 from trade_ideas.core import date_window
 from trade_ideas.core import extractors
@@ -156,6 +157,15 @@ def alerts_section(path) -> None:
             f"before the entry are sent once via: **{', '.join(channels) or 'nothing configured'}**. "
             "Email needs SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD and ALERT_EMAIL_TO in `.env`; a phone push "
             "needs ALERT_NTFY_TOPIC (that sends the alert text to ntfy.sh)."
+        )
+    if settings.health()["enabled"]:
+        problems = health.read_state().get("open") or {}
+        st.caption(
+            f"**Problem alerts** are on: when a step below starts failing, or X likes / YouTube uploads / X posts stop "
+            f"arriving, you're told once via **{', '.join(channels) or 'nothing configured'}**, reminded every "
+            f"{int(settings.health()['remind_hours'])} h while it stays broken, and told when it's fixed "
+            f"(`[health]` in config.toml). Open now: **{len(problems)}**"
+            + (" (" + ", ".join(sorted(problems)) + ")" if problems else "") + "."
         )
     if st.button("Send a test alert", key="alerts_test"):
         ok = [name for name, send in (("Windows pop-up", alerts.windows_toast), ("email", alerts.email),

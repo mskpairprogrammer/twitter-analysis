@@ -356,6 +356,16 @@ correlation_threshold = 0.7     # 60-day return correlation above this counts as
 correlation_top_n = 10          # "moves with" notes compare this many top ideas with each other
 
 # Alerts when a strong setup appears (sent by the pipeline after each ranking).
+[health]
+# After each pipeline run, tell me when a step starts failing (once), remind me while it stays broken, and say when
+# it works again. Sent like [alerts]: Windows pop-up, plus email / ntfy if set in .env (Claude Duet sees the email).
+enabled = true
+remind_hours = 24               # while something stays broken, one reminder this often (never every run)
+notify_recovered = true         # also say when a problem is fixed
+x_likes_stale_days = 3          # quiet failures: no new X likes for this long (0 = don't check)
+youtube_stale_hours = 24        # ... no new YouTube uploads read for this long (0 = don't check)
+x_scrape_zero_runs = 3          # ... this many X scrapes in a row captured 0 posts (0 = don't check)
+
 [alerts]
 enabled = true
 windows_toast = true            # pop-up on this PC
