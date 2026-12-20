@@ -7,7 +7,8 @@
   with the average of all authors as if they had `shrinkage_calls` extra average calls, so a lucky
   2-for-2 author doesn't outrank a steady 60-call one.
 * **Signals, walk-forward.** For each Signal-lab feature bucket (setup detail, stated plan, R:R,
-  confluence, velocity, call vs market trend, market volatility) the effect is measured on older calls and re-measured on the newest
+  confluence, velocity, call vs market trend, market volatility, the stock's own recent move and daily
+  range, and the rest of `scorecard.FEATURES`) the effect is measured on older calls and re-measured on the newest
   `oos_fraction` of calls. Only buckets whose effect has the same sign in both halves, is more than
   one standard error from zero in each, and has enough calls in each, count; the smaller of the two
   effects is used, shrunk the same way.
@@ -26,6 +27,7 @@ import pandas as pd
 
 from trade_ideas.edge import edge_store
 from trade_ideas.core import market_data
+from trade_ideas.edge import price_signals
 from trade_ideas.edge import regime
 from trade_ideas.edge import scorecard
 from trade_ideas.core import settings
@@ -46,6 +48,7 @@ class Evidence:
     notes: dict[tuple[str, str], str] = field(default_factory=dict)
     regimes: pd.DataFrame = field(default_factory=pd.DataFrame)  # regime.table: one row per index trading day
     vols: pd.DataFrame = field(default_factory=pd.DataFrame)  # vol.table: daily option snapshots per ticker
+    prices: pd.DataFrame = field(default_factory=pd.DataFrame)  # price_signals.table: momentum and range per close
 
     @property
     def available(self) -> bool:
@@ -54,7 +57,9 @@ class Evidence:
 
 # Features measured in the Signal lab but never added to an idea's evidence score: the author's own
 # record already depends on the source, so adding a source effect on top counts the same thing twice.
-NOT_STACKED = {"source"}
+# The author's record so far is the same record again, measured at each call. Crowd mood counts the same
+# other authors as confluence (plus those calling the other way), so stacking both counts them twice.
+NOT_STACKED = {"source", "author_record", "crowd_mood"}
 
 
 def walk_forward(outcomes: pd.DataFrame, column: str, *, oos_fraction: float, min_calls: int, k: float,
@@ -124,8 +129,9 @@ def build(path: Path, *, bars: pd.DataFrame | None = None, calls: pd.DataFrame |
         scores = scorecard.collect_scores(path)
         regimes = regime.table(bars)
         vols = _vols(path)
+        prices = price_signals.table(bars)
         outcomes = scorecard.compute_outcomes(calls, bars)
-        outcomes = scorecard.add_features(outcomes, universe, scores, regimes, vols)
+        outcomes = scorecard.add_features(outcomes, universe, scores, regimes, vols, prices)
     except Exception:  # noqa: BLE001 - evidence is enrichment; a failure falls back to detail ranking
         return Evidence(horizon=horizon)
     column, label = scorecard.pick_basis(outcomes, horizon)
@@ -135,7 +141,8 @@ def build(path: Path, *, bars: pd.DataFrame | None = None, calls: pd.DataFrame |
         outcomes[column] = outcomes[column].clip(-cap, cap)
     scored = outcomes[outcomes[column].notna()] if column in outcomes else outcomes.iloc[0:0]
     if scored.empty:
-        return Evidence(horizon=horizon, basis=label, universe=universe, scores=scores, regimes=regimes, vols=vols)
+        return Evidence(horizon=horizon, basis=label, universe=universe, scores=scores, regimes=regimes, vols=vols,
+                        prices=prices)
     global_mean = float(scored[column].mean())
     authors = {}
     for (source, key), group in scored.groupby(["source", "author_key"]):
@@ -149,7 +156,8 @@ def build(path: Path, *, bars: pd.DataFrame | None = None, calls: pd.DataFrame |
     card = scorecard.author_scorecard(outcomes)
     verdicts = scorecard.verdict_map(card)
     notes = {(r.source, r.author_key): n for r in card.itertuples(index=False) if (n := scorecard.author_note(r))}
-    return Evidence(horizon, label, global_mean, authors, effects, oos, universe, scores, verdicts, notes, regimes, vols)
+    return Evidence(horizon, label, global_mean, authors, effects, oos, universe, scores, verdicts, notes, regimes, vols,
+                    prices)
 
 
 def _dates(frame: pd.DataFrame) -> list[str]:
@@ -194,7 +202,8 @@ def score(ev: Evidence, ideas: pd.DataFrame) -> pd.DataFrame:
         # with no post time is scored as of now, so every call already stored counts.
         "posted_at": _post_times(out),
     })
-    features = scorecard.add_features(calls, ev.universe, ev.scores, ev.regimes, ev.vols) if ev.effects else calls
+    features = (scorecard.add_features(calls, ev.universe, ev.scores, ev.regimes, ev.vols, ev.prices)
+                if ev.effects else calls)
     # The validated effects are measured one at a time and overlap, so their sum is capped.
     cap = float(settings.edge()["max_feature_boost_pct"])
     evidence, notes, verdicts = [], [], []

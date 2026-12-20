@@ -29,6 +29,7 @@ from trade_ideas.edge import basis
 from trade_ideas.edge import edge_store
 from trade_ideas.core import markets
 from trade_ideas.core import medallion
+from trade_ideas.edge import price_signals
 from trade_ideas.edge import regime
 from trade_ideas.core import settings
 from trade_ideas.edge import setups
@@ -526,7 +527,32 @@ FEATURES = {
     "vix_spike": "VIX spike vs its recent average",
     "basis": "What the call is based on",
     "iv_rv": "Implied vs realized volatility",
+    "crowd_mood": "Other authors' lean on the market (prior 3 days)",
+    "momentum": "Call vs the stock's own recent move",
+    "stock_vol": "Stock's daily range (ATR % of price)",
+    "author_record": "Author's record so far (calls closed before this one)",
 }
+
+# Each feature's buckets from least to most, where there is a natural order. Rank correlation with the
+# forward return (the information coefficient, IC) is measured over these; buckets not listed (such as
+# "not reviewed" or "unknown") are left out of the IC. Features without an order only get a spread.
+BUCKET_ORDER = {
+    "detail_score": ["0-39", "40-59", "60-79", "80-100"],
+    "plan": ["no levels", "partial levels", "entry + target/stop"],
+    "rr_bucket": ["<1", "1-1.5", "1.5-2", "2-3", "3+"],
+    "confluence": ["alone", "+1 author", "+2 or more"],
+    "sources": ["this source only", "+1 source", "+2 sources"],
+    "velocity": ["normal", "spike"],
+    "with_market": ["against", "chop", "with"],
+    "vol_regime": ["calm", "normal", "stressed"],
+    "vix_spike": ["normal", "spike"],
+    "iv_rv": ["IV below realized", "IV near realized", "IV above realized"],
+    "crowd_mood": ["crowd against", "crowd split", "crowd agrees"],
+    "momentum": price_signals.MOMENTUM_ORDER,
+    "author_record": ["losing record", "about flat", "winning record"],
+}
+# Features whose IC is measured on a number rather than on bucket order (same calls as the ordered buckets).
+NUMERIC_FEATURES = {"author_record": "author_prior"}
 
 
 def _bucket_score(value: Any) -> str:
@@ -544,12 +570,13 @@ def _bucket_rr(rr: float | None) -> str:
 
 def add_features(
     calls: pd.DataFrame, universe: pd.DataFrame, scores: pd.DataFrame, regimes: pd.DataFrame | None = None,
-    vols: pd.DataFrame | None = None,
+    vols: pd.DataFrame | None = None, prices: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Tag each call with signals known at call time: detail score, plan, R:R, confluence, velocity,
     the market regime and VIX spike from the close before the call (`regimes` from `regime.table`),
     what the post says the call rests on (`basis`), and the ticker's implied vs realized volatility
-    from the newest option snapshot before the call's day (`vols` from `vol.table`).
+    from the newest option snapshot before the call's day (`vols` from `vol.table`), and the stock's own
+    recent move and daily range from the close before the call (`prices` from `price_signals.table`).
 
     Agreement counts calls from the 3 days before and from earlier the same day. A same-day call
     counts only when both posts have a time and the other one came first, so a call made later that
@@ -568,6 +595,7 @@ def add_features(
     from trade_ideas.edge import vol  # here, not at the top: vol is optional context
 
     out["iv_rv"] = vol.tag(vols, out["ticker"], out["call_date"])
+    out["momentum"], out["stock_vol"] = price_signals.tag(prices, out["ticker"], out["call_date"], out["direction"])
     spike = float(settings.edge()["velocity_spike"])
     score_map = {(r.source, r.message_id): r for r in scores.itertuples(index=False)} if not scores.empty else {}
     detail, plan, rr_bucket = [], [], []
@@ -601,7 +629,7 @@ def add_features(
             )
         for market, idx in universe.groupby("market").groups.items():
             base_groups[market] = np.sort(ordinals.loc[idx].to_numpy())
-    confluence, sources, velocity = [], [], []
+    confluence, sources, velocity, crowd = [], [], [], []
     own_posted = out["posted_at"] if "posted_at" in out else pd.Series(None, index=out.index)
     for market, direction, day, key, source, posted in zip(_markets(out), out["direction"], out["call_date"],
                                                            out["author_key"], out["source"], own_posted):
@@ -613,6 +641,8 @@ def add_features(
         prior = list(range(lo, today)) + [i for i in range(today, hi)
                                           if mine is not None and times[i] is not None and times[i] < mine]
         others = {authors[i] for i in prior if authors[i] != key}
+        crowd.append(_crowd_mood(len(others), _opposite_authors(groups.get((market, -int(direction))), ordinal,
+                                                                    mine, key)))
         confluence.append("alone" if not others else "+1 author" if len(others) == 1 else "+2 or more")
         elsewhere = {origins[i] for i in prior if origins[i] != source}
         sources.append("this source only" if not elsewhere else f"+{len(elsewhere)} source"
@@ -623,7 +653,29 @@ def add_features(
         expected = baseline / 14 * 3
         velocity.append("spike" if recent >= 3 and recent >= spike * max(expected, 0.5) else "normal")
     out["confluence"], out["sources"], out["velocity"] = confluence, sources, velocity
+    out["crowd_mood"] = crowd
     return out
+
+
+def _opposite_authors(group, ordinal: int, mine: datetime | None, key: str) -> int:
+    """Other authors calling the other way on the market in the same prior window as `confluence`."""
+    if group is None:
+        return 0
+    dates, authors, _origins, times = group
+    lo, today = np.searchsorted(dates, ordinal - 3), np.searchsorted(dates, ordinal, side="left")
+    hi = np.searchsorted(dates, ordinal, side="right")
+    prior = list(range(lo, today)) + [i for i in range(today, hi)
+                                      if mine is not None and times[i] is not None and times[i] < mine]
+    return len({authors[i] for i in prior if authors[i] != key})
+
+
+def _crowd_mood(same: int, opposite: int) -> str:
+    """Which way the other authors lean relative to this call: two to one either way, or split."""
+    if same + opposite == 0:
+        return "no other calls"
+    if same >= 2 * opposite:
+        return "crowd agrees"
+    return "crowd against" if opposite >= 2 * same else "crowd split"
 
 
 def _basis(out: pd.DataFrame, universe: pd.DataFrame) -> list[str]:
@@ -685,6 +737,135 @@ def signal_table(outcomes: pd.DataFrame, horizon: int, basis: str = "excess") ->
     frame.attrs["overall_hit_rate"] = overall
     frame.attrs["scored"] = len(scored)
     return frame
+
+
+SCORECARD_HORIZONS = (5, 10, 20)
+
+
+def _spearman(x: pd.Series, y: pd.Series) -> float | None:
+    """Rank correlation (ties share their average rank); None with fewer than 3 points or no spread."""
+    pair = pd.DataFrame({"x": x, "y": y}).dropna()
+    if len(pair) < 3:
+        return None
+    rx, ry = pair["x"].rank(method="average"), pair["y"].rank(method="average")
+    if rx.std(ddof=0) == 0 or ry.std(ddof=0) == 0:
+        return None
+    return float(np.corrcoef(rx, ry)[0, 1])
+
+
+MIN_WEEK_CALLS = 5   # calls a week needs before its rank correlation counts
+MIN_WEEKS = 4        # weeks with a correlation before an IC is shown
+
+
+def _weekly_ic(x: pd.Series, y: pd.Series, days: pd.Series, horizon: int) -> tuple[float | None, float | None]:
+    """``(ic, t)``: the average of each week's rank correlation, and how sure that average is.
+
+    Calls made on the same days ride the same market moves, and holds longer than a week overlap, so
+    pooling every call as if it were independent overstates the evidence. Each week is one reading
+    instead, and the t-statistic counts only as many weeks as there are non-overlapping holds
+    (a 20-day hold: one week in four)."""
+    frame = pd.DataFrame({"x": x, "y": y, "day": days}).dropna()
+    if frame.empty:
+        return None, None
+    week = pd.to_datetime(frame["day"], errors="coerce").dt.to_period("W")
+    readings = []
+    for _week, group in frame.groupby(week):
+        if len(group) >= MIN_WEEK_CALLS:
+            ic = _spearman(group["x"], group["y"])
+            if ic is not None:
+                readings.append(ic)
+    if len(readings) < MIN_WEEKS:
+        return None, None
+    values = np.array(readings, dtype=float)
+    mean = float(values.mean())
+    sd = float(values.std(ddof=1))
+    independent = len(values) * 5 / max(int(horizon), 5)  # non-overlapping holds among the weeks
+    if sd == 0 or independent < 2:
+        return mean, None
+    return mean, mean / sd * math.sqrt(independent)
+
+
+def signal_scorecard(outcomes: pd.DataFrame, horizons: tuple[int, ...] = SCORECARD_HORIZONS,
+                     basis: str = "excess", *, min_bucket: int = 10, cap: float | None = None,
+                     main_horizon: int | None = None) -> pd.DataFrame:
+    """One row per feature: does it predict returns over 5, 10 and 20 trading days?
+
+    * ``spread_<h>d``: average return of the best bucket minus the worst (buckets with `min_bucket` calls).
+    * ``ic_<h>d``: rank correlation between the bucket order (or the number, for the author record) and
+      the forward return, measured week by week and averaged (see `_weekly_ic`). Positive means more of
+      the feature, better calls.
+    * ``reads``: ``Steady`` when the IC has one sign at every hold and is at least 2 standard errors from
+      zero at each, counting weeks (not calls) and only non-overlapping holds; ``Noisy`` otherwise; ``No order`` for features whose buckets have none (spread only);
+      ``No IC yet`` for an ordered feature with no IC at any hold (all its calls in one bucket, or too few
+      weeks with enough calls); ``Too few calls`` below twice `min_bucket`.
+    Single-call returns are capped at ±`cap` % (default: the edge setting ``return_cap_pct``)."""
+    cfg = settings.edge()
+    cap = float(cfg["return_cap_pct"] if cap is None else cap)
+    main = int(cfg["scorecard_horizon"] if main_horizon is None else main_horizon)
+    horizons = tuple(h for h in horizons if f"ret_{h}d" in outcomes)
+    if main not in horizons and horizons:
+        main = horizons[len(horizons) // 2]
+    cols = ["feature", "key", "calls", *[f"spread_{h}d" for h in horizons], *[f"ic_{h}d" for h in horizons],
+            "ic_t", "best_bucket", "reads"]
+    if outcomes.empty or not horizons:
+        return pd.DataFrame(columns=cols)
+    rows = []
+    for feature, title in FEATURES.items():
+        if feature not in outcomes or outcomes[feature].isna().all():
+            continue
+        row: dict[str, Any] = {"feature": title, "key": feature}
+        order = price_signals.vol_labels() if feature == "stock_vol" else BUCKET_ORDER.get(feature)
+        numeric = NUMERIC_FEATURES.get(feature)
+        signs, strong, counts, best = [], [], [], None
+        main_t = None
+        for horizon in horizons:
+            column, _label = pick_basis(outcomes, horizon, basis)
+            scored = outcomes[outcomes[column].notna()]
+            returns = scored[column].clip(-cap, cap)
+            buckets = scored[feature].astype(str)
+            means = returns.groupby(buckets).agg(["mean", "size"])
+            means = means[means["size"] >= min_bucket]
+            row[f"spread_{horizon}d"] = (round(float(means["mean"].max() - means["mean"].min()), 2)
+                                         if len(means) >= 2 else None)
+            if horizon == main and len(means):
+                best = str(means["mean"].idxmax())
+            ic = t = None
+            if order:
+                inside = buckets.isin(order)
+                if numeric and numeric in scored:
+                    x = scored.loc[inside, numeric].astype(float)
+                else:
+                    x = buckets[inside].map({b: i for i, b in enumerate(order)}).astype(float)
+                n = int(inside.sum())
+                ic, t = _weekly_ic(x, returns[inside], scored.loc[inside, "call_date"], horizon)
+                counts.append(n)
+                if ic is not None:
+                    signs.append(np.sign(ic))
+                    strong.append(t is not None and abs(t) >= 2)
+            else:
+                counts.append(len(scored))
+            row[f"ic_{horizon}d"] = None if ic is None else round(ic, 3)
+            if horizon == main:
+                main_t = t
+        row["calls"] = int(max(counts)) if counts else 0
+        row["ic_t"] = None if main_t is None else round(main_t, 1)
+        row["best_bucket"] = best
+        if row["calls"] < 2 * min_bucket:
+            row["reads"] = "Too few calls"
+        elif not order:
+            row["reads"] = "No order"
+        elif not signs:
+            row["reads"] = "No IC yet"  # ordered, but every call sits in one bucket or too few weeks have enough calls
+        elif signs and len(signs) == len(horizons) and len(set(signs)) == 1 and all(strong):
+            row["reads"] = "Steady"
+        else:
+            row["reads"] = "Noisy"
+        rows.append(row)
+    frame = pd.DataFrame(rows, columns=cols)
+    rank = {"Steady": 0, "Noisy": 1, "No IC yet": 2, "No order": 3, "Too few calls": 4}
+    strength = pd.to_numeric(frame[f"ic_{main}d"], errors="coerce").abs() if f"ic_{main}d" in frame else 0
+    frame = frame.assign(_r=frame["reads"].map(rank), _s=strength).sort_values(["_r", "_s"], ascending=[True, False])
+    return frame.drop(columns=["_r", "_s"]).reset_index(drop=True)
 
 
 # ------------------------------------------------------------------ confluence

@@ -13,8 +13,15 @@ trades them like a small account:
 * **Older vs newer.** The same rule is also run separately on the older calls and the newest
   `oos_fraction`, so a rule that only worked on old data shows it.
 
-Equity moves when a trade closes (open trades aren't marked to market), so the drawdown is measured
-on closed trades and understates swings while positions are open.
+* **Marked daily.** With the stocks' daily bars, open trades are marked at each close, so the curve,
+  Sharpe and drawdown include swings while positions are open (without bars, equity only moves when a
+  trade closes, and the drawdown understates them).
+* **Optional ATR stop.** A stop `stop_atr` ATRs from the entry (ATR from the 14 sessions before the
+  fill, so nothing from the trade itself). A bar that opens past the stop exits at that open, not at
+  the stop price: gaps are charged in full. A call whose stock has too little history before the fill
+  for an ATR is skipped (and the reason recorded), never traded without the stop.
+* **Period by period.** The calls are also cut into `folds` stretches of equal size and the rule is run
+  on each alone, so one lucky stretch can't carry the result.
 """
 
 from __future__ import annotations
@@ -43,6 +50,10 @@ class Rule:
     max_positions: int = 10
     max_new_per_day: int = 5
     slippage_bps: float = 10.0
+    stop_atr: float = 0.0                               # stop this many ATRs from the entry (0 = hold to the end)
+    folds: int = 4                                      # stretches the calls are cut into for the period check
+
+ATR_DAYS = 14
 
 
 def timing(frame: pd.DataFrame, calendar: list[str], horizon: int) -> pd.DataFrame:
@@ -70,19 +81,64 @@ def prior_record(frame: pd.DataFrame, column: str, *, k: float, cap: float) -> p
     out["prior_calls"], out["prior_score"] = 0, 0.0
     if out.empty:
         return out
-    scored = out[out[column].notna() & out["exit_date"].notna() & out["fill_date"].notna()]
-    for _key, group in out.groupby(["source", "author_key"]).groups.items():
-        mine = scored.loc[scored.index.intersection(group)].sort_values("exit_date", kind="stable")
-        if mine.empty:
+    # Positional arrays, one pass per author: per-group DataFrame writes were most of the backtest's time.
+    values = pd.to_numeric(out[column], errors="coerce").clip(-cap, cap).to_numpy(dtype=float)
+    exits = out["exit_date"].to_numpy(dtype=object)
+    fills = out["fill_date"].to_numpy(dtype=object)
+    has_fill = pd.notna(fills)
+    usable = ~np.isnan(values) & pd.notna(exits) & has_fill
+    counts_all = np.zeros(len(out), dtype=int)
+    scores_all = np.zeros(len(out), dtype=float)
+    for positions in out.groupby(["source", "author_key"], sort=False).indices.values():
+        mine = positions[usable[positions]]
+        if not len(mine):
             continue
-        exits = mine["exit_date"].astype(str).to_numpy()
-        sums = np.concatenate([[0.0], np.cumsum(mine[column].clip(-cap, cap).to_numpy(dtype=float))])
-        fills = out.loc[group, "fill_date"]
-        known = fills.notna()
-        counts = np.zeros(len(group), dtype=int)
-        counts[known.to_numpy()] = np.searchsorted(exits, fills[known].astype(str).to_numpy(), side="left")
-        out.loc[group, "prior_calls"] = counts
-        out.loc[group, "prior_score"] = np.round(np.divide(sums[counts], counts + k, out=np.zeros(len(counts)), where=counts > 0), 3)
+        mine = mine[np.argsort(exits[mine].astype(str), kind="stable")]
+        sums = np.concatenate([[0.0], np.cumsum(values[mine])])
+        known = positions[has_fill[positions]]
+        counts = np.searchsorted(exits[mine].astype(str), fills[known].astype(str), side="left")
+        counts_all[known] = counts
+        scores_all[known] = np.round(np.divide(sums[counts], counts + k, out=np.zeros(len(counts)), where=counts > 0), 3)
+    out["prior_calls"], out["prior_score"] = counts_all, scores_all
+    return out
+
+
+AUTHOR_RECORD_EDGE_PCT = 0.25  # shrunk record beyond +/- this % counts as winning / losing
+AUTHOR_RECORD_MIN_CALLS = 3
+
+
+def trading_calendar(bars: pd.DataFrame, benchmark: str | None = None) -> list[str]:
+    """Sessions from the benchmark's bars, else every day any symbol traded."""
+    if bars.empty:
+        return []
+    benchmark = (benchmark or str(settings.edge().get("benchmark") or "SPY")).upper()
+    calendar = sorted(bars.loc[bars["symbol"] == benchmark, "bar_date"].astype(str).unique())
+    return calendar or sorted(bars["bar_date"].astype(str).unique())
+
+
+def add_author_record(frame: pd.DataFrame, calendar: list[str], *, horizon: int | None = None,
+                      basis: str = "excess") -> pd.DataFrame:
+    """Tag each call with the author's record at the time: ``author_record`` (bucket) and ``author_prior``.
+
+    Only the author's calls whose `horizon`-day exit came before this call's entry count, shrunk toward
+    zero as in the strategy backtest, so the tag never uses an outcome that wasn't known yet."""
+    cfg = settings.edge()
+    horizon = int(cfg["scorecard_horizon"] if horizon is None else horizon)
+    out = frame.copy()
+    if out.empty:
+        return out.assign(author_record=pd.Series(dtype=object), author_prior=pd.Series(dtype=float))
+    column, _label = scorecard.pick_basis(out, horizon, basis)
+    if column not in out:
+        return out.assign(author_record="fewer than 3 closed calls", author_prior=np.nan)
+    timed = prior_record(timing(out, calendar, horizon), column, k=float(cfg["shrinkage_calls"]),
+                         cap=float(cfg["return_cap_pct"]))
+    calls, prior = timed["prior_calls"].to_numpy(), timed["prior_score"].to_numpy(dtype=float)
+    enough = calls >= AUTHOR_RECORD_MIN_CALLS
+    edge = AUTHOR_RECORD_EDGE_PCT
+    out["author_record"] = np.where(~enough, f"fewer than {AUTHOR_RECORD_MIN_CALLS} closed calls",
+                                    np.where(prior > edge, "winning record",
+                                             np.where(prior < -edge, "losing record", "about flat")))
+    out["author_prior"] = np.where(enough, prior, np.nan)
     return out
 
 
@@ -110,45 +166,181 @@ def candidates(frame: pd.DataFrame, rule: Rule, calendar: list[str]) -> pd.DataF
     return out.sort_values(["fill_date", "prior_score"], ascending=[True, False], kind="stable")
 
 
+def _bars_by_symbol(bars: pd.DataFrame) -> dict[str, dict[str, np.ndarray]]:
+    """Each symbol's bars as plain arrays, sorted by date, built once per backtest (not once per trade)."""
+    if bars.empty or "close" not in bars:
+        return {}
+    # One sort and plain arrays for all symbols, then split at each symbol's first row: much faster than
+    # sorting group by group.
+    frame = bars.assign(symbol=bars["symbol"].astype(str), bar_date=bars["bar_date"].astype(str))
+    frame = frame.sort_values(["symbol", "bar_date"], kind="stable").drop_duplicates(["symbol", "bar_date"], keep="last")
+    symbols = frame["symbol"].to_numpy(dtype=object)
+    columns = {"date": frame["bar_date"].to_numpy(dtype=object), "close": frame["close"].to_numpy(dtype=float)}
+    columns["open"] = frame["open"].to_numpy(dtype=float) if "open" in frame else columns["close"]
+    if {"high", "low"}.issubset(frame.columns):
+        columns["high"], columns["low"] = frame["high"].to_numpy(dtype=float), frame["low"].to_numpy(dtype=float)
+    starts = np.flatnonzero(np.r_[True, symbols[1:] != symbols[:-1]]) if len(symbols) else np.array([], dtype=int)
+    ends = np.r_[starts[1:], len(symbols)]
+    return {str(symbols[a]): {name: values[a:b] for name, values in columns.items()} for a, b in zip(starts, ends)}
+
+
+def _path(group: dict[str, np.ndarray] | None, fill: str, exit_: str, entry_date: str,
+          mode: str) -> dict[str, Any] | None:
+    """The bars a trade lives through: entry price (same rule as the scorecard), then fill..exit bars."""
+    if group is None or not len(group["date"]):
+        return None
+    dates = group["date"]
+    start = int(np.searchsorted(dates, fill))
+    stop = int(np.searchsorted(dates, exit_, side="right"))
+    if start >= len(dates) or dates[start] != fill or stop <= start:
+        return None
+    open_mode = mode == "open" or fill != entry_date
+    opening = group["open"][start]
+    base = float(opening) if open_mode and np.isfinite(opening) else float(group["close"][start])
+    if not base or not np.isfinite(base):
+        return None
+    return {"group": group, "start": start, "stop": stop, "base": base, "open_mode": open_mode}
+
+
+def _atr(group: dict[str, np.ndarray], before: int, days: int = ATR_DAYS) -> float | None:
+    """Average true range of the `days` sessions before index `before` (None without highs and lows)."""
+    if "high" not in group or before < days + 1:
+        return None
+    window = slice(before - days, before)
+    high, low = group["high"][window], group["low"][window]
+    prev = group["close"][before - days - 1:before - 1]
+    true_range = np.maximum.reduce([high - low, np.abs(high - prev), np.abs(low - prev)])
+    value = float(np.mean(true_range))
+    return value if np.isfinite(value) and value > 0 else None
+
+
+def _walk(path: dict[str, Any], direction: int, stop_atr: float) -> tuple[pd.Series, str | None]:
+    """Signed % move from the entry at each close, cut at the stop. Returns (marks, stop_date or None).
+
+    The stop is checked from the fill bar for an open entry (the low came after the open) and from the
+    next bar for a close entry. A bar that opens beyond the stop exits at its open."""
+    group, start, end, base = path["group"], path["start"], path["stop"], path["base"]
+    window = slice(start, end)
+    marks = (group["close"][window] / base - 1) * direction * 100
+    dates = group["date"][window]
+    atr = _atr(group, start) if stop_atr > 0 else None
+    if atr is None:
+        return pd.Series(marks, index=dates), None
+    level = base - direction * stop_atr * atr
+    opens, lows, highs = group["open"][window], group["low"][window], group["high"][window]
+    first = 0 if path["open_mode"] else 1
+    gapped = (opens <= level) if direction > 0 else (opens >= level)
+    touched = (lows <= level) if direction > 0 else (highs >= level)
+    hits = np.flatnonzero((gapped | touched)[first:])
+    if not len(hits):
+        return pd.Series(marks, index=dates), None
+    i = int(hits[0]) + first
+    price = opens[i] if gapped[i] else level
+    marks = np.append(marks[:i], (price / base - 1) * direction * 100)
+    return pd.Series(marks, index=dates[:i + 1]), str(dates[i])
+
+
+def with_paths(picks: pd.DataFrame, bars: pd.DataFrame, rule: Rule, benchmark: str) -> pd.DataFrame:
+    """Add each pick's daily `marks` (signed %, before costs) and apply the optional ATR stop.
+
+    A stopped trade gets its new `exit_date`, `stopped` = True and a `pnl_pct` from the stop (or the
+    gapped open), hedged with the benchmark over the shortened hold when the rule is hedged.
+
+    With a stop in the rule, a pick whose stop can't be set (fewer than ``ATR_DAYS + 1`` sessions of the
+    stock's bars before the fill, or no bars at all) gets ``no_stop`` = True and is skipped by `simulate`,
+    so the result never mixes stopped trades with ones quietly held to the end."""
+    out = picks.copy()
+    out["marks"], out["stopped"] = None, False
+    wants_stop = float(rule.stop_atr) > 0
+    out["no_stop"] = wants_stop
+    by_symbol = _bars_by_symbol(bars)
+    if out.empty or not by_symbol:
+        return out
+    hedged = rule.basis == "excess" and "excess" in scorecard.pick_basis(picks, rule.horizon, rule.basis)[1]
+    bench = by_symbol.get(benchmark)
+    cost = 2 * float(rule.slippage_bps) / 100
+    marks_col, stopped_col, no_stop_col = [], [], []
+    exits, pnls = out["exit_date"].tolist(), out["pnl_pct"].astype(float).tolist()
+    for position, row in enumerate(out.itertuples()):
+        args = (str(row.fill_date), str(row.exit_date), str(row.entry_date), str(row.entry_mode))
+        path = _path(by_symbol.get(str(row.ticker)), *args)
+        marks, stop_date, no_stop = None, None, wants_stop
+        if path is not None:
+            if wants_stop:
+                no_stop = _atr(path["group"], path["start"]) is None
+            direction = int(np.sign(row.direction)) or 1
+            marks, stop_date = _walk(path, direction, float(rule.stop_atr))
+            if hedged:
+                bench_path = _path(bench, *args)
+                if bench_path is None:
+                    # No benchmark bar to hedge the marks with. A trade the stop would have cut can't be
+                    # scored here, so with a stop it is skipped rather than held to the end unstopped.
+                    marks, stop_date, no_stop = None, None, wants_stop
+                else:
+                    moves, _ = _walk(bench_path, direction, 0.0)
+                    marks = marks - moves.reindex(marks.index).ffill().fillna(0.0)
+        if stop_date is not None:
+            exits[position] = stop_date
+            pnls[position] = float(marks.iloc[-1]) - cost
+        marks_col.append(marks)
+        stopped_col.append(stop_date is not None)
+        no_stop_col.append(no_stop)
+    out["marks"], out["stopped"], out["no_stop"] = marks_col, stopped_col, no_stop_col
+    out["exit_date"], out["pnl_pct"] = exits, pnls
+    return out.sort_values(["fill_date", "prior_score"], ascending=[True, False], kind="stable")
+
+
 def simulate(picks: pd.DataFrame, rule: Rule, calendar: list[str]) -> dict[str, Any]:
     """Trade the picks in order; returns trades (with taken/skip reason), a daily equity curve and stats."""
     trades = picks.copy()
     trades["taken"], trades["skip"] = False, ""
     equity, start = 100.0, 100.0
-    open_heap: list[tuple[str, int, float, float]] = []  # (exit_date, row, alloc, pnl_pct)
+    open_heap: list[tuple[str, int, float, float]] = []  # (exit_date, position, alloc, pnl_pct)
     held: dict[str, int] = {}
     closes: list[tuple[str, float]] = []
     open_counts: list[int] = []
     new_today: dict[str, int] = {}
+    allocs: dict[Any, float] = {}
+
+    tickers = trades["ticker"].tolist()
+    taken_col, skip_col = [False] * len(trades), [""] * len(trades)
+    no_stop = trades["no_stop"].astype(bool).tolist() if "no_stop" in trades else [False] * len(trades)
 
     def close_before(day: str | None) -> None:
         nonlocal equity
         while open_heap and (day is None or open_heap[0][0] < day):
-            exit_date, row, alloc, pnl = heapq.heappop(open_heap)
+            exit_date, position, alloc, pnl = heapq.heappop(open_heap)
             equity += alloc * pnl / 100
-            ticker = trades.at[row, "ticker"]
+            ticker = tickers[position]
             held[ticker] -= 1
             if not held[ticker]:
                 del held[ticker]
             closes.append((exit_date, equity))
 
-    for row, pick in trades.iterrows():
-        day = str(pick["fill_date"])
+    # Plain lists, not a DataFrame write per row: the backtest runs this once per period and stretch.
+    rows = zip(trades.index, trades["fill_date"].astype(str), trades["exit_date"].astype(str),
+               trades["pnl_pct"].astype(float))
+    for position, (row, day, exit_date, pnl) in enumerate(rows):
+        ticker = tickers[position]
         close_before(day)
-        if new_today.get(day, 0) >= int(rule.max_new_per_day):
-            trades.at[row, "skip"] = "daily limit"
+        if no_stop[position]:
+            skip_col[position] = f"no stop: under {ATR_DAYS + 1} sessions of prices before entry"
+        elif new_today.get(day, 0) >= int(rule.max_new_per_day):
+            skip_col[position] = "daily limit"
         elif len(open_heap) >= int(rule.max_positions):
-            trades.at[row, "skip"] = "account full"
-        elif pick["ticker"] in held:
-            trades.at[row, "skip"] = "already holding"
+            skip_col[position] = "account full"
+        elif ticker in held:
+            skip_col[position] = "already holding"
         else:
             alloc = equity / int(rule.max_positions)
-            heapq.heappush(open_heap, (str(pick["exit_date"]), row, alloc, float(pick["pnl_pct"])))
-            held[pick["ticker"]] = held.get(pick["ticker"], 0) + 1
+            allocs[row] = alloc
+            heapq.heappush(open_heap, (exit_date, position, alloc, pnl))
+            held[ticker] = held.get(ticker, 0) + 1
             new_today[day] = new_today.get(day, 0) + 1
-            trades.at[row, "taken"] = True
+            taken_col[position] = True
             open_counts.append(len(open_heap))
     close_before(None)
+    trades["taken"], trades["skip"] = taken_col, skip_col
 
     taken = trades[trades["taken"]]
     curve = pd.Series(dtype=float)
@@ -159,7 +351,27 @@ def simulate(picks: pd.DataFrame, rule: Rule, calendar: list[str]) -> dict[str, 
         curve.iloc[0] = start
         curve.update(points)
         curve = curve.ffill()
-    return {"trades": trades, "curve": curve, "stats": stats(curve, taken, open_counts)}
+        curve = curve + _open_marks(taken, allocs, days, float(rule.slippage_bps))
+    marked = bool(len(taken)) and "marks" in taken and taken["marks"].map(lambda m: m is not None).all()
+    return {"trades": trades, "curve": curve, "stats": stats(curve, taken, open_counts), "marked": marked}
+
+
+def _open_marks(taken: pd.DataFrame, allocs: dict[Any, float], days: list[str], slippage_bps: float) -> pd.Series:
+    """What open trades add to (or take from) the account at each close before they exit."""
+    total = pd.Series(0.0, index=days)
+    if "marks" not in taken:
+        return total
+    entry_cost = slippage_bps / 100
+    for row, marks in taken["marks"].items():
+        if marks is None or not len(marks):
+            continue
+        fill, exit_ = str(taken.at[row, "fill_date"]), str(taken.at[row, "exit_date"])
+        held = [d for d in days if fill <= d < exit_]  # on the exit day the closed equity already has it
+        if not held:
+            continue
+        values = marks.reindex(sorted(set(marks.index) | set(held))).ffill().reindex(held).fillna(0.0)
+        total.loc[held] += allocs[row] * (values.to_numpy() - entry_cost) / 100
+    return total
 
 
 def curve_stats(curve: pd.Series) -> dict[str, float | None]:
@@ -209,11 +421,9 @@ def backtest(frame: pd.DataFrame, bars: pd.DataFrame, rule: Rule) -> dict[str, A
     stats, periods (a row per period: all, older, newer, with the benchmark's return), basis label."""
     cfg = settings.edge()
     benchmark = str(cfg.get("benchmark") or "SPY").upper()
-    calendar = sorted(bars.loc[bars["symbol"] == benchmark, "bar_date"].astype(str).unique()) if not bars.empty else []
-    if not calendar and not bars.empty:  # no benchmark history: fall back to every day any symbol traded
-        calendar = sorted(bars["bar_date"].astype(str).unique())
+    calendar = trading_calendar(bars, benchmark)
     _column, label = scorecard.pick_basis(frame, rule.horizon, rule.basis)
-    picks = candidates(frame, rule, calendar)
+    picks = with_paths(candidates(frame, rule, calendar), bars, rule, benchmark)
     result = simulate(picks, rule, calendar)
     result["bench"] = benchmark_curve(bars, benchmark, list(result["curve"].index))
     result["basis"] = label
@@ -226,7 +436,36 @@ def backtest(frame: pd.DataFrame, bars: pd.DataFrame, rule: Rule) -> dict[str, A
             run["bench"] = benchmark_curve(bars, benchmark, list(run["curve"].index))
             periods.append({"period": name, **_period_row(run, bars, benchmark)})
     result["periods"] = pd.DataFrame(periods)
+    result["folds"] = _folds(picks, rule, calendar, bars, benchmark)
     return result
+
+
+def _folds(picks: pd.DataFrame, rule: Rule, calendar: list[str], bars: pd.DataFrame, benchmark: str) -> pd.DataFrame:
+    """The rule run alone on each of `rule.folds` stretches of calls (equal numbers of calls, by fill date)."""
+    cols = ["period", "trades", "win_rate", "avg_trade_pct", "total_pct", "annual_pct", "sharpe", "max_dd_pct",
+            "bench_total_pct", "bench_sharpe", "start", "end", "beat_benchmark"]
+    folds = int(rule.folds)
+    if folds < 2 or len(picks) < 2 * folds:
+        return pd.DataFrame(columns=cols)
+    days = picks["fill_date"].astype(str).to_numpy()
+    # Many calls on one day can land two cuts on the same date: drop the repeat rather than run an empty stretch.
+    cuts = sorted({str(days[int(len(days) * i / folds)]) for i in range(1, folds)} - {str(days[0])})
+    edges = [None, *cuts, None]
+    folds = len(edges) - 1
+    rows = []
+    for number, (lo, hi) in enumerate(zip(edges[:-1], edges[1:]), start=1):
+        keep = pd.Series(True, index=picks.index)
+        if lo is not None:
+            keep &= picks["fill_date"].astype(str) >= lo
+        if hi is not None:
+            keep &= picks["fill_date"].astype(str) < hi
+        run = simulate(picks[keep], rule, calendar)
+        run["bench"] = benchmark_curve(bars, benchmark, list(run["curve"].index))
+        row = {"period": f"{number} of {folds}", **_period_row(run, bars, benchmark)}
+        total, bench = row["total_pct"], row["bench_total_pct"]
+        row["beat_benchmark"] = None if total is None or bench is None else bool(total > bench)
+        rows.append(row)
+    return pd.DataFrame(rows, columns=cols)
 
 
 def _period_row(run: dict[str, Any], bars: pd.DataFrame, benchmark: str) -> dict[str, Any]:
