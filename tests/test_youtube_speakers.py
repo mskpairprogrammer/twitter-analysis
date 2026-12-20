@@ -63,7 +63,7 @@ class NamesTest(unittest.TestCase):
         self.assertEqual(yt_speakers.view_speakers(items), {"SPX": "Nick Colas", "NVDA": ""})
 
 
-class YouTubeCallsTest(unittest.TestCase):
+class _Seeded(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name) / "calls.db"
@@ -107,6 +107,9 @@ class YouTubeCallsTest(unittest.TestCase):
             calls = scorecard.collect_calls(self.path, youtube=True)
         return calls[calls.source == "youtube"]
 
+
+
+class YouTubeCallsTest(_Seeded):
     def test_a_guest_is_scored_across_channels_and_each_view_counts_once(self):
         self.video("cnbc1", "CNBC Television", "2026-12-01T15:00:00Z",
                    [takeaway("SPX", "bullish", "Nicholas J. Colas"), takeaway("GOLD", "bearish", "Jessica Rabe")],
@@ -198,6 +201,46 @@ class YouTubeCallsTest(unittest.TestCase):
         counts = yt_speakers.backfill(self.path, engine="gemini", ask=broken)
         self.assertEqual(counts["failed"], 1)
         self.assertEqual(yt_speakers.pending(self.path), ["old1"])  # tried again next time
+
+
+class AuthorsPageTest(_Seeded):
+    def test_authors_page_lists_youtube_speakers_and_offers_find_speakers(self):
+        import os
+
+        from streamlit.testing.v1 import AppTest
+
+        from trade_ideas.core import market_data
+
+        channels = ["CNBC Television", "DataTrek Research", "Yahoo Finance"]
+        for i in range(6):
+            self.video(f"v{i}", channels[i % 3], "2026-12-01T15:00:00Z",
+                       [takeaway(f"T{i}", "bullish", "Nicholas Colas" if i == 0 else "Nick Colas")])
+        self.video("old", "Real Vision", "2026-12-01T15:00:00Z", [takeaway("T6", "bullish")])
+        rows = []
+        for symbol in [f"T{i}" for i in range(7)] + ["SPY"]:
+            step = 1 if symbol == "SPY" else 5
+            for day in range(15):
+                close = 100.0 + step * day
+                rows.append((symbol, f"2026-12-{day + 1:02d}", close, close * 1.01, close * 0.99, close, 1000.0))
+        with contextlib.closing(medallion.connect(self.path)) as db:
+            market_data.ensure_schema(db)
+            db.executemany("INSERT OR REPLACE INTO price_bars (symbol,bar_date,open,high,low,close,volume) "
+                           "VALUES (?,?,?,?,?,?,?)", rows)
+            db.commit()
+        page = Path(__file__).resolve().parents[1] / "trade_ideas" / "pages" / "edge" / "authors_page.py"
+        with patch.dict(os.environ, {"DB_PATH": str(self.path)}):
+            at = AppTest.from_file(str(page), default_timeout=60).run(timeout=60)
+            self.assertEqual(len(at.exception), 0, at.exception)
+            at.selectbox(key="authors_source").set_value("youtube").run(timeout=60)
+            self.assertEqual(len(at.exception), 0, at.exception)
+            card = at.dataframe[0].value
+            self.assertEqual(set(card["source"]), {"youtube"})
+            colas = card[card["author"].str.contains("Nick%2BColas|Nick\\+Colas", regex=True)]
+            self.assertEqual(len(colas), 1, card[["author", "calls"]])
+            self.assertEqual(int(colas.iloc[0]["calls"]), 6)  # one record across three channels
+            self.assertTrue(colas.iloc[0]["author"].startswith("https://www.youtube.com/results?"))
+            self.assertIn("authors_find_speakers", [b.key for b in at.button])
+            self.assertIn("1 older summaries", " ".join(c.value for c in at.caption))
 
 
 if __name__ == "__main__":
