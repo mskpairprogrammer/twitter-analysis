@@ -172,24 +172,56 @@ def trending_line(item: dict, why: str | None, row: dict | None) -> str:
     return f"{head}: {_md(why)}" if why else head
 
 
+def theme_line(note: dict, group: dict | None, rows: dict, trending: dict) -> str:
+    """"**AI infrastructure** · NVDA +2.0% / AVGO / MU · move together (0.78) · 5d +4.2%: summary"."""
+    def ticker(symbol: str) -> str:
+        change = (trending.get(symbol) or {}).get("change_pct")
+        link = f"[{symbol}](https://stocktwits.com/symbol/{symbol})"
+        return f"{link} {float(change):+.1f}%" if change is not None else link
+
+    parts = [f"**{_md(note['name'])}**", " / ".join(ticker(t) for t in note["tickers"])]
+    if group and group.get("corr") is not None:
+        parts.append(f"move together ({group['corr']:.2f})")
+    if group and group.get("chg_5d_pct") is not None:
+        parts.append(f"5d {group['chg_5d_pct']:+.1f}%")
+    head = " · ".join(parts)
+    return f"{head}: {_md(note['summary'])}" if note.get("summary") else head
+
+
 def trending_section(brief: dict | None, snapshot: dict) -> None:
-    """🔥 Why it's trending: one line per trending name, written from its top Stocktwits posts."""
+    """🔥 What's trending and why: theme groups with one shared summary, then a line per other trending name."""
     why = why_lines(brief)
     trending = snapshot.get("trending") or []
-    if not trending:
+    notes = (brief or {}).get("theme_notes") or []
+    if not trending and not notes:
         return
     rows = {r["symbol"]: r for r in snapshot.get("candidates", [])}
+    by_symbol = {t.get("symbol"): t for t in trending}
+    groups = {frozenset(g["tickers"]): g for g in snapshot.get("themes") or []}
     st.divider()
-    st.subheader("🔥 Why it's trending")
+    st.subheader("🔥 What's trending and why")
+    grouped: set[str] = set()
+    if notes:
+        lines = []
+        for note in notes:
+            lines.append(f"- {theme_line(note, groups.get(frozenset(note['tickers'])), rows, by_symbol)}")
+            grouped.update(note["tickers"])
+            if member := [f"{t}: {_md(why[t])}" for t in note["tickers"] if t in why]:
+                lines.append(f"  - <small>Posts say: {' · '.join(member)}</small>")
+        st.markdown("**Moving together**\n" + "\n".join(lines), unsafe_allow_html=True)
+        st.caption(f"Names on this brief whose daily moves tracked each other over the last "
+                   f"{int(settings.brief()['theme_days'])} sessions, grouped with one summary (the number is the "
+                   "average correlation of their daily returns).")
     read = snapshot.get("trending_posts_read") or {}
-    explained = [t for t in trending if t.get("symbol") in why]
-    if not explained:
+    explained = [t for t in trending if t.get("symbol") in why and t.get("symbol") not in grouped]
+    if explained:
+        st.markdown("\n".join(f"- {trending_line(t, why[t['symbol']], rows.get(t['symbol']))}" for t in explained))
+    if why:
+        st.caption(f"Why-lines come from each name's most-engaged Stocktwits posts when the brief was written "
+                   f"({sum(read.values())} posts read). These are what posters say, not checked facts.")
+    elif trending:
         st.caption("No reasons for this brief: it was written before this was added, or Stocktwits posts couldn't "
                    "be read. The full trending list is below.")
-        return
-    st.markdown("\n".join(f"- {trending_line(t, why[t['symbol']], rows.get(t['symbol']))}" for t in explained))
-    st.caption(f"From each name's most-engaged Stocktwits posts when the brief was written ({sum(read.values())} "
-               "posts read). These are what posters say, not checked facts.")
 
 
 def tables(snapshot: dict, why: dict[str, str] | None = None) -> None:
