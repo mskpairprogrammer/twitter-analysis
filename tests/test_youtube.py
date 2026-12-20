@@ -95,6 +95,39 @@ class ClientTests(unittest.TestCase):
                          "markets tags waiting; 2 channel feeds couldn't be read (connection dropped); "
                          "they're tried again next sync")
 
+    def test_signing_in_again_replaces_a_lapsed_token_under_the_same_name(self):
+        tokens = Path(tempfile.mkdtemp())
+        (tokens / "Msk.json").write_text('{"old": 1}', encoding="utf-8")
+        (tokens / "Other.json").write_text('{"ok": 1}', encoding="utf-8")
+
+        class Creds:
+            token = "new-token"
+
+            def to_json(self):
+                return '{"new": 1}'
+
+        class Flow:
+            def run_local_server(self, **_kwargs):
+                return Creds()
+
+        def credentials(account):
+            if account == "Msk":
+                raise yt_client.NotSignedIn("deleted_client: The OAuth client was deleted.")
+            return type("C", (), {"token": "other-token"})()
+
+        channels = {"new-token": ("UC-msk", "Msk"), "other-token": ("UC-other", "Other")}
+        with patch.object(yt_client, "token_dir", return_value=tokens), \
+                patch.object(yt_client, "client_config", return_value={"installed": {}}), \
+                patch("google_auth_oauthlib.flow.InstalledAppFlow.from_client_config", return_value=Flow()), \
+                patch.object(yt_client, "_credentials", side_effect=credentials), \
+                patch.object(yt_client, "_my_channel", side_effect=lambda t: channels[t]):
+            self.assertEqual(yt_client.sign_in(1), "Msk")  # not Msk_2: the likes stored as Msk stay its own
+            self.assertEqual(yt_client.accounts(), ["Msk", "Other"])
+            self.assertEqual((tokens / "Msk.json").read_text(encoding="utf-8"), '{"new": 1}')
+            # A working account with the same name still gets a new name.
+            channels["new-token"] = ("UC-another", "Other")
+            self.assertEqual(yt_client.sign_in(1), "Other_2")
+
     def test_pages_follow_the_next_token(self):
         calls = []
 

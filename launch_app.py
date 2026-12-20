@@ -60,6 +60,7 @@ def server_healthy(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, timeout: 
         return False
 
 
+HANDOFF_S = 3.0  # a browser process that exits within this handed its window to an already-running browser
 BUSY_WAIT_S = 60.0  # a running server that's busy with a long page can take this long to answer
 
 
@@ -349,7 +350,6 @@ def launch(
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startupinfo.wShowWindow = 3  # SW_SHOWMAXIMIZED: the app always opens full screen (maximized)
         popen_kwargs["startupinfo"] = startupinfo
-    launched_at = time.monotonic()
     app_proc = subprocess.Popen(
         [
             str(browser),
@@ -364,20 +364,26 @@ def launch(
     # Belt and braces: if the browser still restores a smaller saved size, maximize the window it opens.
     if profile is None:
         threading.Thread(target=maximize_window_of, args=(app_proc.pid,), daemon=True).start()
-    else:
+    # If Chrome/Edge exits almost at once, it handed the window to a browser that was already running (your own
+    # profile's, or one already using APP_PROFILE_DIR): the window lives on there, so Streamlit must stay up.
+    # Checked before maximize_window_titled, which takes 4+ seconds and made every hand-off look like a close.
+    owns_server = server is not None and not keep_running
+    handed_off = False
+    if owns_server:
+        try:
+            app_proc.wait(timeout=HANDOFF_S)
+            handed_off = True
+        except subprocess.TimeoutExpired:
+            pass
+    if profile is not None:
         # Not a background thread: the browser hands the window to your running session and this launcher exits
         # within a second, which would kill a daemon thread before the window even appears.
         maximize_window_titled(("Trading Tips", f"{host}:{port}"))
-    if server is not None and not keep_running:
-        handed_off = False
+    if owns_server and not handed_off:
         try:
-            app_proc.wait()
-            # If Chrome/Edge exits almost immediately, it handed the window off to an
-            # already-open browser process using APP_PROFILE_DIR; keep Streamlit alive.
-            handed_off = (time.monotonic() - launched_at) < 3.0
+            app_proc.wait()  # the app window is this browser process: stop Streamlit when it closes
         finally:
-            if not handed_off:
-                stop_process(server)
+            stop_process(server)
     return 0
 
 

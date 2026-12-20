@@ -117,8 +117,8 @@ def _account_name(title: str, taken: list[str]) -> str:
 def sign_in(client: int = 1) -> str:
     """Sign in to one YouTube account in your browser (you pick which) with OAuth client `client`.
 
-    Each account gets its own token, which refreshes itself; sign in again to add another account.
-    Returns the account's name."""
+    Each account gets its own token, which refreshes itself; sign in again to add another account, or to
+    replace a lapsed token (same channel name: the new token takes the old one's place). Returns the account's name."""
     from google_auth_oauthlib.flow import InstalledAppFlow
 
     config = client_config(client)
@@ -131,15 +131,18 @@ def sign_in(client: int = 1) -> str:
         raise NotSignedIn("no OAuth client: set YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET in .env (see setup steps).")
     credentials = flow.run_local_server(port=0, open_browser=True, prompt="select_account consent")
     channel, title = _my_channel(credentials.token)
+    lapsed = []  # accounts whose token no longer works (expired, revoked, or its OAuth client deleted)
     for existing in accounts():
         try:
             same = channel and _my_channel(_credentials(existing).token)[0] == channel
         except NotSignedIn:
             same = False
+            lapsed.append(existing)
         if same:
             raise AlreadySignedIn(f"that is the account already added as {existing}: in the Google window, "
                                   "choose (or add) the other account")
-    name = _account_name(title, accounts())
+    # Signing in again to a lapsed account keeps its name, so its stored likes stay with it (no "Msk_2").
+    name = _account_name(title, [a for a in accounts() if a not in lapsed])
     token_dir().mkdir(parents=True, exist_ok=True)
     _token_path(name).write_text(credentials.to_json(), encoding="utf-8")
     return name

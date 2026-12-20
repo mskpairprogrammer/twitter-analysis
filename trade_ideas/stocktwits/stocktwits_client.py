@@ -48,6 +48,7 @@ RATE_LIMIT_RETRIES = 8
 UNATTENDED = ""  # renew from the saved browser session if allowed, else raise NotConnectedError
 TAB = "tab"  # open the authorization page in your default browser
 SAVED_BROWSER = "browser"  # open a visible Chrome on the saved profile and let you finish there
+CHECK_ONLY = "check"  # never open a browser, not even the hidden renewal: raise NotConnectedError (status checks)
 _SIGN_IN_PAGE = (
     "<html><body style='font-family:sans-serif;padding:2rem'><h3>{title}</h3>"
     "<p>You can close this tab and return to the app.</p></body></html>"

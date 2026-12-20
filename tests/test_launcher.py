@@ -39,7 +39,8 @@ class LauncherTests(unittest.TestCase):
             launch_app, "stop_process"
         ) as stop_st, patch.object(
             launch_app.subprocess, "Popen", return_value=browser_proc
-        ) as popen, patch.object(launch_app.time, "monotonic", side_effect=[0.0, 10.0]):
+        ) as popen:
+            browser_proc.wait.side_effect = [launch_app.subprocess.TimeoutExpired("chrome", 3.0), 0]  # stays open
             rc = launch_app.launch(port=8502, browser_path=browser)
 
         self.assertEqual(rc, 0)
@@ -51,7 +52,7 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("--start-maximized", cmd)
         if launch_app.os.name == "nt":
             self.assertEqual(popen.call_args.kwargs["startupinfo"].wShowWindow, 3)
-        browser_proc.wait.assert_called_once()
+        self.assertEqual(browser_proc.wait.call_count, 2)  # the hand-off check, then until the window closes
         stop_st.assert_called_once_with(server)
 
     def test_launch_maximizes_the_opened_window(self):
@@ -123,11 +124,30 @@ class LauncherTests(unittest.TestCase):
             launch_app, "stop_process"
         ) as stop_st, patch.object(
             launch_app.subprocess, "Popen", return_value=browser_proc
-        ), patch.object(launch_app.time, "monotonic", side_effect=[0.0, 0.4]):
-            rc = launch_app.launch(browser_path=browser)
+        ):
+            rc = launch_app.launch(browser_path=browser)  # wait() returns at once: handed off
 
         self.assertEqual(rc, 0)
-        browser_proc.wait.assert_called_once()
+        browser_proc.wait.assert_called_once_with(timeout=launch_app.HANDOFF_S)
+        stop_st.assert_not_called()
+
+    def test_launch_in_your_own_profile_keeps_server_alive_while_maximizing_slowly(self):
+        # The bug: maximizing the window in your running browser takes 4+ seconds, and the hand-off was timed after
+        # it, so every launch with chrome_profile = "last_used" stopped the server right after opening the window.
+        server = Mock(pid=111)
+        server.poll.return_value = None
+        browser_proc = Mock(pid=222)
+        launch_app.browser_profile.return_value = "Default"
+        order = []
+        browser_proc.wait.side_effect = lambda **kw: order.append("handoff check")
+        launch_app.maximize_window_titled.side_effect = lambda *a, **kw: order.append("maximize")
+        with patch.object(launch_app, "server_healthy", return_value=False), \
+                patch.object(launch_app, "start_streamlit", return_value=server), \
+                patch.object(launch_app, "wait_for_server"), \
+                patch.object(launch_app, "stop_process") as stop_st, \
+                patch.object(launch_app.subprocess, "Popen", return_value=browser_proc):
+            launch_app.launch(browser_path=Path("chrome.exe"))
+        self.assertEqual(order, ["handoff check", "maximize"])
         stop_st.assert_not_called()
 
     def test_launch_reuses_existing_server_without_stopping_it(self):
