@@ -30,7 +30,7 @@ questions about what you're looking at.
 | 📺 | **YouTube for you** | New market videos from your subscriptions, ranked by your likes, with summaries and channel agreement |
 | 🎯 | **Setups** | Is the price still at the entry? Reward:risk, earnings soon, position size, take or pass |
 | 🏆 | **Author scorecard** | Whose calls actually beat SPY: follow, fade or mute |
-| 🧪 | **Signal lab** | Which signals predict returns, plus a strategy backtest with no hindsight |
+| 🧪 | **Signal lab** | Which signals predict returns, a strategy backtest with no hindsight, and which tickers are unusually busy (is the crowd early or late?) |
 | 🧩 | **Confluence** | Tickers where several independent authors, or all three sources, agree |
 | 📒 | **Trade journal** | Your real trades with order-flow context, a pre-trade checklist and results checked against 5-minute bars |
 | 🔗 | **Schwab** (read-only) | Free daily gamma levels from the option chain, and your fills imported into the journal |

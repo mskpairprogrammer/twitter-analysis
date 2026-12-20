@@ -311,6 +311,11 @@ def edge() -> dict[str, Any]:
         "momentum_strong_pct": 5.0,
         "stock_vol_low_pct": 2.0,
         "stock_vol_high_pct": 4.0,
+        "attention_days": 5,
+        "attention_baseline_days": 30,
+        "attention_ratio": 3.0,
+        "attention_min_mentions": 3,
+        "attention_late_atr": 1.5,
     }
     try:
         merged = {**defaults, **section("edge")}
