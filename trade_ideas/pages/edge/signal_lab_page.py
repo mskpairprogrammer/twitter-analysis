@@ -39,9 +39,10 @@ def _featured_outcomes(db_path: str, version: tuple, horizons: tuple[int, ...]) 
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def _benchmark_bars(db_path: str, version: tuple) -> pd.DataFrame:
+def _strategy_bars(db_path: str, version: tuple) -> pd.DataFrame:
+    """Every cached daily bar: the benchmark for the calendar and hedge, the stocks to mark open trades."""
     del version
-    return market_data.load_bars(Path(db_path), [BENCHMARK])
+    return market_data.load_bars(Path(db_path))
 
 
 def main() -> None:
@@ -71,7 +72,7 @@ def main() -> None:
     with signals:
         signals_tab(featured, horizons)
     with backtest:
-        strategy_tab(featured, _benchmark_bars(str(path), version), horizons)
+        strategy_tab(featured, _strategy_bars(str(path), version), horizons)
 
 
 def signals_tab(featured: pd.DataFrame, horizons: tuple[int, ...]) -> None:
@@ -198,7 +199,7 @@ def strategy_tab(featured: pd.DataFrame, bars: pd.DataFrame, horizons: tuple[int
                          help=f"Hedged: each trade earns its move minus {BENCHMARK}'s over the same days.")
     slippage = c4.number_input("Slippage per side (bps)", 0.0, 100.0, float(CFG["slippage_bps"]), step=5.0,
                                key="strat_slippage")
-    d1, d2, d3, d4 = st.columns(4)
+    d1, d2, d3, d4, d5 = st.columns(5)
     max_positions = d1.number_input("Max open positions", 1, 50, 10, key="strat_positions",
                                     help="Each new trade gets 1/this of the account at entry.")
     max_new = d2.number_input("Max new trades a day", 1, 20, 5, key="strat_new",
@@ -210,6 +211,10 @@ def strategy_tab(featured: pd.DataFrame, bars: pd.DataFrame, horizons: tuple[int
                                 help="Average return of the author's earlier closed calls, shrunk toward 0 when "
                                      f"there are few (as if {int(CFG['shrinkage_calls'])} extra flat calls). "
                                      "Only applies when the author's closed calls minimum is above 0.")
+    stop_atr = d5.number_input("Stop (ATRs from entry, 0 = none)", 0.0, 10.0, 0.0, step=0.5, key="strat_stop_atr",
+                               help="Exit when price moves this many ATRs against the trade (ATR from the 14 sessions "
+                                    "before entry). A day that opens past the stop exits at that open, so gaps cost "
+                                    "their full size.")
     allowed: dict[str, list[str]] = {}
     with st.expander("Only take calls where..."):
         cols = st.columns(3)
@@ -224,8 +229,9 @@ def strategy_tab(featured: pd.DataFrame, bars: pd.DataFrame, horizons: tuple[int
         horizon=int(horizon), basis=basis, direction=direction, allowed=allowed,
         min_prior_calls=int(min_calls), min_prior_score=float(min_score) if min_calls > 0 else None,
         max_positions=int(max_positions), max_new_per_day=int(max_new), slippage_bps=float(slippage),
+        stop_atr=float(stop_atr),
     )
-    if bars.empty:
+    if bars.empty or not (bars["symbol"] == BENCHMARK).any():
         st.warning(f"No {BENCHMARK} prices yet: click **🔄 Refresh price history** above.")
         return
     result = strategy.backtest(featured, bars, rule)
@@ -250,8 +256,13 @@ def strategy_tab(featured: pd.DataFrame, bars: pd.DataFrame, horizons: tuple[int
                 help=f"Annualized, from daily account changes. {BENCHMARK} over the same days: "
                      + (f"{bench['sharpe']:.2f}" if bench["sharpe"] is not None else "—"))
     m[3].metric("Worst drawdown", f"{s['max_dd_pct']:.1f}%",
-                help="Measured on closed trades: swings while trades are open aren't seen, so the real figure is worse.")
-    m[4].metric("Trades", f"{s['trades']:,}", help=f"{len(picks):,} calls matched the rule; the rest didn't fit.")
+                help="Open trades are marked at every close, so dips while a trade is open count."
+                     if result.get("marked") else
+                     "Measured on closed trades (some stocks have no cached daily bars): swings while trades are "
+                     "open aren't all seen, so the real figure may be worse.")
+    stopped = int(picks.loc[picks["taken"], "stopped"].sum()) if "stopped" in picks else 0
+    m[4].metric("Trades", f"{s['trades']:,}", help=f"{len(picks):,} calls matched the rule; the rest didn't fit."
+                + (f" {stopped:,} taken trades hit the stop." if stop_atr else ""))
     m[5].metric("Win rate", f"{s['win_rate']:.0%}",
                 help=f"Average trade {s['avg_trade_pct']:+.2f}% (wins {s['avg_win_pct'] or 0:+.2f}%, "
                      f"losses {s['avg_loss_pct'] or 0:+.2f}%), profit factor {s['profit_factor'] or '—'}, "
@@ -276,18 +287,38 @@ def strategy_tab(featured: pd.DataFrame, bars: pd.DataFrame, horizons: tuple[int
         "bench_sharpe": st.column_config.NumberColumn(f"{BENCHMARK} Sharpe", format="%.2f"),
     })
 
+    folds = result.get("folds")
+    if folds is not None and not folds.empty:
+        beat = folds["beat_benchmark"].dropna()
+        st.markdown(f"**Period by period:** the rule beat {BENCHMARK} in {int(beat.sum())} of {len(beat)} stretches "
+                    "of equal size." if len(beat) else "**Period by period**")
+        st.caption("The calls cut into equal stretches by entry date, each traded on its own. A rule worth trading "
+                   "should hold up in most of them, not win big in one.")
+        st.dataframe(folds.assign(win_rate=lambda f: f["win_rate"].astype(float) * 100), hide_index=True,
+                     width="stretch", column_config={
+                         "win_rate": st.column_config.NumberColumn("win rate", format="%.0f%%"),
+                         "avg_trade_pct": st.column_config.NumberColumn("avg trade", format="%+.2f%%"),
+                         "total_pct": st.column_config.NumberColumn("total", format="%+.1f%%"),
+                         "annual_pct": st.column_config.NumberColumn("annualized", format="%+.1f%%"),
+                         "max_dd_pct": st.column_config.NumberColumn("worst drawdown", format="%.1f%%"),
+                         "bench_total_pct": st.column_config.NumberColumn(f"{BENCHMARK} total", format="%+.1f%%"),
+                         "bench_sharpe": st.column_config.NumberColumn(f"{BENCHMARK} Sharpe", format="%.2f"),
+                         "beat_benchmark": st.column_config.CheckboxColumn(f"beat {BENCHMARK}"),
+                     })
+
     with st.expander(f"Trades ({s['trades']:,} taken, {len(picks) - s['trades']:,} skipped)"):
         show_skipped = st.toggle("Show skipped calls too", key="strat_show_skipped")
         log = picks if show_skipped else picks[picks["taken"]]
         log = log.assign(side=log["direction"].map({1: "long", -1: "short"}))
         columns = ["fill_date", "exit_date", "ticker", "side", "source", "author", "prior_calls", "prior_score",
-                   "pnl_pct", "skip", "url"]
+                   "pnl_pct", "stopped", "skip", "url"]
         st.dataframe(log[[c for c in columns if c in log]].sort_values("fill_date", ascending=False),
                      hide_index=True, width="stretch", column_config={
                          "fill_date": "entry", "exit_date": "exit",
                          "prior_calls": st.column_config.NumberColumn("author's closed calls"),
                          "prior_score": st.column_config.NumberColumn("author's record so far", format="%+.2f%%"),
                          "pnl_pct": st.column_config.NumberColumn("P&L after costs", format="%+.2f%%"),
+                         "stopped": st.column_config.CheckboxColumn("hit stop"),
                          "skip": "skipped because", "url": _common.POST_LINK,
                      })
 
