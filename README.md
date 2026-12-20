@@ -17,6 +17,9 @@ questions about what you're looking at.
 > ⚠️ An AI reading social media is not financial advice. Check the original post and the chart yourself
 > before you trade.
 
+📘 **How to use it:** the [User guide](docs/USER_GUIDE.md) covers first-time setup, a daily swing-trading routine,
+every page and button, how to read the verdicts, warnings and odds, alerts, and troubleshooting.
+
 ---
 
 ## What you get
@@ -389,7 +392,8 @@ launch_app.py           desktop-app launcher (used by the desktop shortcut; open
 config.toml             settings
 scripts/                Windows scheduled-task setup and the shortcut installer
 tests/                  test suite
-docs/                   REFERENCE.md (every flag, setting and table) · ideas/ (parked designs) · screenshots/
+docs/                   USER_GUIDE.md (how to use the app) · REFERENCE.md (every flag, setting and table) ·
+                        ideas/ (parked designs) · screenshots/
 
 trade_ideas/
   core/         settings, database schema (medallion), LLM providers, prices, earnings, date window,
@@ -405,5 +409,6 @@ trade_ideas/
   pages/        every Streamlit page: x/, stocktwits/, combined/, edge/
 ```
 
+📘 Day-to-day use, page by page: [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 📖 Every flag, setting, table and edge case is in [docs/REFERENCE.md](docs/REFERENCE.md).
 Parked designs and plans are in [docs/ideas/](docs/ideas/).
