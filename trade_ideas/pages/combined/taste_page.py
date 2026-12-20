@@ -256,6 +256,59 @@ def learned_section(path: Path) -> None:
                     col.markdown(f"- {_plain(label)} `+{weight:.2f}`")
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def _leaders(db_path: str, version: tuple, today: str, days: int):
+    """Last month's best authors (see trade_ideas/edge/leaders.py), from cached prices only."""
+    del version
+    from trade_ideas.core import market_data
+    from trade_ideas.edge import leaders
+    from trade_ideas.edge import scorecard
+
+    path = Path(db_path)
+    horizon = int(settings.edge()["scorecard_horizon"])
+    outcomes = scorecard.compute_outcomes(scorecard.backtest_calls(path), market_data.load_bars(path), [horizon])
+    return leaders.board(outcomes, today=datetime.fromisoformat(today).date(), days=days)
+
+
+LEADER_DAYS = 30
+VERDICTS = {"Follow": "✅ Follow", "Fade": "⛔ Fade", "Neutral": "➖ Neutral", "Insufficient data": "… not enough yet"}
+
+
+def leaders_section(path: Path) -> None:
+    """🏅 Last month's best authors, by the same scoring as the Author scorecard."""
+    from trade_ideas.pages.edge import _common
+
+    with st.expander(f"🏅 Best authors over the last {LEADER_DAYS} days"):
+        try:
+            board = _leaders(str(path), _common.bars_version(path), datetime.now().date().isoformat(), LEADER_DAYS)
+        except Exception as error:  # noqa: BLE001 - a side panel must never break the page
+            st.caption(f"Couldn't build the leaderboard ({error}).")
+            return
+        horizon = int(settings.edge()["scorecard_horizon"])
+        if board.empty:
+            st.caption(f"No author has 3 or more calls from the last {LEADER_DAYS} days whose {horizon}-day hold has "
+                       "closed yet (or prices are missing: Refresh price history on Signal lab).")
+            return
+        st.caption(f"Calls posted in the last {LEADER_DAYS} days, each held {horizon} trading days "
+                   f"({board.attrs.get('basis', 'excess vs benchmark')}, each call capped like the Author scorecard). "
+                   f"Only calls whose hold has closed count, so the newest {horizon} trading days aren't in yet. "
+                   "**All-time** is the author's verdict over every scored call: a good month from a Fade author is "
+                   "more likely luck.")
+        shown = board.assign(author=[_common.author_url(s, a) for s, a in zip(board["source"], board["author"])],
+                             source=board["source"].map(lambda s: SOURCE_NAMES.get(s, s)),
+                             hit_rate=board["hit_rate"] * 100, verdict=board["verdict"].map(lambda v: VERDICTS.get(v, v)))
+        st.dataframe(shown, hide_index=True, width="stretch", column_order=[
+            "author", "source", "calls", "avg_return_pct", "hit_rate", "best_ticker", "best_pct", "verdict"],
+            column_config={
+                "author": st.column_config.LinkColumn("author", display_text=r"https://(?:x|stocktwits)\.com/(.*)"),
+                "avg_return_pct": st.column_config.NumberColumn("avg per call", format="%+.2f%%"),
+                "hit_rate": st.column_config.ProgressColumn("hit rate", min_value=0.0, max_value=100.0, format="%.0f%%"),
+                "best_ticker": st.column_config.TextColumn("best call"),
+                "best_pct": st.column_config.NumberColumn("its return", format="%+.1f%%"),
+                "verdict": st.column_config.TextColumn("all-time"),
+            })
+
+
 def main() -> None:
     if not st.session_state.get("_app_shell"):
         st.set_page_config(page_title="For you", page_icon="⭐", layout="wide")
@@ -269,6 +322,7 @@ def main() -> None:
     path = settings.database_path()
     metrics = status_section(path)
     actions(path, metrics)
+    leaders_section(path)
     st.divider()
     if not metrics:
         st.info(f"No model yet. Click **Collect my likes**: it needs at least {settings.taste()['min_likes']} "
