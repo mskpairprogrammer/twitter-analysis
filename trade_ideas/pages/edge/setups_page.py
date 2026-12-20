@@ -72,9 +72,8 @@ def main() -> None:
     top_left, top_right = st.columns([4, 1], vertical_alignment="bottom")
     top_left.caption(f"{len(ideas)} ideas · {len(set(symbols)) - 2} tickers")
     if top_right.button("🔄 Refresh prices", key="setups_refresh", width="stretch"):
-        market = settings.regime()
         _refresh_catalysts(path)  # first: the IPO calendar names the recent IPOs whose prices the template compares
-        extra = {str(market["index"]), str(market["volatility"]), *_ipo_compare_symbols(path)}
+        extra = {*regime.symbols(), *_ipo_compare_symbols(path)}  # index, VIX and the 10-year yield
         _common.refresh_prices(path, sorted(set(symbols) | extra), "setups")
         st.rerun()
     _common.show_refresh_result("setups")
@@ -395,7 +394,7 @@ def _fractal_columns(path, frame: pd.DataFrame, bars: pd.DataFrame) -> dict:
                 mm = _measured_odds(base, plan, row, full)
                 if mm is not None:
                     out["mm_first"][position] = round(mm.target * 100, 0)
-                    detail["mm_odds"] = mm
+                    detail.setdefault("mm_odds", {})[plan.side] = mm  # per side: a ticker can have a long and a short
         except Exception:  # noqa: BLE001
             pass
         if symbol in recent:
@@ -435,7 +434,8 @@ def _measured_odds(base, plan, row, history: pd.DataFrame):
 
 def _fractal_panel(detail: dict, side: str | None) -> None:
     """The take/pass panel's fractal part: measured move, IPO template and the look-alikes themselves."""
-    base, mm, ipo, found = detail.get("base"), detail.get("mm_odds"), detail.get("ipo"), detail.get("lookalikes")
+    base, ipo, found = detail.get("base"), detail.get("ipo"), detail.get("lookalikes")
+    mm = (detail.get("mm_odds") or {}).get(side)
     if base is None and ipo is None and (found is None or not found.found):
         return
     st.markdown("**Fractals: what similar price paths did**")

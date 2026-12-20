@@ -370,7 +370,11 @@ def _fetch_ipo_months(path: Path, months: list[str], today: date, now: float, kn
                  f"{company or symbol} IPO priced {day}; lock-up of {lockup} days assumed")
                 for symbol, day, company, _price in deals]
         _save(path, "ipo", month, now, "ok", rows, deals=deals)
+        # A second mark says this month's deals (offer prices) are saved too: months fetched before the
+        # ipo_deals table existed only saved lock-ups, and `refresh_ipo_history` fetches those once more.
+        _save(path, "ipo_deals", month, now, "ok")
         known[("ipo", month)] = (now, "ok")
+        known[("ipo_deals", month)] = (now, "ok")
         summary["fetched"] += 1
 
 
@@ -394,7 +398,10 @@ def refresh_ipo_history(
         months.append(f"{cursor.year:04d}-{cursor.month:02d}")
         cursor = date(cursor.year + (cursor.month == 12), cursor.month % 12 + 1, 1)
     try:
-        _fetch_ipo_months(path, months, today, now, _fetched(path), fetch_ipo, summary)
+        known = _fetched(path)
+        # A month fetched only for lock-ups (before offer prices were saved) doesn't count as fetched here.
+        known = {k: v for k, v in known.items() if k[0] != "ipo" or ("ipo_deals", k[1]) in known}
+        _fetch_ipo_months(path, months, today, now, known, fetch_ipo, summary)
     except Exception as error:  # noqa: BLE001 - never block callers
         summary["failed"]["IPO history"] = str(error)
     return summary
