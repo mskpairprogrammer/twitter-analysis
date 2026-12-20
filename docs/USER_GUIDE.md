@@ -599,7 +599,6 @@ failing, or whether X likes, YouTube uploads or X posts stopped arriving.
 | A page shows an old error after an update | Close the app window and reopen it, so the server restarts with the new code |
 | No email alerts arrive | Check the five `SMTP_*` / `ALERT_EMAIL_TO` keys, then **Send a test alert** on Automation. For Gmail, use an app password |
 | The Assistant's answer looks out of date | It read the page when you asked; close and reopen the panel after the page changes |
-| Look-alike lists include VIX or TNX | Known issue: the look-alike search also matches against the volatility index and the 10-year yield. Ignore those rows |
 
 ### Where to look
 
