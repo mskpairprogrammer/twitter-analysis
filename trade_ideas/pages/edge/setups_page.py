@@ -8,6 +8,8 @@ import streamlit as st
 from pathlib import Path
 
 from trade_ideas.combined import combined_rankings
+from trade_ideas.core import catalysts
+from trade_ideas.core import earnings
 from trade_ideas.edge import edge_store
 from trade_ideas.edge import evidence
 from trade_ideas.edge import hold_risk
@@ -69,6 +71,7 @@ def main() -> None:
     if top_right.button("🔄 Refresh prices", key="setups_refresh", width="stretch"):
         market = settings.regime()
         _common.refresh_prices(path, sorted(set(symbols) | {str(market["index"]), str(market["volatility"])}), "setups")
+        _refresh_catalysts(path)
         st.rerun()
     _common.show_refresh_result("setups")
     _regime(path)
@@ -94,6 +97,8 @@ def main() -> None:
                                         stop_label=label).shares if plan.side and plan.entry_px else None)
     frame["shares"] = sizes
     frame["short_risk"] = [c.note if c is not None and c.warn else "" for c in shorts]
+    upcoming = _catalysts(path, frame)
+    frame["catalysts"] = [catalysts.note(upcoming.get(s or "")) for s in frame["symbol"]]
     frame["moves_with"] = _moves_with(path, frame)
     together = hold_risk.moves_with_summary(list(frame["moves_with"]))
     if together:
@@ -126,7 +131,8 @@ def main() -> None:
     view = view.sort_values("state", key=lambda s: s.map(lambda v: setups.STATE_ORDER.get(v, 99)), kind="stable")
 
     shown = view[
-        ["rank", "source", "ticker", "direction", "state", "evidence", "safety_flags", "short_risk", "moves_with", "price", "entry",
+        ["rank", "source", "ticker", "direction", "state", "evidence", "safety_flags", "short_risk", "catalysts", "moves_with",
+         "price", "entry",
          "target", "stop", "rr", "shares", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
          "iv_rv", "iv_rank", "flags", "score", "author", "url"]
     ]
@@ -165,6 +171,11 @@ def main() -> None:
                 "short risk", help="A short against a strong uptrend (above rising 20/50-day averages, near its recent "
                                    "high after a climb, or a new listing near its day-1 high), or a short with no stop. "
                                    "Shows a stop level and the size and $ risk it gives."),
+            "catalysts": st.column_config.TextColumn(
+                "catalysts in hold",
+                help="Events from today to the end of a full plan hold that can gap the stock: earnings (Nasdaq "
+                     "calendar), an estimated IPO lock-up expiry (pricing date from Nasdaq's IPO calendar + "
+                     f"{catalysts.config()['lockup_days']} days) and S&P 500 adds or removals (Wikipedia's change list)."),
             "moves_with": st.column_config.TextColumn(
                 "moves with", help=f"A higher-ranked idea or an open journal trade in the same direction whose last 60 "
                                    f"daily returns correlate ≥ {RISK['correlation_threshold']:g} with this one "
@@ -206,6 +217,8 @@ def main() -> None:
             st.warning(row["safety_flags"])
         if row["moves_with"]:
             st.warning(f"Moves with {row['moves_with']}: adding it raises the size of one bet.")
+        if row["catalysts"]:
+            st.warning(f"Inside the planned hold: {row['catalysts']}. Any of these can gap the stock past the stop.")
     reason = st.text_input("Why? (kept with the decision, so you can review your own calls later)",
                            key="setups_reason")
     take_col, pass_col, _ = st.columns([1, 1, 3])
@@ -235,6 +248,35 @@ def _verdicts(db_path: str, version: tuple) -> dict:
 
 def scorecard_verdicts(path) -> dict:
     return _verdicts(str(path), _common.bars_version(path))
+
+
+def _refresh_catalysts(path) -> None:
+    """Earnings, lock-up and S&P 500 dates for the hold window (cached; a failure only shows as a note)."""
+    days = hold_risk.hold_calendar_days()
+    failed: dict[str, str] = {}
+    try:
+        failed.update({f"earnings {d}": e for d, e in earnings.refresh(path, days=days)["failed"].items()})
+        failed.update(catalysts.refresh(path, days=days)["failed"])
+    except Exception as error:  # noqa: BLE001 - catalysts must never break the page
+        failed["catalysts"] = str(error)
+    if failed:
+        st.session_state["setups_catalyst_failed"] = failed
+
+
+def _catalysts(path, frame: pd.DataFrame) -> dict:
+    """``{symbol: [Catalyst]}`` inside a full plan hold, from the cache; notes what isn't saved yet."""
+    try:
+        found = catalysts.in_hold(path, [s for s in frame["symbol"] if s])
+        saved = catalysts.coverage(path)
+    except Exception:  # noqa: BLE001 - catalysts must never break the page
+        return {}
+    missing = [name for name, ok in (("IPO lock-up dates", saved["lockup"]), ("S&P 500 changes", saved["index"])) if not ok]
+    failed = st.session_state.pop("setups_catalyst_failed", None)
+    if missing and catalysts.config()["enabled"]:
+        st.caption(f"Catalysts: {' and '.join(missing)} aren't saved yet, so a blank **catalysts in hold** cell doesn't "
+                   "rule them out. Click **🔄 Refresh prices** to fetch them."
+                   + (f" Last try failed: {'; '.join(f'{k}: {v}' for k, v in list(failed.items())[:3])}." if failed else ""))
+    return found
 
 
 def _moves_with(path, frame: pd.DataFrame) -> list[str]:
