@@ -6,7 +6,7 @@ import contextlib
 import os
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -153,6 +153,22 @@ class PageTests(unittest.TestCase):
         shown = [d.value for d in at.dataframe if "timing" in d.value.columns]
         self.assertEqual(shown[0]["ticker"].tolist(), ["HOT"])
         self.assertTrue(any("**HOT** (bullish, 5 mentions" in m.value and "late" in m.value for m in at.markdown))
+        # Not checked on Stocktwits yet: the button offers the unusual ticker first.
+        self.assertTrue(any("Not checked yet" in i.value and "HOT" in i.value for i in at.info))
+        from trade_ideas.stocktwits import attention_trends
+
+        days = [(datetime.now(timezone.utc) - timedelta(days=26 - i)).strftime("%Y-%m-%dT00:00:00+00:00") for i in range(25)]
+        attention_trends.save(path, [{"symbol": "HOT", "watchers": 500,
+                                      "volume": [{"time": d, "value": 20 if i < 20 else 60} for i, d in enumerate(days)]}],
+                              datetime.now(timezone.utc))
+        with patch.dict(os.environ, {"DB_PATH": str(path)}):
+            at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "trade_ideas/pages/edge/signal_lab_page.py"),
+                                   default_timeout=60).run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        line = next(m.value for m in at.markdown if m.value.startswith("- **HOT** 📈 building"))
+        self.assertIn("chatter 📈 building (20 → 60)", line)
+        self.assertIn("watchers 🆕 first count (500)", line)
+        self.assertIn("your feeds: late", line)
 
 
 if __name__ == "__main__":
