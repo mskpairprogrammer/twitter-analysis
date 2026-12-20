@@ -83,7 +83,11 @@ def _position_before(dates: np.ndarray, day: str) -> int:
 
 
 def _fresh(bar_day: str, day: str) -> bool:
-    return date.fromisoformat(str(day)[:10]).toordinal() - date.fromisoformat(str(bar_day)[:10]).toordinal() <= MAX_AGE_DAYS
+    try:
+        gap = date.fromisoformat(str(day)[:10]).toordinal() - date.fromisoformat(str(bar_day)[:10]).toordinal()
+    except ValueError:  # a call or bar with no usable date can't be tagged (and must not break the rest)
+        return False
+    return gap <= MAX_AGE_DAYS
 
 
 # ------------------------------------------------------------------ Hurst exponent
@@ -260,15 +264,20 @@ def _rows_before(frame: pd.DataFrame | None, tickers, days) -> list[Any]:
     """The table row for each (ticker, day): its last close strictly before the day, or None."""
     if frame is None or frame.empty:
         return [None] * len(list(tickers))
-    by_symbol = {str(s): g.reset_index(drop=True) for s, g in frame.groupby("symbol")}
+    # Each symbol's rows and sorted dates, built once rather than once per call.
+    by_symbol = {}
+    for s, g in frame.groupby("symbol"):
+        g = g.sort_values("bar_date").reset_index(drop=True)
+        by_symbol[str(s)] = (g, g["bar_date"].astype(str).to_numpy())
     rows = []
     for ticker, day in zip(tickers, days):
-        group = by_symbol.get(str(ticker or "").upper())
-        if group is None:
+        found = by_symbol.get(str(ticker or "").upper())
+        if found is None:
             rows.append(None)
             continue
-        position = _position_before(group["bar_date"].to_numpy(dtype=str), str(day))
-        if position < 0 or not _fresh(group["bar_date"].iloc[position], str(day)):
+        group, dates = found
+        position = _position_before(dates, str(day))
+        if position < 0 or not _fresh(dates[position], str(day)):
             rows.append(None)
             continue
         rows.append(group.iloc[position])

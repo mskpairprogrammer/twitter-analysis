@@ -88,21 +88,26 @@ def tag(prices: pd.DataFrame | None, tickers, days, directions,
     if prices is None or prices.empty:
         return ["unknown"] * len(tickers), ["unknown"] * len(tickers)
     c = _cfg(cfg)
-    by_symbol = {str(s): g for s, g in prices.groupby("symbol")}
+    # Per symbol: sorted close dates, and the momentum and range at each (built once, not per call).
+    by_symbol = {}
+    for symbol, group in prices.groupby("symbol"):
+        group = group.sort_values("bar_date")
+        by_symbol[str(symbol).upper()] = (group["bar_date"].astype(str).str[:10].to_numpy(),
+                                          group["ret_pct"].to_numpy(dtype=float), group["atr_pct"].to_numpy(dtype=float))
     momentum, vol = [], []
     for ticker, day, direction in zip(tickers, days, directions):
-        group = by_symbol.get(str(ticker or "").upper())
-        position = -1 if group is None else int(np.searchsorted(group["bar_date"].to_numpy(dtype=str), day)) - 1
-        if position < 0:
+        found = by_symbol.get(str(ticker or "").upper())
+        position = -1 if found is None else int(np.searchsorted(found[0], day)) - 1
+        try:
+            stale = position < 0 or (date.fromisoformat(day).toordinal()
+                                     - date.fromisoformat(found[0][position]).toordinal()) > MAX_AGE_DAYS
+        except ValueError:  # a call or bar with no usable date
+            stale = True
+        if stale:
             momentum.append("unknown")
             vol.append("unknown")
             continue
-        row = group.iloc[position]
-        if date.fromisoformat(day).toordinal() - date.fromisoformat(str(row["bar_date"])).toordinal() > MAX_AGE_DAYS:
-            momentum.append("unknown")
-            vol.append("unknown")
-            continue
-        ret, atr = row["ret_pct"], row["atr_pct"]
+        ret, atr = found[1][position], found[2][position]
         momentum.append(momentum_bucket(None if pd.isna(ret) else float(ret), int(direction or 0), c["strong"]))
         vol.append(vol_bucket(None if pd.isna(atr) else float(atr), cfg))
     return momentum, vol

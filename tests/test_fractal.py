@@ -300,6 +300,28 @@ class IpoTests(unittest.TestCase):
         catalysts.refresh_ipo_history(path, date(2026, 12, 20), fetch_ipo=fetch, now=2e9 + 3600)
         self.assertEqual(months, [])  # fresh: nothing fetched again
 
+    def test_months_fetched_before_offer_prices_were_saved_are_fetched_once_more(self):
+        payload = {"data": {"priced": {"rows": [
+            {"proposedTickerSymbol": "OLD", "companyName": "Old", "pricedDate": "03/02/2026", "proposedSharePrice": "18.00"},
+        ]}}}
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "ipo.db"
+        # An older app fetched March long after it ended (settled), but saved only its lock-ups.
+        catalysts._save(path, "ipo", "2026-03", 2e9 - 200 * 86400, "ok")
+        months = []
+
+        def fetch(month):
+            months.append(month)
+            return catalysts.parse_ipo_deals(payload) if month == "2026-03" else []
+
+        catalysts.refresh_ipo_history(path, date(2026, 12, 20), fetch_ipo=fetch, now=2e9)
+        self.assertIn("2026-03", months)
+        self.assertEqual({d[0]: d[2] for d in catalysts.ipo_deals(path)}, {"OLD": 18.0})
+        months.clear()
+        catalysts.refresh_ipo_history(path, date(2026, 12, 20), fetch_ipo=fetch, now=2e9 + 3600)
+        self.assertNotIn("2026-03", months)  # now saved with its deals: settled again
+
 
 class SetupsPageTests(unittest.TestCase):
     def test_setups_shows_the_ipo_path_and_the_fractal_panel(self):

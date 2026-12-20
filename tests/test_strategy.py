@@ -189,6 +189,22 @@ class StrategyTests(unittest.TestCase):
         few = strategy.backtest(frame(call(0, "a", 1.0)), bars, strategy.Rule(slippage_bps=0, folds=4))["folds"]
         self.assertTrue(few.empty)
 
+    def test_a_hedged_stop_with_no_benchmark_bar_skips_the_call_instead_of_holding_it_unstopped(self):
+        # No SPY bars at all: the calendar falls back to the stock's days, but nothing can hedge the marks.
+        stock = self.ohlc("AAA", [100.0] * 16 + [95.0] * 14, lows=[99.0] * 16 + [90.0] * 14)
+        rule = strategy.Rule(max_positions=1, slippage_bps=0, stop_atr=1.0, basis="excess")
+        trades = strategy.backtest(frame(call(15, "a", -5.0)), stock, rule)["trades"]
+        self.assertFalse(trades["taken"].iloc[0])
+        self.assertIn("no stop", trades["skip"].iloc[0])
+
+    def test_folds_never_run_an_empty_stretch_when_calls_bunch_on_one_day(self):
+        bars = pd.DataFrame({"symbol": "SPY", "bar_date": CALENDAR, "close": [100.0] * 30})
+        calls = frame(*[call(0, f"a{i}", 1.0, ticker=f"T{i}") for i in range(6)],
+                      *[call(3, f"b{i}", 1.0, ticker=f"U{i}") for i in range(2)])
+        folds = strategy.backtest(calls, bars, strategy.Rule(slippage_bps=0, folds=4, max_new_per_day=10))["folds"]
+        self.assertEqual(list(folds["period"]), ["1 of 2", "2 of 2"])
+        self.assertEqual(folds["trades"].tolist(), [6, 2])
+
     def test_curve_stats(self):
         stats = strategy.curve_stats(pd.Series([100.0, 110.0, 99.0, 121.0]))
         self.assertEqual(stats["total_pct"], 21.0)
