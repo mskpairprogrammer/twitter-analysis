@@ -261,8 +261,11 @@ def strategy_tab(featured: pd.DataFrame, bars: pd.DataFrame, horizons: tuple[int
                      "Measured on closed trades (some stocks have no cached daily bars): swings while trades are "
                      "open aren't all seen, so the real figure may be worse.")
     stopped = int(picks.loc[picks["taken"], "stopped"].sum()) if "stopped" in picks else 0
+    unstoppable = int(picks["no_stop"].astype(bool).sum()) if stop_atr and "no_stop" in picks else 0
     m[4].metric("Trades", f"{s['trades']:,}", help=f"{len(picks):,} calls matched the rule; the rest didn't fit."
-                + (f" {stopped:,} taken trades hit the stop." if stop_atr else ""))
+                + (f" {stopped:,} taken trades hit the stop." if stop_atr else "")
+                + (f" {unstoppable:,} calls were skipped: too little price history before entry to set the stop."
+                   if unstoppable else ""))
     m[5].metric("Win rate", f"{s['win_rate']:.0%}",
                 help=f"Average trade {s['avg_trade_pct']:+.2f}% (wins {s['avg_win_pct'] or 0:+.2f}%, "
                      f"losses {s['avg_loss_pct'] or 0:+.2f}%), profit factor {s['profit_factor'] or '—'}, "

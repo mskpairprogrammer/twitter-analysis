@@ -18,7 +18,8 @@ trades them like a small account:
   trade closes, and the drawdown understates them).
 * **Optional ATR stop.** A stop `stop_atr` ATRs from the entry (ATR from the 14 sessions before the
   fill, so nothing from the trade itself). A bar that opens past the stop exits at that open, not at
-  the stop price: gaps are charged in full.
+  the stop price: gaps are charged in full. A call whose stock has too little history before the fill
+  for an ATR is skipped (and the reason recorded), never traded without the stop.
 * **Period by period.** The calls are also cut into `folds` stretches of equal size and the rule is run
   on each alone, so one lucky stretch can't carry the result.
 """
@@ -187,9 +188,15 @@ def with_paths(picks: pd.DataFrame, bars: pd.DataFrame, rule: Rule, benchmark: s
     """Add each pick's daily `marks` (signed %, before costs) and apply the optional ATR stop.
 
     A stopped trade gets its new `exit_date`, `stopped` = True and a `pnl_pct` from the stop (or the
-    gapped open), hedged with the benchmark over the shortened hold when the rule is hedged."""
+    gapped open), hedged with the benchmark over the shortened hold when the rule is hedged.
+
+    With a stop in the rule, a pick whose stop can't be set (fewer than ``ATR_DAYS + 1`` sessions of the
+    stock's bars before the fill, or no bars at all) gets ``no_stop`` = True and is skipped by `simulate`,
+    so the result never mixes stopped trades with ones quietly held to the end."""
     out = picks.copy()
     out["marks"], out["stopped"] = None, False
+    wants_stop = float(rule.stop_atr) > 0
+    out["no_stop"] = wants_stop
     by_symbol = _bars_by_symbol(bars)
     if out.empty or not by_symbol:
         return out
@@ -204,6 +211,8 @@ def with_paths(picks: pd.DataFrame, bars: pd.DataFrame, rule: Rule, benchmark: s
             marks_col.append(None)
             stopped_col.append(False)
             continue
+        if wants_stop:
+            out.at[row.Index, "no_stop"] = _atr(path["group"], path["start"]) is None
         direction = int(np.sign(row.direction)) or 1
         marks, stop_date = _walk(path, direction, float(rule.stop_atr))
         if hedged:
@@ -249,7 +258,9 @@ def simulate(picks: pd.DataFrame, rule: Rule, calendar: list[str]) -> dict[str, 
     for row, pick in trades.iterrows():
         day = str(pick["fill_date"])
         close_before(day)
-        if new_today.get(day, 0) >= int(rule.max_new_per_day):
+        if "no_stop" in pick and bool(pick["no_stop"]):
+            trades.at[row, "skip"] = f"no stop: under {ATR_DAYS + 1} sessions of prices before entry"
+        elif new_today.get(day, 0) >= int(rule.max_new_per_day):
             trades.at[row, "skip"] = "daily limit"
         elif len(open_heap) >= int(rule.max_positions):
             trades.at[row, "skip"] = "account full"

@@ -154,6 +154,19 @@ class StrategyTests(unittest.TestCase):
         # Stopped at 102 on day 16 (short: -2%), while SPY rose 1%: hedged, the short earned -2% + 1% = -1%.
         self.assertAlmostEqual(trade["pnl_pct"], -1.0)
 
+    def test_a_call_too_new_for_an_atr_is_skipped_not_held_without_a_stop(self):
+        spy = self.ohlc("SPY", [100.0] * 30)
+        # AAA's bars start on day 10: at a day-15 entry there are only 5 sessions before the fill.
+        young = self.ohlc("AAA", [100.0] * 30, lows=[90.0] * 30).iloc[10:]
+        calls = frame(call(15, "a", -9.0))
+        stopped = strategy.backtest(calls, pd.concat([young, spy]),
+                                    strategy.Rule(max_positions=1, slippage_bps=0, stop_atr=1.0))["trades"]
+        self.assertFalse(stopped["taken"].iloc[0])
+        self.assertIn("no stop", stopped["skip"].iloc[0])
+        # Without a stop in the rule the same call trades as before.
+        plain = strategy.backtest(calls, pd.concat([young, spy]), strategy.Rule(max_positions=1, slippage_bps=0))
+        self.assertTrue(plain["trades"]["taken"].iloc[0])
+
     def test_a_stopped_trade_frees_its_slot_early(self):
         flat = [100.0] * 16
         spy = self.ohlc("SPY", [100.0] * 30)
