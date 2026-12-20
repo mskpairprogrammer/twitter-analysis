@@ -167,6 +167,11 @@ vix_calm = 15.0                 # VIX below this = calm
 vix_stressed = 25.0             # VIX above this = stressed
 vix_avg_days = 20               # VIX spike: compare the close with its average over this many sessions
 vix_spike_pct = 20.0            # VIX this % or more above that average = "spike" (Signal lab)
+rates = "TNX"                   # 10-year Treasury yield (Yahoo ^TNX); "" turns the rates check off
+rates_days = 20                 # rates "jump": the yield moved this many sessions ago ...
+rates_move_bp = 30.0            # ... by at least this many basis points, either way
+mute_min_calls = 20             # Market brief mutes longs (or shorts) in today's state only with this many past calls
+mute_min_se = 1.0               # ... whose average return is at least this many standard errors below zero
 hard_filter = false             # true: alerts also skip ideas flagged "against market"
 
 # Gemini chats on Combined ideas are saved and readable at Combined > Chat history.

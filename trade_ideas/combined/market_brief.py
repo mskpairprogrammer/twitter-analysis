@@ -6,7 +6,8 @@ Each brief is built in two steps and saved, so the Market brief page always has 
    talking about, and which way), Stocktwits sentiment for the busiest names, then for each candidate:
    your stored X / Stocktwits-feed / YouTube calls over the last `calls_days`, price action from daily
    bars (1-day and 5-day change, distance from the 50-day average and the 52-week high), and upcoming
-   earnings. The market backdrop adds SPY, QQQ and the YouTube channel agreement panel.
+   earnings. The market backdrop adds SPY, QQQ, the YouTube channel agreement panel and the market
+   regime (calm / choppy / stressed, with any side that has lost money in that state muted).
 2. **Write**: Gemini turns that snapshot into a short backdrop and a handful of ideas (stance, the signal
    behind it, what argues against it, and a plan with a trigger and a stop), using only the numbers given.
 
@@ -25,6 +26,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+import pandas as pd
 from pydantic import BaseModel, Field
 
 from trade_ideas.core import earnings
@@ -59,6 +61,9 @@ stocktwits = their followed feed, youtube = channel views), daily price action (
 gamma levels from the option chain: regime (positive = dealers trade against moves, expect rotation and
 failed breakouts; negative = moves can extend), flip, call wall and put wall. `backdrop` has SPY/QQQ price
 action and gamma, and which way YouTube channels agree on markets. Use walls as likely targets or stops.
+`backdrop.market_regime` has today's market state (calm, choppy or stressed, from the index trend, the VIX
+and the 10-year yield) and `muted`: sides (long or short) whose past calls lost money in this state. When a
+side is muted, don't give it high confidence; prefer the other stance, `watch` or `avoid`, and say why.
 
 Write:
 - `backdrop`: 2-3 sentences on the market (index trend, risk mood, this week's key events from the data).
@@ -205,6 +210,52 @@ def price_action(path: Path, symbols: list[str]) -> dict[str, dict[str, float | 
     return out
 
 
+def regime_view(path: Path, today: str | None = None) -> dict[str, Any]:
+    """Today's market state and how past calls did in each state (see ``edge.regime``).
+
+    Returns ``{"regime": Regime, "stats": by_state frame, "muted": {side: reason}, "signals": frame,
+    "horizon": int, "basis": label}``. Past calls are tagged with the state from the close before each
+    call, and only calls whose whole horizon has passed are scored, so nothing here peeks ahead."""
+    from trade_ideas.edge import regime
+    from trade_ideas.edge import scorecard
+
+    cfg = settings.edge()
+    horizon = int(cfg["scorecard_horizon"])
+    bars = market_data.load_bars(path)
+    regimes = regime.table(bars)
+    current = regime.as_of(regimes, today or date.today().isoformat())
+    out: dict[str, Any] = {"regime": current, "stats": regime.by_state(pd.DataFrame(), ""), "muted": {},
+                           "signals": pd.DataFrame(), "horizon": horizon, "basis": ""}
+    calls = scorecard.backtest_calls(path)
+    if calls.empty or bars.empty:
+        return out
+    outcomes = scorecard.compute_outcomes(calls, bars, [horizon])
+    try:
+        from trade_ideas.edge import vol
+
+        vols = vol.table(path)
+    except Exception:  # noqa: BLE001 - option data is optional
+        vols = pd.DataFrame()
+    featured = scorecard.add_features(outcomes, scorecard.collect_calls(path, youtube=True),
+                                      scorecard.collect_scores(path), regimes, vols)
+    featured["market_state"] = regime.state_tag(regimes, featured["call_date"])
+    column, label = scorecard.pick_basis(featured, horizon)
+    cap = float(cfg["return_cap_pct"])
+    featured[column] = featured[column].clip(-cap, cap)
+    out["stats"] = regime.by_state(featured, column)
+    out["muted"] = regime.muted_sides(out["stats"], current.state)
+    out["signals"] = regime.signals_by_state(featured, horizon)
+    out["basis"] = label
+    return out
+
+
+def regime_snapshot(view: dict[str, Any]) -> dict[str, Any]:
+    """The part of `regime_view` the brief is written from (JSON-safe)."""
+    current = view["regime"]
+    return {"state": current.state, "as_of": current.as_of, "summary": current.summary(),
+            "muted": dict(view["muted"])}
+
+
 def gather(path: Path, *, now: datetime | None = None, stocktwits: Callable[..., dict[str, Any]] | None = None,
            refresh_prices: bool = True) -> dict[str, Any]:
     """The snapshot a brief is written from (see the module docstring). Never raises for one bad source."""
@@ -234,7 +285,9 @@ def gather(path: Path, *, now: datetime | None = None, stocktwits: Callable[...,
     priced = [markets.priced_as(c) for c in candidates]
     if refresh_prices:
         try:
-            market_data.refresh(path, [*BACKDROP, *priced])
+            from trade_ideas.edge import regime
+
+            market_data.refresh(path, list(dict.fromkeys([*BACKDROP, *regime.symbols(), *priced])))
             earnings.refresh(path, today, days=10)
         except Exception as error:  # noqa: BLE001
             notes.append(f"Price refresh failed ({error}); using cached prices.")
@@ -255,6 +308,11 @@ def gather(path: Path, *, now: datetime | None = None, stocktwits: Callable[...,
             "earnings": upcoming.get(quoted),
             "gamma": levels.get(quoted),
         })
+    market_regime: dict[str, Any] | None = None
+    try:
+        market_regime = regime_snapshot(regime_view(path, today.isoformat()))
+    except Exception as error:  # noqa: BLE001 - the regime is context; the brief still works without it
+        notes.append(f"Market regime unavailable ({error}).")
     alignment: list[dict[str, Any]] = []
     try:
         from trade_ideas.youtube import yt_summary
@@ -270,7 +328,7 @@ def gather(path: Path, *, now: datetime | None = None, stocktwits: Callable[...,
         "backdrop": {"prices": {s: prices.get(s) for s in BACKDROP},
                      "gamma": {s: levels[s] for s in BACKDROP if s in levels},
                      "your_calls": {m: calls.get(m, {}) for m in ("SPX", "NDX")},
-                     "youtube_agreement": alignment},
+                     "youtube_agreement": alignment, "market_regime": market_regime},
         "candidates": rows,
     }
 

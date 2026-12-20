@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from trade_ideas.combined import auto_pipeline
@@ -82,6 +83,8 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(rows["MU"]["earnings"], "2026-12-17")
         self.assertEqual(rows["RH"]["trending"]["change_pct"], -22.6)
         self.assertEqual(snap["backdrop"]["your_calls"]["SPX"], {"youtube": {"bullish": 1, "bearish": 6}})
+        self.assertEqual(snap["backdrop"]["market_regime"]["state"], "unknown")  # no index prices cached
+        self.assertEqual(snap["backdrop"]["market_regime"]["muted"], {})
         self.assertEqual(snap["notes"], [])
 
     def test_gather_without_stocktwits_still_uses_your_data(self):
@@ -141,6 +144,26 @@ class BriefTests(unittest.TestCase):
             self.assertIn("MU idea", text)
             self.assertTrue(any("X 29↑ 6↓" in c.value and "earnings 2026-12-17" in c.value for c in at.caption))
             self.assertTrue(any("Stocktwits unavailable" in w.value for w in at.warning))
+
+
+    def test_page_mutes_longs_in_a_stressed_market(self):
+        from trade_ideas.edge import regime
+
+        stats = regime.by_state(pd.DataFrame({"market_state": "stressed", "direction": 1,
+                                              "exc_10d": [-3.0, -2.0, -4.0, 1.0] * 6}), "exc_10d")
+        view = {"regime": regime.Regime("2026-12-11", "down", "stressed", vix=31.0, state="stressed"),
+                "stats": stats, "muted": regime.muted_sides(stats, "stressed"), "signals": pd.DataFrame(),
+                "horizon": 10, "basis": "excess vs benchmark"}
+        market_brief.make(self.path, gather_fn=lambda _p: {"notes": [], "candidates": []},
+                          ask=lambda m, s: brief("MU"))
+        page = str(ROOT / "trade_ideas" / "pages" / "combined" / "brief_page.py")
+        with patch.dict(os.environ, {"DB_PATH": str(self.path)}), \
+                patch.object(market_brief, "regime_view", return_value=view):
+            at = AppTest.from_file(page, default_timeout=30).run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        warnings = [w.value for w in at.warning]
+        self.assertTrue(any("Longs muted" in w and "-2.00% over 24 calls" in w for w in warnings), warnings)
+        self.assertTrue(any("Longs are muted in today's market" in w for w in warnings), warnings)
 
 
 if __name__ == "__main__":

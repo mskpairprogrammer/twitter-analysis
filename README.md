@@ -285,7 +285,7 @@ flowchart LR
 | **Detail is only a bar** | A post must give an entry, stop, target or thesis to count. More detail doesn't rank it higher |
 | **Evidence** | The author's average past return vs SPY. Few calls are pulled toward the average, and one huge move is capped |
 | **Safety flags** | Penny stock, thin volume, earnings within 14 days, the move already happened, possible hype. Flagged ideas sink and never alert |
-| **Market regime** | SPY trend and VIX level from the last close. A long in a down trend, or a short in an up trend, is flagged *Against market* |
+| **Market regime** | SPY trend, VIX level and the 10-year yield from the last close, as one state: calm, choppy or stressed. A long in a down trend, or a short in an up trend, is flagged *Against market*. The Market brief shows how your calls did in each state and mutes longs (or shorts) that have lost money in today's state |
 | **Variety** | At most 2 ideas per author |
 | **Honest scoring** | Entry at the first 5-minute bar after the post, slippage both ways, returns vs SPY |
 

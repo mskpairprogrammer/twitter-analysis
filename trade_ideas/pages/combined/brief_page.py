@@ -1,6 +1,7 @@
 """Market brief: the app's main page. Ideas from your Stocktwits watchlist and trending list, checked
-against your own calls, prices and earnings dates (see trade_ideas/combined/market_brief.py), and a summary
-of what the accounts you follow on X and Stocktwits are saying (trade_ideas/combined/feed_digest.py)."""
+against your own calls, prices and earnings dates (see trade_ideas/combined/market_brief.py), the market
+regime and how your calls did in it (trade_ideas/edge/regime.py), and a summary of what the accounts you
+follow on X and Stocktwits are saying (trade_ideas/combined/feed_digest.py)."""
 
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from trade_ideas.combined import market_brief
 from trade_ideas.core import analytics
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
+from trade_ideas.edge import regime
 
 STANCES = {"long": ("🟢", "Long"), "short": ("🔴", "Short"), "event": ("📅", "Event"),
            "avoid": ("⛔", "Avoid"), "watch": ("👀", "Watch")}
@@ -62,7 +64,70 @@ def data_strip(row: dict | None) -> str:
     return " · ".join(parts)
 
 
-def idea_card(idea: dict, row: dict | None) -> None:
+@st.cache_data(ttl=300, show_spinner=False)
+def _regime_view(db_path: str, version: tuple, today: str) -> dict:
+    del version
+    return market_brief.regime_view(Path(db_path), today)
+
+
+def regime_section(path: Path) -> dict[str, str]:
+    """🌡️ Market regime: today's state, how longs and shorts did in each state, and any muted side.
+
+    Returns ``{side: reason}`` for the muted sides, so the idea cards can say so."""
+    from trade_ideas.pages.edge import _common
+
+    try:
+        view = _regime_view(str(path), _common.bars_version(path), datetime.now(medallion.market_tz()).date().isoformat())
+    except Exception as error:  # noqa: BLE001 - the regime is context and must never break the page
+        st.caption(f"Market regime unavailable ({error}).")
+        return {}
+    current, stats, muted = view["regime"], view["stats"], view["muted"]
+    with st.container(border=True):
+        left, right = st.columns([1, 4], vertical_alignment="center")
+        left.metric("Market", regime.STATE_LABELS.get(current.state, current.state),
+                    help="Calm: index in an up trend, VIX not stressed, 10-year yield steady. Stressed: VIX stressed "
+                         "or spiking, or a down trend while the yield jumps. Choppy: anything in between.")
+        right.caption(current.summary())
+        for side, reason in muted.items():
+            right.warning(f"🔇 **{side.title()}s muted** in this {current.state} market: {reason}.")
+        if not muted and current.state in regime.STATES:
+            right.caption(f"No side is muted: neither longs nor shorts have lost money clearly enough in {current.state} "
+                          "markets so far.")
+        scored = stats[stats["n"] > 0] if not stats.empty else stats
+        with st.expander(f"How your calls did in each market state ({view['horizon']}-day {view['basis'] or 'returns'})"):
+            if scored.empty:
+                st.caption("No scored calls tagged with a market state yet: the index, VIX and 10-year yield need price "
+                           "history from before your calls (Refresh prices on Signal lab or Setups).")
+            else:
+                st.caption("Each call is tagged with the state at the close before it was posted. Today's state is "
+                           f"**{current.state}**. A side is muted when it has at least "
+                           f"{int(settings.regime()['mute_min_calls'])} calls in that state averaging at least "
+                           f"{float(settings.regime()['mute_min_se']):g} standard error below zero.")
+                st.dataframe(scored.assign(hit_rate=scored["hit_rate"].astype(float) * 100), hide_index=True,
+                             width="stretch", column_config={
+                                 "n": st.column_config.NumberColumn("calls"),
+                                 "hit_rate": st.column_config.ProgressColumn("hit rate", min_value=0.0, max_value=100.0,
+                                                                             format="%.0f%%"),
+                                 "avg_return_pct": st.column_config.NumberColumn("avg %", format="%+.2f"),
+                                 "se_pct": st.column_config.NumberColumn("std error", format="%.2f"),
+                             })
+                signals = view["signals"]
+                if not signals.empty:
+                    st.markdown("**Each Signal lab signal, by market state** (average return per call)")
+                    keep = ["feature", "bucket"] + [c for s in regime.STATES for c in (f"{s}_n", f"{s}_avg_return_pct")]
+                    st.dataframe(signals[keep], hide_index=True, width="stretch", column_config={
+                        **{f"{s}_n": st.column_config.NumberColumn(f"{s} calls") for s in regime.STATES},
+                        **{f"{s}_avg_return_pct": st.column_config.NumberColumn(f"{s} avg %", format="%+.2f")
+                           for s in regime.STATES},
+                    })
+    return muted
+
+
+def _side_of(stance: str) -> str | None:
+    return {"long": "long", "short": "short"}.get(stance)
+
+
+def idea_card(idea: dict, row: dict | None, muted: dict[str, str] | None = None) -> None:
     icon, label = STANCES.get(idea["stance"], ("•", idea["stance"].title()))
     with st.container(border=True):
         top, right = st.columns([5, 1])
@@ -74,6 +139,9 @@ def idea_card(idea: dict, row: dict | None) -> None:
         st.markdown(f"**Signal.** {idea['signal']}")
         st.markdown(f"**Caution.** {idea['caution']}")
         st.markdown(f"**Plan.** {idea['plan']}")
+        side = _side_of(idea["stance"])
+        if muted and side in muted:
+            st.warning(f"🔇 {side.title()}s are muted in today's market: {muted[side]}.")
         if strip := data_strip(row):
             st.caption(strip)
 
@@ -173,7 +241,7 @@ def digest_section(path: Path) -> None:
                "before acting on any of them.")
 
 
-def brief_section(path: Path, head) -> dict | None:
+def brief_section(path: Path, head, muted: dict[str, str] | None = None) -> dict | None:
     """The newest (or chosen) Market brief: backdrop and idea cards. Returns its snapshot, or None."""
     cfg = settings.brief()
     past = market_brief.history(path)
@@ -209,7 +277,7 @@ def brief_section(path: Path, head) -> dict | None:
     columns = st.columns(2)
     for index, idea in enumerate(ideas):
         with columns[index % 2]:
-            idea_card(idea, rows.get(idea["symbol"]))
+            idea_card(idea, rows.get(idea["symbol"]), muted)
     return snapshot
 
 
@@ -222,7 +290,8 @@ def main() -> None:
         getattr(st, note[0])(note[1])
     bg_ui.show(path, "market_brief", "Reading Stocktwits and your data, then writing the brief…")
 
-    snapshot = brief_section(path, head)
+    muted = regime_section(path)
+    snapshot = brief_section(path, head, muted)
     digest_section(path)
     if snapshot is not None:
         tables(snapshot)
