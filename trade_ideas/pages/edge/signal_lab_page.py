@@ -35,7 +35,9 @@ def _featured_outcomes(db_path: str, version: tuple, horizons: tuple[int, ...]) 
         vols = vol.table(path)
     except Exception:  # noqa: BLE001 - option data is optional; calls are then tagged n/a
         vols = pd.DataFrame()
-    return scorecard.add_features(outcomes, universe, scores, regime.table(bars), vols)
+    featured = scorecard.add_features(outcomes, universe, scores, regime.table(bars), vols)
+    # The author's record as it stood at each call (only calls already closed), for the scorecard.
+    return strategy.add_author_record(featured, strategy.trading_calendar(bars, BENCHMARK))
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -102,6 +104,8 @@ def signals_tab(featured: pd.DataFrame, horizons: tuple[int, ...]) -> None:
         return
 
     basis_label = table.attrs.get("basis", basis_choice)
+    scorecard_section(featured, horizons, basis_choice, feature_filter, int(horizon))
+    st.subheader("Each bucket at this hold")
     m1, m2, m3 = st.columns(3)
     m1.metric("Calls scored", f"{int(table.attrs.get('scored', 0)):,}")
     m2.metric("Baseline hit rate", f"{float(table.attrs.get('overall_hit_rate', 0.0)):.1%}")
@@ -171,6 +175,39 @@ def signals_tab(featured: pd.DataFrame, horizons: tuple[int, ...]) -> None:
         },
     )
 
+
+
+def scorecard_section(featured: pd.DataFrame, horizons: tuple[int, ...], basis_choice: str,
+                      feature_filter: list[str], horizon: int) -> None:
+    """One line per signal: does it predict returns over 5, 10 and 20 trading days, and how strongly?"""
+    holds = tuple(h for h in scorecard.SCORECARD_HORIZONS if h in horizons) or horizons
+    horizon = horizon if horizon in holds else holds[len(holds) // 2]  # IC t and best bucket at this hold
+    card = scorecard.signal_scorecard(featured, holds, basis_choice, main_horizon=horizon)
+    st.subheader("Signal scorecard across holds")
+    st.caption(
+        "**Spread**: average return of a signal's best bucket minus its worst (buckets with at least 10 calls). "
+        "**IC**: rank correlation between the signal and the return, measured week by week and averaged; "
+        "positive means more of it, better calls. **Steady** means one sign at every hold and at least 2 standard "
+        "errors from zero at each, counting weeks rather than calls (calls on the same days ride the same market "
+        "moves) and only non-overlapping holds. Weeks need at least 5 calls, and an IC shows after 4 such weeks; "
+        "**No IC yet** means that hasn't happened, or every call falls in one bucket. "
+        f"Returns capped at ±{float(CFG['return_cap_pct']):g}%."
+    )
+    card = card[card["feature"].isin(feature_filter)].drop(columns=["key"])
+    if card.empty:
+        st.info("Not enough scored calls for the scorecard yet.")
+        return
+    steady = card[card["reads"] == "Steady"]
+    st.markdown(f"**Steady:** {', '.join(steady['feature'])}." if len(steady) else
+                "**No signal is steady across every hold yet.**")
+    config = {"calls": st.column_config.NumberColumn("calls"),
+              "ic_t": st.column_config.NumberColumn(f"IC t ({horizon}d)", format="%+.1f",
+                                                    help="Standard errors from zero at the selected hold, from the weekly readings."),
+              "best_bucket": f"best bucket ({horizon}d)", "reads": "reads"}
+    for h in holds:
+        config[f"spread_{h}d"] = st.column_config.NumberColumn(f"spread {h}d", format="%+.2f pp")
+        config[f"ic_{h}d"] = st.column_config.NumberColumn(f"IC {h}d", format="%+.3f")
+    st.dataframe(card, hide_index=True, width="stretch", column_config=config)
 
 
 MIN_TRUSTED_TRADES = 30
