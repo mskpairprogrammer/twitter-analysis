@@ -140,6 +140,7 @@ rv_days = 20                    # realized volatility from this many daily close
 iv_rank_min_days = 60           # IV rank shows once this many daily snapshots are saved
 iv_rv_low = 0.9                 # IV / realized below this = "IV below realized" (Signal lab)
 iv_rv_high = 1.3                # IV / realized above this = "IV above realized" (Signal lab)
+odds_min_similar = 20           # Setups "target first" odds: past plans needed before the match is loosened
 
 # Safety filters: flagged ideas are pushed down the ranking, never sent as alerts.
 [safety]

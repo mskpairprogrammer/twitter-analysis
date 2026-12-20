@@ -307,6 +307,7 @@ def edge() -> dict[str, Any]:
         "iv_rv_low": 0.9,
         "iv_rv_high": 1.3,
         "auto_journal_top": 3,
+        "odds_min_similar": 20,
     }
     try:
         merged = {**defaults, **section("edge")}
