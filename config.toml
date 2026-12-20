@@ -158,6 +158,14 @@ hype_window_days = 3            # mention burst window for the coordinated-hype 
 hype_new_author_days = 14       # an author first seen this recently counts as "new"
 hype_min_authors = 3
 
+# Catalysts besides earnings shown on Setups ("catalysts in hold"): estimated IPO lock-up expiries (pricing date
+# from Nasdaq's free IPO calendar + lockup_days) and S&P 500 adds/removals (Wikipedia's change list). No sign-up.
+[catalysts]
+enabled = true
+lockup_days = 180               # most IPO lock-ups end this many days after pricing (the day shown is an estimate)
+ipo_refresh_days = 7            # refetch a recent IPO month after this many days
+index_refresh_hours = 24        # refetch the S&P 500 change list after this many hours
+
 # Market regime: the index trend and volatility on the day before each call. Calls are tagged
 # "with" / "against" the market and by volatility, and Signal lab tests whether that predicts returns;
 # evidence only uses it once it holds up on newer calls. Ideas against the trend get an

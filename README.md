@@ -28,7 +28,7 @@ questions about what you're looking at.
 | 🧭 | **Combined ideas** | One ranked list from X and Stocktwits, with entry, stop, target, evidence and safety flags |
 | ⭐ | **For you** | Recent posts you'd probably like, learned from your own likes. It never likes anything for you |
 | 📺 | **YouTube for you** | New market videos from your subscriptions, ranked by your likes, with summaries and channel agreement |
-| 🎯 | **Setups** | Is the price still at the entry? Reward:risk, earnings soon, position size, take or pass |
+| 🎯 | **Setups** | Is the price still at the entry? Reward:risk, earnings, lock-up or index change inside the hold, position size, take or pass |
 | 🏆 | **Author scorecard** | Whose calls actually beat SPY: follow, fade or mute |
 | 🧪 | **Signal lab** | Which signals predict returns, plus a strategy backtest with no hindsight |
 | 🧩 | **Confluence** | Tickers where several independent authors, or all three sources, agree |
