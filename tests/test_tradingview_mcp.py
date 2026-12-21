@@ -315,6 +315,44 @@ class RatingAndNews(Base):
         self.assertEqual(tv.rating_label(0.0), "Neutral")
         self.assertEqual(tv.rating_label(-0.8), "Strong sell")
 
+    def test_lookup_reads_tradingviews_real_answer_shapes(self):
+        # Shapes as TradingView's server answered on 2026-12-21: every answer inside {"data": ..., "success": true},
+        # search results carry "EXCHANGE:TICKER" in "symbol", and the rating's labels are words under "summary".
+        self.sign_in()
+        search = {"data": {"count": 3, "symbols": [
+            {"description": "NVIDIA Corporation", "exchange": "Pyth", "symbol": "PYTH:NVDA", "type": "stock"},
+            {"description": "NVIDIA Corporation", "exchange": "NASDAQ", "symbol": "NASDAQ:NVDA", "type": "stock"},
+            {"description": "NVIDIA Corporation", "exchange": "TSX", "symbol": "TSX:NVDA", "type": "dr"}]},
+            "success": True}
+        rating = {"data": {"interval": "1D", "moving_averages": {"ema10": 134.85, "sma200": 198.75},
+                           "oscillators": {"rsi": 46.287, "adx": 39.03}, "price": 141.53,
+                           "summary": {"ma": "SELL", "other": "BUY", "recommendation": "NEUTRAL", "value": -0.04},
+                           "symbol": "NASDAQ:NVDA"}, "success": True}
+        self.fake_server({"search_symbols": search, "get_technicals_rating": rating})
+        result = tv.lookup(self.path, "NVDA")
+        self.assertEqual(result["symbol"], "NASDAQ:NVDA")
+        self.assertEqual(result["rating"]["ratings"], {"Summary": "Neutral", "Moving averages": "Sell",
+                                                       "Oscillators": "Buy"})
+        self.assertEqual(result["rating"]["readings"]["rsi"], 46.29)
+        self.assertNotIn("value", result["rating"]["readings"])  # the summary score isn't shown as a reading
+
+    def test_a_refused_call_in_the_envelope_is_an_error(self):
+        self.sign_in()
+        tv._remember_symbol(self.path, "NVDA", "NASDAQ:NVDA")
+        self.fake_server({"get_technicals_rating": {"success": False, "error": "Daily limit reached"}})
+        with self.assertRaises(tv.TradingViewError):
+            tv.lookup(self.path, "NVDA")
+
+    def test_sign_in_requests_carry_a_user_agent(self):
+        import asyncio
+
+        request = SimpleNamespace(headers={"host": "www.tradingview.com", "mcp-protocol-version": "2026-07-28"})
+        asyncio.run(tv._identify(request))
+        self.assertEqual(request.headers["user-agent"], tv.USER_AGENT)  # TradingView's firewall 403s without one
+        request = SimpleNamespace(headers={"user-agent": "keep-me"})
+        asyncio.run(tv._identify(request))
+        self.assertEqual(request.headers["user-agent"], "keep-me")
+
     def test_news_headlines_keep_only_https_links(self):
         news = tv.headlines({"news": [
             {"title": "NVDA beats", "provider": "Reuters", "published": 1766300000, "storyPath": "/news/abc"},

@@ -40,6 +40,7 @@ from trade_ideas.core import settings
 from trade_ideas.core import tradingview
 
 CLIENT_NAME = "Trading app (personal)"
+USER_AGENT = "trading-app-mcp-client/1.0"
 LOGIN_TIMEOUT_S = 300
 QUICK_READ_TIMEOUT_S = 60.0
 ENABLED_PREF = "tradingview_enabled"
@@ -360,11 +361,21 @@ def _decode(result: Any, tool: str) -> Any:
     if getattr(result, "is_error", False):
         raise classify(text or "the tool call failed", tool=tool)
     if getattr(result, "structured_content", None) is not None:
-        return result.structured_content
+        return _unwrap_envelope(result.structured_content, tool)
     try:
-        return json.loads(text)
+        return _unwrap_envelope(json.loads(text), tool)
     except ValueError:
         return text
+
+
+def _unwrap_envelope(data: Any, tool: str) -> Any:
+    """TradingView answers ``{"data": ..., "success": true}``: return what's inside, and a refused call
+    (``"success": false``) as an error."""
+    if isinstance(data, dict) and "success" in data and set(data) <= {"data", "success", "error", "message"}:
+        if data["success"] is False:
+            raise classify(str(data.get("error") or data.get("message") or "the tool call failed"), tool=tool)
+        return data.get("data")
+    return data
 
 
 def resolve_tools(names: list[str]) -> dict[str, str]:
@@ -406,6 +417,15 @@ class Session:
         return _decode(result, tool)
 
 
+async def _identify(request) -> None:
+    """The MCP library builds its sign-in requests (OAuth discovery, registration, token) without the client's
+    default headers, so they go out with no User-Agent. TradingView's firewall answers those with 403, the
+    library then guesses a registration address that doesn't exist, and sign-in fails with "Registration
+    failed: 404". Every request gets a User-Agent and an Accept header when it has none."""
+    request.headers.setdefault("user-agent", USER_AGENT)
+    request.headers.setdefault("accept", "application/json")
+
+
 @asynccontextmanager
 async def open_session(path: Path, *, login: str = CHECK_ONLY, read_timeout_s: float = QUICK_READ_TIMEOUT_S):
     import httpx2
@@ -419,6 +439,7 @@ async def open_session(path: Path, *, login: str = CHECK_ONLY, read_timeout_s: f
     cleanup: list[_Loopback] = []
     timeout = httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=read_timeout_s)
     http = create_mcp_http_client(timeout=timeout, auth=_provider(storage, login=login, cleanup=cleanup))
+    http.event_hooks["request"].append(_identify)
     try:
         async with http:
             async with Client(streamable_http_client(config()["url"], http_client=http)) as client:
@@ -530,8 +551,9 @@ def pick_symbol(ticker: str, results: Any) -> str | None:
         if isinstance(item, str):
             full = item.upper()
         elif isinstance(item, dict):
-            full = _strip_tags(item.get("full_name") or item.get("id") or "")
-            if ":" not in full:
+            full = next((_strip_tags(item.get(k)) for k in ("full_name", "id", "symbol")
+                         if ":" in str(item.get(k) or "")), "")
+            if not full:
                 exchange = _strip_tags(item.get("exchange") or item.get("prefix") or item.get("source_id") or "")
                 name = _strip_tags(item.get("symbol") or item.get("ticker") or item.get("name") or "")
                 full = f"{exchange}:{name}" if exchange and name else ""
@@ -804,6 +826,8 @@ def _as_id(value: object) -> Any:
 
 def rating_label(value: object) -> str:
     """TradingView's own wording for a Recommend value from -1 to 1."""
+    if isinstance(value, str) and value.strip() and not re.fullmatch(r"[-+.\d\s]+", value):
+        return value.strip().replace("_", " ").capitalize()  # the server's own word: "STRONG_BUY" -> "Strong buy"
     try:
         number = float(value)
     except (TypeError, ValueError):
@@ -833,6 +857,14 @@ def summarize_rating(data: Any) -> dict[str, Any]:
     """{"ratings": {"Summary": "Buy", "Moving averages": ..., "Oscillators": ...}, "readings": {name: value}}."""
     flat = _flatten(data)
     ratings, readings = {}, {}
+    summary = data.get("summary") if isinstance(data, dict) else None
+    if isinstance(summary, dict):  # {"recommendation": "NEUTRAL", "ma": "SELL", "other": "BUY", "value": -0.04}
+        for key, label in (("recommendation", "Summary"), ("ma", "Moving averages"), ("other", "Oscillators")):
+            if summary.get(key) not in (None, ""):
+                ratings[label] = rating_label(summary[key])
+        if "Summary" not in ratings and summary.get("value") is not None:
+            ratings["Summary"] = rating_label(summary["value"])
+        flat = {k: v for k, v in flat.items() if not k.startswith("summary.")}
     for key, value in flat.items():
         low = key.lower()
         short = key.split(".")[-1]
