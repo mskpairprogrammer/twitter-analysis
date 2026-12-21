@@ -53,8 +53,9 @@ def main() -> None:
     info = status_section(path)
 
     st.markdown("#### Sign in")
-    st.write("A Chrome window opens on TradingView's sign-in page. Sign in there (Google is fine); the window "
-             "closes by itself once the sign-in is detected and this page updates.")
+    st.write("Your Chrome opens on its own TradingView profile, on the sign-in page, the same way as Stocktwits' "
+             "**Sign in with saved browser**. Sign in there (Google is fine); Chrome closes by itself once the "
+             "sign-in is detected, and this page updates. Later reads use that same Chrome, hidden.")
     if st.button("Sign in to TradingView", type="primary"):
         with st.spinner("Finish the sign-in in the Chrome window that opened (up to 15 minutes)…"):
             _show(tv_connection.sign_in())

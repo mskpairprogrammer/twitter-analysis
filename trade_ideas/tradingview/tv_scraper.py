@@ -20,7 +20,7 @@ import re
 import sqlite3
 import sys
 import time
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
@@ -274,24 +274,60 @@ def _signed_in(context) -> bool:
                for c in context.cookies())
 
 
-def wait_for_login(context, page, timeout_s: int = 900) -> bool:
+def wait_for_login(context, timeout_s: int = 900, *, sleep: Callable[[float], None] = time.sleep) -> bool:
+    """Wait until TradingView has set its session cookie and no open tab is still on the sign-in page.
+    False when the window is closed (every tab gone) or after `timeout_s`."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
-            if _signed_in(context) and not _on_signin(page.url):
+            pages = [p for p in context.pages if not p.is_closed()]
+            if not pages:
+                return False
+            if _signed_in(context) and not any(_on_signin(p.url) for p in pages):
                 return True
-            page.wait_for_timeout(2000)
-        except Exception:  # noqa: BLE001 - the window was closed
+        except Exception:  # noqa: BLE001 - the browser went away
             return False
+        sleep(2)
     return False
+
+
+@contextmanager
+def real_chrome(headless: bool):
+    """Your installed Chrome (not a Playwright-launched one) on the reader's own profile, driven over its
+    debugging port: the same way the Stocktwits saved-browser sign-in works, so Google accepts the sign-in and
+    the reads use the very browser that saved the cookie. Chrome is asked to close itself at the end, which
+    writes the cookies to disk."""
+    from playwright.sync_api import sync_playwright
+
+    from trade_ideas.stocktwits import stocktwits_browser
+
+    profile = settings.resolve_path(settings.tradingview()["browser_profile"])
+    with ExitStack() as stack:
+        for attempt in range(3):  # a Chrome that just closed can hold the profile for a few more seconds
+            try:
+                port = stack.enter_context(stocktwits_browser._chrome(headless, profile=profile, name="TradingView"))
+                break
+            except stocktwits_browser.BrowserLoginError as error:
+                if "closed immediately" not in str(error) or attempt == 2:
+                    raise RuntimeError(str(error)) from error
+                time.sleep(3)
+        playwright = stack.enter_context(sync_playwright())
+        browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+        try:
+            yield browser.contexts[0]
+        finally:
+            try:
+                browser.new_browser_cdp_session().send("Browser.close")
+            except Exception:  # noqa: BLE001 - already closed
+                pass
 
 
 def _browser_page_loader(page) -> Callable[[str], str]:
     def load(url: str) -> str:
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
         if _on_signin(page.url):
-            raise LoginRequired("TradingView asked to sign in: run `python -m trade_ideas.tradingview.tv_scraper "
-                                "--login` once.")
+            raise LoginRequired("TradingView asked to sign in: sign in on Settings › TradingView connection "
+                                "(or `python -m trade_ideas.tradingview.tv_scraper --login`).")
         try:
             page.wait_for_selector("article", timeout=15000)
         except Exception:  # noqa: BLE001 - an empty page (no ideas yet / past the last page)
@@ -302,7 +338,10 @@ def _browser_page_loader(page) -> Callable[[str], str]:
 
 
 def _full_text_reader(context) -> Callable[[Idea], str | None]:
+    from trade_ideas.x import x_trade_scraper as xs
+
     reader = context.new_page()
+    xs.mask_headless_user_agent(context, reader)
 
     def read(idea: Idea) -> str | None:
         reader.goto(idea.url, wait_until="domcontentloaded", timeout=45000)
@@ -360,9 +399,7 @@ def last_run(path: Path) -> dict[str, Any] | None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from playwright.sync_api import sync_playwright
-
-    from trade_ideas.x import x_trade_scraper as xs  # same browser hardening and log handling as X
+    from trade_ideas.x import x_trade_scraper as xs  # same profile lock and log handling as X
 
     cfg = settings.tradingview()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -390,51 +427,41 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\n=== run started {time.strftime('%Y-%m-%d %H:%M:%S')} ===")
         path = settings.database_path()
         try:
-            with xs.profile_lock(LOCK_PATH), sync_playwright() as playwright:
-                headless = False if args.login else args.headless
-                context = playwright.chromium.launch_persistent_context(
-                    str(settings.resolve_path(cfg["browser_profile"])),
-                    channel=settings.get("scraper.channel") or None, headless=headless, no_viewport=not headless,
-                    ignore_default_args=["--enable-automation"],
-                    args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
-                )
-                try:
-                    page = context.pages[0] if context.pages else context.new_page()
-                    if headless:
-                        xs.mask_headless_user_agent(context, page)
-                    if args.login:
-                        page.goto(f"{BASE}{SIGNIN_PATH}/?next={urlsplit(feed_url).path}", wait_until="domcontentloaded")
-                        print("Sign in to TradingView in the browser window; the session is saved when it's detected.")
-                        if not wait_for_login(context, page):
-                            print("Sign-in not detected; the browser was closed or timed out.", file=sys.stderr)
-                            return 1
-                        set_session(path, login_at=medallion.utc_now(), check_ok=1, checked_at=medallion.utc_now())
-                        print("Signed in; session saved.")
-                        return 0
-                    if args.check:
-                        ok = True
-                        try:
-                            _browser_page_loader(page)(feed_url)
-                        except LoginRequired:
-                            ok = False
-                        set_session(path, checked_at=medallion.utc_now(), check_ok=int(ok))
-                        print("Signed in." if ok else "Not signed in.")
-                        return 0 if ok else LOGIN_REQUIRED_EXIT
-                    with closing(medallion.connect(path)) as db:
-                        ensure_schema(db)
-                        run_id = _start_run(db)
-                        stats = RunStats()
-                        try:
-                            stats = collect(_browser_page_loader(page), feed_url, db, max_pages=args.max_pages,
-                                            stop_at_seen=not args.older,
-                                            full_text=_full_text_reader(context) if args.full_text else None)
-                        except BaseException as error:
-                            _finish_run(db, run_id, stats, "error", str(error) or type(error).__name__)
-                            raise
-                        _finish_run(db, run_id, stats, "ok")
-                        print(f"Done: {stats.new} new ideas over {stats.pages} pages ({stats.seen} seen).")
-                finally:
-                    context.close()
+            with xs.profile_lock(LOCK_PATH), real_chrome(False if args.login else args.headless) as context:
+                page = context.pages[0] if context.pages else context.new_page()
+                if not args.login and args.headless:
+                    xs.mask_headless_user_agent(context, page)
+                if args.login:
+                    page.goto(f"{BASE}{SIGNIN_PATH}/?next={urlsplit(feed_url).path}", wait_until="domcontentloaded")
+                    print("Sign in to TradingView in the Chrome window; the session is saved when it's detected.")
+                    if not wait_for_login(context):
+                        print("Sign-in not detected; the browser was closed or timed out.", file=sys.stderr)
+                        return 1
+                    set_session(path, login_at=medallion.utc_now(), check_ok=1, checked_at=medallion.utc_now())
+                    print("Signed in; session saved.")
+                    return 0
+                if args.check:
+                    ok = True
+                    try:
+                        _browser_page_loader(page)(feed_url)
+                    except LoginRequired:
+                        ok = False
+                    set_session(path, checked_at=medallion.utc_now(), check_ok=int(ok))
+                    print("Signed in." if ok else "Not signed in.")
+                    return 0 if ok else LOGIN_REQUIRED_EXIT
+                with closing(medallion.connect(path)) as db:
+                    ensure_schema(db)
+                    run_id = _start_run(db)
+                    stats = RunStats()
+                    try:
+                        stats = collect(_browser_page_loader(page), feed_url, db, max_pages=args.max_pages,
+                                        stop_at_seen=not args.older,
+                                        full_text=_full_text_reader(context) if args.full_text else None)
+                    except BaseException as error:
+                        _finish_run(db, run_id, stats, "error", str(error) or type(error).__name__)
+                        raise
+                    _finish_run(db, run_id, stats, "ok")
+                    print(f"Done: {stats.new} new ideas over {stats.pages} pages ({stats.seen} seen).")
         except LoginRequired as error:
             print(f"Error: {error}", file=sys.stderr)
             return LOGIN_REQUIRED_EXIT

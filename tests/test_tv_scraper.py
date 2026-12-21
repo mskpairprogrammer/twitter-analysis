@@ -107,6 +107,38 @@ class CollectTest(unittest.TestCase):
                          ("Buying the retest of 140.", 0))
 
 
+class _Page:
+    def __init__(self, url):
+        self.url = url
+
+    def is_closed(self):
+        return False
+
+
+class _Context:
+    def __init__(self, steps):
+        self.steps = steps  # [(urls, cookie names)] per poll
+
+    @property
+    def pages(self):
+        return [_Page(u) for u in self.steps[0][0]]
+
+    def cookies(self):
+        names = self.steps.pop(0)[1] if len(self.steps) > 1 else self.steps[0][1]
+        return [{"name": n, "domain": ".tradingview.com"} for n in names]
+
+
+class WaitForLoginTest(unittest.TestCase):
+    def test_waits_for_the_cookie_and_for_the_sign_in_tab_to_move_on(self):
+        signin = "https://www.tradingview.com/accounts/signin/?next=/ideas/followed-authors/"
+        feed = "https://www.tradingview.com/ideas/followed-authors/"
+        context = _Context([([signin], []), ([signin], ["sessionid"]), ([feed], ["sessionid"])])
+        self.assertTrue(tv.wait_for_login(context, timeout_s=60, sleep=lambda _s: None))
+
+    def test_closing_the_window_gives_up(self):
+        self.assertFalse(tv.wait_for_login(_Context([([], [])]), timeout_s=60, sleep=lambda _s: None))
+
+
 class PipelineStepTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
