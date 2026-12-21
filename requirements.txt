@@ -8,6 +8,7 @@ pydantic>=2.7.0
 python-dotenv>=1.0.1
 streamlit>=1.50.0
 mcp>=2.3.0
+ib_async>=3.1            # Interactive Brokers option data through TWS / IB Gateway (read-only)
 tzdata>=2024.1; sys_platform == "win32"
 requests>=2.31.0
 google-auth-oauthlib>=1.2

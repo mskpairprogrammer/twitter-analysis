@@ -420,6 +420,22 @@ gex_days = 45                   # expirations within this many days count
 import_days = 7                 # each import looks back this far (repeats are recognised and skipped)
 vol_idea_symbols = 30           # also fetch chains for this many top consolidated ideas (IV, expected and earnings move; 0 = off)
 
+# Interactive Brokers (read-only): option chains through TWS or IB Gateway running on this PC, used for implied
+# volatility, expected move and gamma levels when Schwab isn't signed in. In TWS: File > Global Configuration >
+# API > Settings: Enable ActiveX and Socket Clients, Read-Only API, localhost only. Never places orders.
+[ibkr]
+enabled = true
+backend = "ib_async"            # "ib_async" (built); "ibapi" (IBKR's official TWS API) is a slot for a future switch
+host = "127.0.0.1"
+port = 7496                     # TWS live 7496, TWS paper 7497, IB Gateway live 4001 / paper 4002
+client_id = 23                  # any number no other API app on the same TWS uses
+market_data_type = 4            # 4 = live when subscribed (OPRA for options), else delayed / last known
+max_expiries = 4                # nearest expirations within [schwab] gex_days
+strike_pct = 12                 # strikes within this % of the price
+batch = 45                      # contracts quoted at once (IBKR allows ~100 simultaneous lines)
+wait_s = 3.0                    # seconds each batch streams before it is read
+timeout_s = 8.0
+
 # Position sizing and exposure (Setups and Journal pages).
 [risk]
 account_size = 25000            # paper account size in $

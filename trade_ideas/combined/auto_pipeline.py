@@ -531,10 +531,10 @@ def run_schwab(path: Path, *, now: datetime | None = None) -> str:
     if not cfg["enabled"]:
         raise Skipped("Schwab is turned off ([schwab] enabled)")
     state = schwab_client.status()
-    if not state["configured"]:
-        raise Skipped("Schwab isn't set up (SCHWAB_APP_KEY / SCHWAB_APP_SECRET in .env)")
-    if not state["signed_in"]:
-        raise Skipped("Schwab sign-in expired: sign in again on Edge > Journal (Real trades)")
+    why = ("Schwab isn't set up (SCHWAB_APP_KEY / SCHWAB_APP_SECRET in .env)" if not state["configured"] else
+           "Schwab sign-in expired: sign in again on Edge > Journal (Real trades)" if not state["signed_in"] else None)
+    if why:
+        return _options_from_ibkr(path, cfg, why, now=now)
     journal = flow_journal.trades(path)
     open_tickers = journal.loc[journal["status"] == "open", "ticker"].tolist() if not journal.empty else []
     notes = []
@@ -555,6 +555,30 @@ def run_schwab(path: Path, *, now: datetime | None = None) -> str:
     counts = schwab_import.run(path, now=now)
     notes.append(f"trades: {counts['added']} added, {counts['matched']} matched, {counts['closed']} closed")
     return ", ".join(notes)
+
+
+def _options_from_ibkr(path: Path, cfg: dict[str, Any], why: str, *, now: datetime | None = None) -> str:
+    """Without Schwab: the same option data (gamma levels, IV, expected move) from Interactive Brokers when TWS
+    / IB Gateway is running. No trade import: that needs Schwab."""
+    from trade_ideas.core import ibkr_client
+    from trade_ideas.edge import flow_journal, gamma, vol
+
+    reach = ibkr_client.status()
+    if not reach["reachable"]:
+        raise Skipped(f"{why}; IBKR not available either ({reach['error']})"[:300])
+    journal = flow_journal.trades(path)
+    open_tickers = journal.loc[journal["status"] == "open", "ticker"].tolist() if not journal.empty else []
+    core = [s.upper() for s in [*cfg["gex_symbols"], *open_tickers] if s]
+    ideas = [s for s in vol.idea_symbols(path, int(cfg.get("vol_idea_symbols", 0) or 0)) if s not in core]
+    fetch = ibkr_client.chain_fetcher(days=int(cfg["gex_days"]))
+    try:
+        levels = gamma.snapshot(path, [*core, *ideas], chain=fetch, now=now)
+    finally:
+        fetch.close()
+    done = [s for s, v in levels.items() if isinstance(v, dict)]
+    failed = [f"{s}: {v}" for s, v in levels.items() if isinstance(v, str)]
+    note = f"options data from IBKR for {len(done)} tickers" if done else "options data already taken today"
+    return note + (f"; failed for {'; '.join(failed[:3])}" if failed else "") + f" ({why.split(':')[0]})"
 
 
 def run_brief(path: Path, *, now: datetime | None = None, make: Callable[..., dict[str, Any]] | None = None) -> str:
