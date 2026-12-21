@@ -582,6 +582,7 @@ TRADINGVIEW_DEFAULTS: dict[str, Any] = {
     "full_text": True,
     "headless": True,
     "min_interval_minutes": 120,
+    "backfill_days": 30,
 }
 
 

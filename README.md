@@ -83,6 +83,8 @@ volume, plus posts from the people you follow.
 
 **TradingView ideas** lists new ideas from the TradingView authors you follow, read by the pipeline like the
 X feed. TradingView labels each idea Long or Short itself, so no AI is needed to read the ticker or the side.
+The first read goes back `[tradingview] backfill_days` (30) days; later reads stop at ideas already stored.
+Raise the setting, or run `python -m trade_ideas.tradingview.tv_scraper --days 90`, to fetch more history.
 
 ![Symbol pulse](docs/screenshots/symbol-pulse.png)
 
