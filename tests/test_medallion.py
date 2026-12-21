@@ -1191,7 +1191,7 @@ class DashboardTests(unittest.TestCase):
         for period in analytics.PERIODS:
             app = self.run_dashboard(True, period)
             self.assertFalse(app.exception, f"{period}: {app.exception}")
-            self.assertEqual(len(app.tabs), 9)  # the Feed page's X / Stocktwits views, then the X feed's 7 tabs
+            self.assertEqual(len(app.tabs), 10)  # the Feed page's X / Stocktwits / TradingView views, then the X feed's 7
             self.assertEqual(len(app.metric), 5)
 
     def test_all_time_period_counts_every_day(self):

@@ -327,7 +327,7 @@ def _browser_page_loader(page) -> Callable[[str], str]:
     def load(url: str) -> str:
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
         if _on_signin(page.url):
-            raise LoginRequired("TradingView asked to sign in: sign in on Settings › TradingView connection "
+            raise LoginRequired("TradingView asked to sign in: sign in on Settings › Connections › TradingView ideas "
                                 "(or `python -m trade_ideas.tradingview.tv_scraper --login`).")
         try:
             page.wait_for_selector("article", timeout=15000)

@@ -46,7 +46,7 @@ ENABLED_PREF = "tradingview_enabled"
 WATCHLIST_PREF = "tradingview_watchlist"  # {"name": ..., "id": ...} of the watchlist the app last wrote
 TAB = "tab"  # sign-in button: open the authorization page in your browser
 CHECK_ONLY = "check"  # every other call: never open a browser; an expired sign-in raises NotConnectedError
-SIGN_IN_AGAIN = "Sign in again on Settings > Connections > TradingView."
+SIGN_IN_AGAIN = "Sign in again on Settings > Connections > TradingView buttons (MCP)."
 # Tools the app uses, by the names in TradingView's docs. The server may prefix them (e.g. "mcp-tv-create-alert"),
 # so the real name is found by suffix from the server's tool list (listing tools isn't a tool call).
 TOOLS = ("search_symbols", "list_watchlists", "get_watchlist", "create_watchlist", "add_to_watchlist",

@@ -2086,7 +2086,7 @@ class PageTests(unittest.TestCase):
                 st_selects = [s.label for s in at.selectbox]
         self.assertEqual(x_metrics, ["🥉 Raw posts", "🥈 Analyzed", "💡 Trading tips", "Bullish", "Bearish"])
         self.assertEqual(st_metrics, x_metrics)
-        views = set(FEED_VIEWS.values())  # the Feed page's own X / Stocktwits tabs
+        views = set(FEED_VIEWS.values()) | {"TradingView"}  # the Feed page's own X / Stocktwits / TradingView tabs
         self.assertEqual([t for t in st_tabs if t not in views], [t for t in x_tabs if t not in views])
         self.assertEqual([t for t in x_tabs if t not in views][-2:], ["💲 Prices", "⚙️ Runs"])
         self.assertEqual(st_buttons, x_buttons)

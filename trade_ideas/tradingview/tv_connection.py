@@ -1,4 +1,4 @@
-"""Sign in, check, read and sign out of TradingView from the app (Settings > TradingView connection).
+"""Sign in, check, read and sign out of TradingView from the app (Settings > Connections > TradingView ideas).
 
 Each action runs `tv_scraper` as its own process, as the pipeline does, so a Chrome window never runs inside
 the Streamlit server and the profile lock keeps two of them from sharing the browser profile.
@@ -84,7 +84,7 @@ def read_now(runner: Callable[..., subprocess.CompletedProcess] = subprocess.run
     if code == 0:
         return Result(True, f"{last.get('ideas_new') or 0} new ideas over {last.get('pages') or 0} pages.")
     if code == tv_scraper.LOGIN_REQUIRED_EXIT:
-        return Result(False, "TradingView sign-in expired: sign in again on Settings › TradingView connection.")
+        return Result(False, "TradingView sign-in expired: sign in again on Settings › Connections › TradingView ideas.")
     reason = last.get("error") if last.get("status") == "error" else None
     return Result(False, reason or _last_line(output) or f"The read failed (exit {code}); see logs/tradingview.log.")
 

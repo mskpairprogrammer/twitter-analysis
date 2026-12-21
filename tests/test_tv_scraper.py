@@ -241,5 +241,48 @@ class ConnectionTest(unittest.TestCase):
         self.assertIsNone(tv.session(self.path)["login_at"])
 
 
+
+class FeedViewTests(unittest.TestCase):
+    """Feed › TradingView: the shared layout's pieces over the tv_ideas table."""
+
+    def test_by_ticker_counts_labels_and_net_lean(self):
+        import pandas as pd
+
+        from trade_ideas.pages.tradingview import ideas_page
+
+        frame = pd.DataFrame({"ticker": ["NVDA", "NVDA", "NVDA", "GLD", None],
+                              "direction": ["long", "long", "short", None, "long"],
+                              "author": ["a", "b", "a", "c", "d"]})
+        table = ideas_page.by_ticker(frame)
+        self.assertEqual(table["ticker"].tolist(), ["NVDA", "GLD"])
+        nvda = table.iloc[0]
+        self.assertEqual((nvda["ideas"], nvda["long"], nvda["short"], nvda["authors"]), (3, 2, 1, "a, b"))
+        self.assertAlmostEqual(nvda["net"], 1 / 3)
+        self.assertEqual(table.iloc[1]["net"], 0.0)
+        self.assertTrue(ideas_page.by_ticker(frame.iloc[0:0]).empty)
+
+    def test_load_between_uses_market_days(self):
+        import tempfile
+        from contextlib import closing
+        from pathlib import Path
+
+        from trade_ideas.core import medallion
+        from trade_ideas.pages.tradingview import ideas_page
+        from trade_ideas.tradingview import tv_scraper
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "t.db"
+            with closing(medallion.connect(path)) as db:
+                tv_scraper.ensure_schema(db)
+                rows = [("a1", "2026-12-18T15:00:00+00:00"), ("a2", "2026-12-19T03:00:00+00:00"),  # Dec 18 in New York
+                        ("a3", "2026-12-20T15:00:00+00:00")]
+                for idea, published in rows:
+                    db.execute("INSERT INTO tv_ideas (id, author, url, published_at, scraped_at) VALUES (?,?,?,?,?)",
+                               (idea, "x", f"https://www.tradingview.com/chart/{idea}/", published, published))
+                db.commit()
+            found = ideas_page.load_between(path, "2026-12-18", "2026-12-19")
+        self.assertEqual(sorted(found["id"]), ["a1", "a2"])
+
+
 if __name__ == "__main__":
     unittest.main()

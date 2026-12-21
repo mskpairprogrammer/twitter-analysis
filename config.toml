@@ -86,7 +86,7 @@ auto_review_days = 7                  # the automatic review covers the most rec
 # TradingView MCP (trade_ideas/core/tradingview_mcp.py): buttons on Market brief, Setups and Journal that send
 # Today's plan to a watchlist, set price alerts at entries / stops / targets, and read one ticker's rating or news.
 # Every call is a button press (never Refresh all, the schedule or alert emails) and counts toward your TradingView
-# plan's daily limit. Sign in and turn the buttons on in Settings > Connections > TradingView; they're off until then.
+# plan's daily limit. Sign in and turn the buttons on in Settings > Connections > TradingView buttons (MCP); they're off until then.
 [tradingview_mcp]
 url = "https://mcp.tradingview.com/mcp"
 token_file = "tradingview_oauth.json"  # OAuth tokens (sensitive, git-ignored; DPAPI-encrypted on Windows)

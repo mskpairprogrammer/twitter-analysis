@@ -402,7 +402,7 @@ Settings: `auto_renew_login`, `login_headless`, `google_account` under `[stocktw
 (`https://mcp.tradingview.com/mcp`) with your own TradingView account; `trade_ideas/ui/tradingview_ui.py` puts the
 buttons on existing pages: **Market brief › 📤 Send to TradingView** (Today's plan and your trades to a watchlist,
 price alerts at entries / stops / targets), **Journal › 🔔 TradingView alerts for your trades** and **Setups › Decide ›
-📊 TradingView rating and news**. Sign in and the on/off switch are on **Settings › Connections › TradingView**.
+📊 TradingView rating and news**. Sign in and the on/off switch are on **Settings › Connections › TradingView buttons (MCP)**.
 
 ```powershell
 python -m trade_ideas.core.tradingview_mcp login     # one time: approve in your browser (or the Connections page)

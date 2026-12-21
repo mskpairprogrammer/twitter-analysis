@@ -258,7 +258,7 @@ def run_tradingview(
     if not cfg.get("enabled", True):
         raise Skipped("turned off ([tradingview] enabled)")
     if not tv_scraper.session(path)["signed_in"]:
-        raise Skipped("not signed in yet: Settings › TradingView connection › Sign in")
+        raise Skipped("not signed in yet: Settings › Connections › TradingView ideas › Sign in")
     last = tv_scraper.last_run(path)
     if not force and last and last["status"] == "ok":
         started = datetime.fromisoformat(last["started_at"].replace("Z", "+00:00"))

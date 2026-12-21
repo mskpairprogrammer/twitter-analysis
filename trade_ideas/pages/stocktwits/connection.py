@@ -1,4 +1,5 @@
-"""Connections page: sign in to Stocktwits and to TradingView (each with OAuth) and check their status."""
+"""Connections page: Stocktwits, TradingView ideas (followed authors, in Chrome) and TradingView buttons (MCP), one tab
+each, with their sign-ins and status."""
 
 from __future__ import annotations
 
@@ -15,15 +16,31 @@ def fetch_profile() -> dict:
     return stocktwits_client.whoami(login=stocktwits_client.CHECK_ONLY)
 
 
-def main() -> None:
-    st.title("🔌 Connections")
-    stocktwits_tab, tradingview_tab = st.tabs(["Stocktwits", "TradingView"])
-    with stocktwits_tab:
-        stocktwits_section()
-    with tradingview_tab:
-        from trade_ideas.ui import tradingview_ui
+ST_TAB, TV_IDEAS_TAB, TV_MCP_TAB, VIEW_KEY = ("Stocktwits", "TradingView ideas (Chrome)", "TradingView buttons (MCP)",
+                                             "connections_view")
 
-        tradingview_ui.connection_section(settings.database_path())
+
+def main() -> None:
+    from trade_ideas.ui import views
+
+    st.title("🔌 Connections")
+    st.caption("TradingView has two connections: **TradingView ideas (Chrome)** reads the ideas of the authors you "
+               "follow into the Feed, and **TradingView buttons (MCP)** sends watchlists and alerts and reads rating "
+               "and news when you press a button. Each has its own sign-in.")
+    views.show({ST_TAB: stocktwits_section, TV_IDEAS_TAB: _tradingview_ideas, TV_MCP_TAB: _tradingview_buttons},
+               key=VIEW_KEY)
+
+
+def _tradingview_ideas() -> None:
+    from trade_ideas.pages.tradingview import connection
+
+    connection.section(settings.database_path())
+
+
+def _tradingview_buttons() -> None:
+    from trade_ideas.ui import tradingview_ui
+
+    tradingview_ui.connection_section(settings.database_path())
 
 
 def stocktwits_section() -> None:

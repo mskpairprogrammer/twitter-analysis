@@ -421,22 +421,28 @@ def bronze_tab(start: str, end: str) -> None:
     render_table("bronze_tweets", x_links(bronze), caption=f"{len(bronze)} raw posts", column_config=X_COLUMNS)
 
 
-X_VIEW, ST_VIEW, VIEW_KEY = "X", "Stocktwits", "feed_view"
+X_VIEW, ST_VIEW, TV_VIEW, VIEW_KEY = "X", "Stocktwits", "TradingView", "feed_view"
 
 
 def main() -> None:
-    """The Feed page: your X feed and your Stocktwits feed as two views."""
+    """The Feed page: your X, Stocktwits and TradingView feeds as three views."""
     from trade_ideas.ui import views
 
     if not st.session_state.get("_app_shell"):
         st.set_page_config(page_title="Feed", page_icon="📈", layout="wide")
-    views.show({X_VIEW: x_feed, ST_VIEW: _stocktwits_feed}, key=VIEW_KEY)
+    views.show({X_VIEW: x_feed, ST_VIEW: _stocktwits_feed, TV_VIEW: _tradingview_feed}, key=VIEW_KEY)
 
 
 def _stocktwits_feed() -> None:
     from trade_ideas.pages.stocktwits import feed
 
     feed.render()
+
+
+def _tradingview_feed() -> None:
+    from trade_ideas.pages.tradingview import ideas_page
+
+    ideas_page.render()
 
 
 def x_feed() -> None:

@@ -85,7 +85,7 @@ panel. What you ask, and what the page shows, goes to Google Gemini.
 
 ### Tabs inside a page
 
-Three pages hold two views each as tabs: **Feed** (X · Stocktwits), **Author scorecard** (Authors · Track record)
+Three pages hold views as tabs: **Feed** (X · Stocktwits · TradingView), **Author scorecard** (Authors · Track record)
 and **Journal** (Paper trades · Real trades). Only the open tab runs, so switching is quick. The open tab is kept
 in the address, so a bookmark opens the same tab. Old bookmarks to the pages these replaced still work.
 
@@ -123,7 +123,7 @@ The app never types a password for you and never solves a CAPTCHA. Each sign-in 
 | **Stocktwits** | **Settings › Connections › Stocktwits**: **Connect to Stocktwits**, then **Sign in with saved browser** | The saved browser session lets expired sign-ins renew by themselves |
 | **YouTube** | **Combined › YouTube for you**, under *YouTube accounts* | Read-only. Add each Google account whose likes should count |
 | **Schwab** (optional) | **Edge › Journal › Real trades**, Schwab section | Read-only, lasts 7 days, then sign in again |
-| **TradingView** (optional) | **Settings › Connections › TradingView**: **Sign in to TradingView** | Approve the app in the browser tab with your TradingView account. Turns on the TradingView buttons; renews by itself |
+| **TradingView buttons** (optional) | **Settings › Connections › TradingView buttons (MCP)**: **Sign in to TradingView** | Approve the app in the browser tab with your TradingView account. Turns on the TradingView buttons; renews by itself |
 
 ### 2.3 Your account size and risk
 
@@ -472,13 +472,18 @@ Manual control of the X scraper. Locked by `ADMIN_PASSWORD` if set.
 
 ### 🔌 Connections
 
-Two tabs.
+Three tabs. TradingView has two separate connections, each with its own sign-in.
 
 **Stocktwits**: whether you're connected and as whom. **Connect to Stocktwits** signs in through your browser;
 **Sign in with saved browser** saves a session so expired sign-ins renew by themselves. **Disconnect** removes the
 saved tokens.
 
-**TradingView**: **Sign in to TradingView** opens a browser tab where you approve the app with your TradingView
+**TradingView ideas (Chrome)**: reads the ideas of the TradingView authors you follow into **Feed › TradingView**.
+**Sign in to TradingView** opens Chrome in its own window on the reader's profile; sign in there once. **Check
+sign-in**, **Read new ideas now** and **Disconnect** (tick the box first) are here too. The pipeline's TradingView
+step is skipped until you sign in. Settings: `[tradingview]`.
+
+**TradingView buttons (MCP)**: **Sign in to TradingView** opens a browser tab where you approve the app with your TradingView
 account (no password or key is stored; the sign-in is saved encrypted and renews by itself). The switch **Show the
 TradingView buttons** is off until you sign in and turns on when you do; turn it off to hide every TradingView button
 and block every call. The page also shows how many TradingView calls the app made today. **Disconnect** deletes the
@@ -667,9 +672,9 @@ failing, or whether X likes, YouTube uploads or X posts stopped arriving.
 |---|---|
 | Automation says the X login expired | `python -m trade_ideas.x.x_trade_scraper --login`, sign in with Google |
 | Stocktwits: "sign-in expired" | **Settings › Connections › Stocktwits › Connect to Stocktwits**, then **Sign in with saved browser** |
-| TradingView: "sign-in has expired" or "didn't accept the saved sign-in" | **Settings › Connections › TradingView › Sign in again** |
+| TradingView: "sign-in has expired" or "didn't accept the saved sign-in" | **Settings › Connections › TradingView buttons (MCP) › Sign in again** |
 | TradingView: "call limit is used up" | Your plan's daily MCP limit is spent (calls from Claude count too). It resets each day. Nothing after the refused call was sent |
-| TradingView buttons don't show | Turn them on in **Settings › Connections › TradingView** (they're off until you sign in) |
+| TradingView buttons don't show | Turn them on in **Settings › Connections › TradingView buttons (MCP)** (they're off until you sign in) |
 | Schwab says "sign-in needed" | The 7-day sign-in ran out: sign in again on **Journal › Real trades** |
 | "Set GEMINI_API_KEY in .env" | Add the key to `.env` and restart the app |
 | A step shows ⏭️ skipped | A sign-in or key it needs isn't set up. That's fine if you don't use it |
