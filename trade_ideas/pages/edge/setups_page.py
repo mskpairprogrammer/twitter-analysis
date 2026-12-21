@@ -146,7 +146,7 @@ def main() -> None:
          "price", "your_levels", "entry",
          "target", "stop", "rr", "target_first", "exp_r", "shares", "lookalikes", "measured_move", "mm_first",
          "ipo_path", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
-         "iv_rv", "iv_rank", "option_idea", "max_pain", "style_like", "flags", "score", "author", "url"]
+         "iv_rv", "iv_rank", "option_idea", "max_pain", "short_interest", "style_like", "flags", "score", "author", "url"]
     ]
     st.caption(f"Showing {len(shown)} of {len(frame)}.")
     st.dataframe(
@@ -181,6 +181,11 @@ def main() -> None:
             "max_pain": st.column_config.NumberColumn(
                 "max pain", format="$%.2f",
                 help="The price at which that expiry's open options would pay holders the least. Context only."),
+            "short_interest": st.column_config.TextColumn(
+                "short interest", width="medium",
+                help="Latest exchange short-interest report (Nasdaq, twice a month): shares short, days to cover "
+                     "(short interest / average daily volume) and the change from the report before. High and "
+                     "rising is squeeze fuel, and a warning for a short idea. Refreshed by the pipeline."),
             "style_like": st.column_config.TextColumn(
                 "like your", help="Your past ticker-days (screenshots) most like this stock today."),
             "price": st.column_config.NumberColumn(format="$%.2f"),
@@ -368,6 +373,7 @@ def build(path, ideas: pd.DataFrame, *, exposure: dict | None = None, fractals: 
     frame["style"], frame["style_like"] = _style_columns(path, frame, bars)
     frame["option_idea"], frame["max_pain"] = _option_columns(path, frame)
     frame["your_levels"] = _level_column(path, frame, bars)
+    frame["short_interest"] = _short_interest_column(path, frame)
     detail: dict = {}
     if fractals:
         shapes = _fractal_columns(path, frame, bars)
@@ -401,6 +407,17 @@ def _style_columns(path, frame: pd.DataFrame, bars: pd.DataFrame) -> tuple[list,
     by = {r.symbol: r for r in scored.itertuples(index=False) if r.liquid and r.symbol not in style_model.NOT_STOCKS}
     return ([round(float(by[s].style_score) * 100) if s in by else None for s in frame["symbol"]],
             [by[s].like if s in by else "" for s in frame["symbol"]])
+
+
+def _short_interest_column(path, frame: pd.DataFrame) -> list[str]:
+    """The cached short-interest report for each idea (the pipeline fetches it; the page never waits)."""
+    try:
+        from trade_ideas.core import short_interest
+
+        cache = short_interest.load(path).set_index("symbol")
+    except Exception:  # noqa: BLE001
+        return [""] * len(frame)
+    return [short_interest.describe(cache.loc[s].to_dict()) if s in cache.index else "" for s in frame["symbol"]]
 
 
 def _level_column(path, frame: pd.DataFrame, bars: pd.DataFrame) -> list[str]:
