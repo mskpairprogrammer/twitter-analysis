@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from PIL import Image
@@ -79,6 +80,40 @@ class ReadTests(unittest.TestCase):
         self.assertEqual(list(frame.time), ["2025-08-07 08:43:20", "2025-08-07 09:38:41"])
         self.assertEqual(list(frame.side), ["SELL", "BUY"])
         self.assertEqual(list(frame.price), [17.66, 17.39])
+
+
+class TradeTests(unittest.TestCase):
+    def fills(self, rows):
+        import pandas as pd
+        cols = ["time", "symbol", "side", "effect", "type", "strike", "exp", "price", "file"]
+        return pd.DataFrame([dict(zip(cols, r)) for r in rows], columns=cols)
+
+    def test_opens_pair_with_closes_oldest_first_and_shorts_win_when_price_falls(self):
+        frame = study.trades(self.fills([
+            ("2025-08-07 08:43:20", "QBTS", "SELL", "TO OPEN", "STOCK", None, "", 17.66, "a"),
+            ("2025-08-07 08:47:22", "QBTS", "BUY", "TO CLOSE", "STOCK", None, "", 17.05, "a"),
+            ("2025-08-13 14:13:08", "BLSH", "BUY", "", "STOCK", None, "", 80.0, "b"),   # no tag: opens
+            ("2025-08-13 14:20:00", "BLSH", "SELL", "", "STOCK", None, "", 79.0, "b"),  # no tag: closes it
+            ("2025-08-12 14:54:19", "QBTS", "SELL", "TO OPEN", "CALL", 37.0, "15 JAN 27", 4.4, "c"),
+            ("2025-07-14 12:34:50", "BBAI", "SELL", "TO CLOSE", "STOCK", None, "", 6.8, "d"),
+        ]))
+        by = {(r.symbol, r.type): r for r in frame.itertuples()}
+        qbts = by[("QBTS", "STOCK")]
+        self.assertEqual((qbts.direction, qbts.result, qbts.ret_pct, qbts.minutes), ("short", "win", 3.45, 4.0))
+        blsh = by[("BLSH", "STOCK")]
+        self.assertEqual((blsh.direction, blsh.result, blsh.ret_pct), ("long", "loss", -1.25))
+        self.assertEqual(by[("QBTS", "CALL")].result, "open")
+        self.assertEqual(by[("BBAI", "STOCK")].result, "close only")
+
+    def test_the_record_buckets_times_in_new_york_time(self):
+        frame = study.trades(self.fills([
+            ("2025-08-07 08:43:20", "QBTS", "SELL", "TO OPEN", "STOCK", None, "", 17.66, "a"),
+            ("2025-08-07 08:47:22", "QBTS", "BUY", "TO CLOSE", "STOCK", None, "", 17.05, "a"),
+        ]))
+        with unittest.mock.patch.object(study.settings, "display_timezone", return_value="America/Chicago"):
+            out = study.record(frame)
+        self.assertEqual(list(out["by_time"].index), ["first hour"])  # 08:43 Central = 09:43 New York
+        self.assertEqual(out["win_rate"], 100.0)
 
 
 if __name__ == "__main__":

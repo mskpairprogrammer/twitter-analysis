@@ -17,6 +17,7 @@ never stored in config (the repository is public):
     python -m trade_ideas.edge.screenshot_study read "C:/path/to/screenshots" [--limit 50]
     python -m trade_ideas.edge.screenshot_study status
     python -m trade_ideas.edge.screenshot_study fills [--csv out.csv]
+    python -m trade_ideas.edge.screenshot_study trades
 """
 
 from __future__ import annotations
@@ -217,14 +218,18 @@ def _when(text: str, fallback: str) -> str:
 
 def fills(path: Path) -> pd.DataFrame:
     """Every order row read from the order screens, one row per distinct order (the same fill shown on
-    several screenshots counts once). Canceled and working orders are left out."""
+    several screenshots counts once). Canceled and working orders, and order tickets (an order being typed
+    in, not a fill), are left out."""
     rows = []
     for shot in shots(path).itertuples():
-        if shot.kind != "orders" or shot.status != "ok" or not shot.data:
+        if shot.kind != "orders" or shot.status != "ok" or not shot.data or "order-entry" in shot.name_kind:
             continue
         try:
-            orders = (json.loads(shot.data) or {}).get("orders") or []
+            data = json.loads(shot.data) or {}
+            orders = data.get("orders") or []
         except (ValueError, AttributeError):
+            continue
+        if str(data.get("screen") or "").lower() == "order entry":
             continue
         for order in orders:
             if not isinstance(order, dict):
@@ -233,17 +238,19 @@ def fills(path: Path) -> pd.DataFrame:
             if status in ("canceled", "cancelled", "working"):
                 continue
             side = str(order.get("side") or "").upper()
-            symbol = str(order.get("symbol") or shot.name_ticker or "").upper().lstrip("$").strip()
+            # "QBTS 20 JUN 25": an option's description read into the symbol; the rest is its expiry.
+            symbol, _, rest = str(order.get("symbol") or shot.name_ticker or "").upper().lstrip("$").strip().partition(" ")
             price = _num(order.get("price"))
             if side not in ("BUY", "SELL") or not symbol or price is None:
                 continue
             kind = str(order.get("type") or "STOCK").upper()
+            effect = str(order.get("pos_effect") or "").upper()
             rows.append({
                 "time": _when(order.get("time") or "", shot.taken_at),
                 "symbol": symbol, "side": side,
-                "effect": str(order.get("pos_effect") or "").upper(),
+                "effect": effect if effect in ("TO OPEN", "TO CLOSE") else "",
                 "type": kind if kind in ("STOCK", "CALL", "PUT") else "STOCK",
-                "strike": _num(order.get("strike")), "exp": str(order.get("exp") or ""),
+                "strike": _num(order.get("strike")), "exp": str(order.get("exp") or rest).strip(),
                 "price": price, "file": shot.file,
             })
     frame = pd.DataFrame(rows, columns=["time", "symbol", "side", "effect", "type", "strike", "exp", "price", "file"])
@@ -251,6 +258,99 @@ def fills(path: Path) -> pd.DataFrame:
         return frame
     key = ["time", "symbol", "side", "type", "strike", "price"]
     return frame.drop_duplicates(subset=key).sort_values("time").reset_index(drop=True)
+
+
+TRADE_COLUMNS = ["symbol", "type", "strike", "exp", "direction", "opened", "entry", "closed", "exit",
+                 "ret_pct", "minutes", "result"]
+
+
+def trades(fills_frame: pd.DataFrame) -> pd.DataFrame:
+    """Pair opens with closes, oldest first, per contract (symbol, stock/call/put, strike, expiry).
+
+    Quantities are usually blanked out of the screenshots, so each close is paired with one open. A row
+    without a readable open/close tag closes an open position of the other side if there is one, otherwise
+    it opens one. `result` is 'win' / 'loss' / 'flat' for a paired trade, 'open' for an open never seen
+    closed, and 'close only' for a close whose open isn't on any screenshot (its return is unknown)."""
+    rows: list[dict[str, Any]] = []
+    if fills_frame is None or fills_frame.empty:
+        return pd.DataFrame(columns=TRADE_COLUMNS)
+    book: dict[tuple, list[dict[str, Any]]] = {}
+    for fill in fills_frame.sort_values("time").to_dict("records"):
+        strike = fill.get("strike")
+        strike = None if strike is None or pd.isna(strike) else float(strike)
+        key = (fill["symbol"], fill["type"], strike, fill.get("exp") or "" if fill["type"] != "STOCK" else "")
+        queue = book.setdefault(key, [])
+        other = [o for o in queue if o["side"] != fill["side"]]
+        closing_ = fill["effect"] == "TO CLOSE" or (not fill["effect"] and other)
+        base = {"symbol": key[0], "type": key[1], "strike": key[2], "exp": key[3]}
+        if not closing_:
+            queue.append(fill)
+            continue
+        if not other:
+            rows.append({**base, "direction": "short" if fill["side"] == "BUY" else "long", "opened": None,
+                         "entry": None, "closed": fill["time"], "exit": fill["price"], "ret_pct": None,
+                         "minutes": None, "result": "close only"})
+            continue
+        opened = other[0]
+        queue.remove(opened)
+        direction = "long" if opened["side"] == "BUY" else "short"
+        sign = 1 if direction == "long" else -1
+        ret = round(sign * (fill["price"] - opened["price"]) / opened["price"] * 100, 2)
+        minutes = round((pd.Timestamp(fill["time"]) - pd.Timestamp(opened["time"])).total_seconds() / 60, 1)
+        rows.append({**base, "direction": direction, "opened": opened["time"], "entry": opened["price"],
+                     "closed": fill["time"], "exit": fill["price"], "ret_pct": ret, "minutes": minutes,
+                     "result": "win" if ret > 0 else "loss" if ret < 0 else "flat"})
+    for key, queue in book.items():
+        for opened in queue:
+            rows.append({"symbol": key[0], "type": key[1], "strike": key[2], "exp": key[3],
+                         "direction": "long" if opened["side"] == "BUY" else "short", "opened": opened["time"],
+                         "entry": opened["price"], "closed": None, "exit": None, "ret_pct": None, "minutes": None,
+                         "result": "open"})
+    frame = pd.DataFrame(rows, columns=TRADE_COLUMNS)
+    order = frame["opened"].fillna(frame["closed"])
+    return frame.assign(_o=order).sort_values("_o").drop(columns="_o").reset_index(drop=True)
+
+
+def _hour_bucket(time_text) -> str:
+    """Session bucket in New York time. Screenshot and order times are on your PC's clock
+    ([market] display_timezone), e.g. 08:43 Central is 09:43 in New York: the first hour, not pre-market."""
+    try:
+        moment = (pd.Timestamp(time_text).tz_localize(settings.display_timezone())
+                  .tz_convert("America/New_York"))
+    except (TypeError, ValueError):
+        return "unknown"
+    minutes = moment.hour * 60 + moment.minute
+    for limit, label in ((9 * 60 + 30, "pre-market"), (10 * 60 + 30, "first hour"), (14 * 60, "midday"),
+                         (16 * 60, "afternoon")):
+        if minutes < limit:
+            return label
+    return "after hours"
+
+
+def record(trade_frame: pd.DataFrame) -> dict[str, Any]:
+    """Win rate and average return of the paired trades, overall and broken down. Times are as shown on the
+    screenshots (your PC's clock)."""
+    done = trade_frame[trade_frame.result.isin(["win", "loss", "flat"])].copy()
+    out: dict[str, Any] = {"paired": len(done), "open": int((trade_frame.result == "open").sum()),
+                           "close_only": int((trade_frame.result == "close only").sum())}
+    if done.empty:
+        return out
+    done["when"] = done.opened.map(_hour_bucket)
+    done["hold"] = pd.cut(done.minutes, [-1, 5, 30, 390, 10**7], labels=["<5 min", "5-30 min", "same day", "overnight+"])
+
+    def table(column: str) -> pd.DataFrame:
+        grouped = done.groupby(column, observed=True)
+        return pd.DataFrame({"trades": grouped.size(), "win_rate": (grouped.ret_pct.apply(lambda r: (r > 0).mean()) * 100).round(0),
+                             "avg_ret_pct": grouped.ret_pct.mean().round(2)}).sort_values("trades", ascending=False)
+
+    out.update({"win_rate": round(float((done.ret_pct > 0).mean() * 100), 0),
+                "avg_ret_pct": round(float(done.ret_pct.mean()), 2),
+                "median_minutes": float(done.minutes.median()),
+                "note": "Only trades you happened to screenshot: winners are often captured more than losers, "
+                        "so this flatters the real record. Schwab's trade history is the full one.",
+                "by_symbol": table("symbol"), "by_direction": table("direction"), "by_type": table("type"),
+                "by_time": table("when"), "by_hold": table("hold")})
+    return out
 
 
 def status(path: Path) -> dict[str, Any]:
@@ -274,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="how many screenshots have been read")
     out = sub.add_parser("fills", help="the orders read from broker screens")
     out.add_argument("--csv", type=Path, default=None)
+    sub.add_parser("trades", help="opens paired with closes, and your record")
     args = parser.parse_args(argv)
     path = settings.database_path()
     if args.command == "read":
@@ -284,6 +385,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Done: {counts['ok']} read, {counts['failed']} failed, {counts['left']} left for another run.")
     elif args.command == "status":
         print(status(path))
+    elif args.command == "trades":
+        frame = trades(fills(path))
+        print(frame.to_string(index=False) if len(frame) else "No trades read yet.")
+        for name, value in record(frame).items():
+            print(f"\n{name}:\n{value.to_string()}" if isinstance(value, pd.DataFrame) else f"{name}: {value}")
     else:
         frame = fills(path)
         if args.csv:
