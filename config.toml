@@ -533,3 +533,4 @@ max_pages = 3                   # list pages per run (a run also stops at ideas 
 full_text = true                # open each new idea once to read its whole description
 headless = true
 min_interval_minutes = 120      # the pipeline step runs at most this often
+backfill_days = 30              # history to fetch once (raise it and the next read goes back further)
