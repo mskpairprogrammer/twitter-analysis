@@ -436,6 +436,15 @@ batch = 45                      # contracts quoted at once (IBKR allows ~100 sim
 wait_s = 3.0                    # seconds each batch streams before it is read
 timeout_s = 8.0
 
+# Levels you usually draw, computed from cached bars for the Setups "your levels" column (edge/levels.py).
+[levels]
+profile_sessions = 5            # volume profile over this many sessions of 5-minute bars
+bins = 40                       # price bins in the profile
+value_area = 0.70               # share of volume in the value area
+swing_days = 20                 # the swing the Fibonacci pocket is measured on (daily bars)
+pocket = [0.705, 0.886]         # retracement band
+near_pct = 0.5                  # "at" VWAP / POC when within this % of the price
+
 # Option trades in the shape of premium selling, for your core names and style matches (edge/option_ideas.py):
 # a short put for a bullish idea, a bear call spread for a bearish one. Ideas to check; the app never trades.
 [option_ideas]

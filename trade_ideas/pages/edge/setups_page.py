@@ -15,6 +15,7 @@ from trade_ideas.edge import evidence
 from trade_ideas.edge import fractal
 from trade_ideas.edge import hold_risk
 from trade_ideas.edge import ipo_base
+from trade_ideas.edge import levels
 from trade_ideas.edge import odds
 from trade_ideas.edge import option_ideas
 from trade_ideas.edge import regime
@@ -142,7 +143,7 @@ def main() -> None:
     warnings = ["safety_flags", "short_risk", "catalysts", "moves_with"] if each_warning else []
     shown = view[
         ["rank", "verdict", "why", "source", "ticker", "direction", "style", "state", "evidence", *warnings,
-         "price", "entry",
+         "price", "your_levels", "entry",
          "target", "stop", "rr", "target_first", "exp_r", "shares", "lookalikes", "measured_move", "mm_first",
          "ipo_path", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
          "iv_rv", "iv_rank", "option_idea", "max_pain", "style_like", "flags", "score", "author", "url"]
@@ -166,6 +167,12 @@ def main() -> None:
                 help="0-100: how much this stock, as of today's open, looks like the stocks you took screenshots of "
                      "(trend, averages, volatility, volume, gap, 52-week range). It says nothing about the order-flow "
                      "trigger: open Bookmap for that. Blank without a trained style model or for a thinly traded stock."),
+            "your_levels": st.column_config.TextColumn(
+                "your levels", width="large",
+                help="Levels you usually draw, computed from cached bars: the latest session's VWAP, the 5-session "
+                     "volume profile (point of control and 70% value area) and the 0.705-0.886 Fibonacci pocket of "
+                     "the 20-day swing (from the high for a long, the low for a short). ✓ marks the ones the price is "
+                     "at. Order flow (CVD, resting size) still needs Bookmap."),
             "option_idea": st.column_config.TextColumn(
                 "option idea", width="large",
                 help="Premium-selling version of the idea from the latest option chain (Schwab, or IBKR through TWS): "
@@ -360,6 +367,7 @@ def build(path, ideas: pd.DataFrame, *, exposure: dict | None = None, fractals: 
     frame["moves_with"] = _moves_with(path, frame)
     frame["style"], frame["style_like"] = _style_columns(path, frame, bars)
     frame["option_idea"], frame["max_pain"] = _option_columns(path, frame)
+    frame["your_levels"] = _level_column(path, frame, bars)
     detail: dict = {}
     if fractals:
         shapes = _fractal_columns(path, frame, bars)
@@ -393,6 +401,29 @@ def _style_columns(path, frame: pd.DataFrame, bars: pd.DataFrame) -> tuple[list,
     by = {r.symbol: r for r in scored.itertuples(index=False) if r.liquid and r.symbol not in style_model.NOT_STOCKS}
     return ([round(float(by[s].style_score) * 100) if s in by else None for s in frame["symbol"]],
             [by[s].like if s in by else "" for s in frame["symbol"]])
+
+
+def _level_column(path, frame: pd.DataFrame, bars: pd.DataFrame) -> list[str]:
+    """VWAP, volume profile and the fib pocket for each idea, from cached bars (no download)."""
+    try:
+        symbols = [s for s in frame["symbol"] if s]
+        since = (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=14)).strftime("%Y-%m-%dT%H:%M")
+        intraday = market_data.load_intraday(path, symbols, since=since)
+    except Exception:  # noqa: BLE001 - extra column never breaks the page
+        return [""] * len(frame)
+    cfg = levels.config()
+    out = []
+    for row in frame.itertuples(index=False):
+        if not row.symbol:
+            out.append("")
+            continue
+        try:
+            found = levels.compute(intraday[intraday["symbol"] == row.symbol], bars[bars["symbol"] == row.symbol],
+                                   setups.parse_side(row.direction), None if pd.isna(row.price) else float(row.price), cfg)
+            out.append(found["text"])
+        except Exception:  # noqa: BLE001
+            out.append("")
+    return out
 
 
 def _option_columns(path, frame: pd.DataFrame) -> tuple[list, list]:
