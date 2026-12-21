@@ -9,6 +9,8 @@ from unittest.mock import Mock, patch
 
 from playwright.sync_api import sync_playwright
 
+from tests.browser_support import requires_chromium
+
 from trade_ideas.core.extractors import ExtractionError
 from trade_ideas.x.x_trade_scraper import (
     STAGNANT_SCROLL_LIMIT,
@@ -48,6 +50,7 @@ class ScraperTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
+    @requires_chromium
     def test_browser_snapshot_filters_ads_and_quoted_text(self):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
@@ -82,6 +85,7 @@ class ScraperTests(unittest.TestCase):
             finally:
                 browser.close()
 
+    @requires_chromium
     def test_following_tab_is_selected_only_for_home_and_only_when_needed(self):
         page_html = """
             <div role="tablist">
@@ -120,6 +124,7 @@ class ScraperTests(unittest.TestCase):
         self.assertTrue(is_home_url("https://x.com/home/?x=1"))
         self.assertFalse(is_home_url("https://x.com/i/lists/123"))
 
+    @requires_chromium
     def test_login_detected_from_auth_cookie_and_closed_browser(self):
         with tempfile.TemporaryDirectory() as profile, sync_playwright() as playwright:
             context = playwright.chromium.launch_persistent_context(profile, headless=True)
@@ -132,6 +137,7 @@ class ScraperTests(unittest.TestCase):
             finally:
                 context.close()
 
+    @requires_chromium
     def test_headless_user_agent_is_masked(self):
         with tempfile.TemporaryDirectory() as profile, sync_playwright() as playwright:
             context = playwright.chromium.launch_persistent_context(profile, headless=True)
@@ -145,6 +151,7 @@ class ScraperTests(unittest.TestCase):
             finally:
                 context.close()
 
+    @requires_chromium
     def test_browser_denies_camera_and_microphone(self):
         with tempfile.TemporaryDirectory() as profile, sync_playwright() as playwright:
             context = playwright.chromium.launch_persistent_context(profile, headless=True)
@@ -287,6 +294,7 @@ class ScraperTests(unittest.TestCase):
         self.assertEqual(page.mouse.wheel.call_count, STAGNANT_SCROLL_LIMIT)
         self.assertIn("consecutive scrolls with no new posts visible", output.getvalue())
 
+    @requires_chromium
     def test_read_tweets_keeps_mixed_case_handle_and_ignores_ad_in_user_name(self):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
@@ -305,6 +313,7 @@ class ScraperTests(unittest.TestCase):
             finally:
                 browser.close()
 
+    @requires_chromium
     def test_read_tweets_keeps_own_photos_with_alt_text_but_not_quoted_ones(self):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
@@ -335,6 +344,7 @@ class ScraperTests(unittest.TestCase):
             finally:
                 browser.close()
 
+    @requires_chromium
     def test_read_tweets_skips_reposts_follow_buttons_and_reply_parents_but_keeps_pinned_and_self_threads(self):
         html = """
             <article data-testid="tweet">

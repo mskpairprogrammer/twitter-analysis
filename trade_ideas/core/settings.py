@@ -18,6 +18,9 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parents[2]  # project folder (trade_ideas/core/settings.py)
 load_dotenv(ROOT / ".env")  # does not override variables that are already set
 
+if not __package__ and str(ROOT) not in sys.path:  # run as a file (scripts\schedule_*.ps1): make the package importable
+    sys.path.insert(0, str(ROOT))
+
 from trade_ideas.core import env_crypto  # noqa: E402
 
 env_crypto.decrypt_environ()  # .env values stored as dpapi:... (python -m trade_ideas.core.env_crypto) become plain here

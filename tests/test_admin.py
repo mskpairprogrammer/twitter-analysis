@@ -14,6 +14,7 @@ from streamlit.testing.v1 import AppTest
 from trade_ideas.core import admin_ops
 from trade_ideas.core import medallion
 
+WINDOWS_ONLY = unittest.skipUnless(os.name == "nt", "the schedule and its run defaults use Windows Task Scheduler")
 ADMIN_PAGE = Path(__file__).resolve().parent.parent / "trade_ideas" / "pages" / "x" / "Admin.py"
 
 
@@ -94,7 +95,7 @@ class OpsTests(unittest.TestCase):
             medallion.start_run(db, "feed", "m")
         with patch.object(admin_ops, "pid_alive", return_value=True), patch.object(
             admin_ops.subprocess, "run"
-        ) as run:
+        ) as run, patch.object(admin_ops.os, "kill"):  # the fake PID 99 is not a real process
             self.assertTrue(admin_ops.stop_run())
         if os.name == "nt":
             self.assertEqual(run.call_args.args[0][0], "taskkill")
@@ -281,7 +282,7 @@ class OpsTests(unittest.TestCase):
             new_id = medallion.start_run(db, "feed", "m")
         with patch.object(admin_ops, "pid_alive", return_value=True), patch.object(
             admin_ops.subprocess, "run"
-        ):
+        ), patch.object(admin_ops.os, "kill"):
             self.assertTrue(admin_ops.stop_run())
         with contextlib.closing(medallion.connect(admin_ops.db_path())) as db:
             statuses = dict(db.execute("SELECT run_id, status FROM runs ORDER BY run_id").fetchall())
@@ -372,6 +373,7 @@ class AdminPageTests(unittest.TestCase):
     def metrics(app):
         return {metric.label: metric for metric in app.metric}
 
+    @WINDOWS_ONLY
     def test_page_renders_with_and_without_a_schedule(self):
         app = self.run_page()
         self.assertFalse(app.exception, app.exception)
@@ -404,6 +406,7 @@ class AdminPageTests(unittest.TestCase):
         self.assertEqual(metrics["Trading tips found"].delta, "+5 last run")
         self.assertEqual(metrics["Tip rate"].value, "30%")
 
+    @WINDOWS_ONLY
     def test_start_run_button_launches_with_form_values(self):
         def click(app):
             self.button(app, "Start run").click().run()
@@ -447,6 +450,7 @@ class AdminPageTests(unittest.TestCase):
         self.assertTrue(any("already in progress" in item.value for item in app.error))
         self.assertTrue(any("already in progress" in item.value for item in app.toast))
 
+    @WINDOWS_ONLY
     def test_purge_requires_typed_confirmation_then_purges_and_reloads(self):
         def purge(app, confirmation):
             app.text_input[-1].set_value(confirmation)
@@ -497,6 +501,7 @@ class AdminPageTests(unittest.TestCase):
         self.assertFalse(right.exception, right.exception)
         self.assertEqual(len(right.tabs), 3)
 
+    @WINDOWS_ONLY
     def test_schedule_preserves_zero_max_scrolls_and_shows_saved_flash(self):
         schedule = {**self.SCHEDULE, "max_scrolls": 0, "last_run": None, "last_result": 267011}
 
