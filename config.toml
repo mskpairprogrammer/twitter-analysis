@@ -463,6 +463,25 @@ swing_days = 20                 # the swing the Fibonacci pocket is measured on 
 pocket = [0.705, 0.886]         # retracement band
 near_pct = 0.5                  # "at" VWAP / POC when within this % of the price
 
+# Pullback check (edge/pullback.py): a daily-bar version of the Robbins Cup order-flow pullback, shown on Setups,
+# tested in Signal lab, used to fill the Trade journal checklist; loss_streak drives Market brief's pause line.
+[pullback]
+trend_ma = 50                   # trend your way: close above this average...
+slope_ma = 20                   # ...and this average higher than
+slope_days = 10                 # this many sessions ago
+swing_days = 20                 # the swing the 0.705-0.886 pocket is measured on
+pocket = [0.705, 0.886]         # a close beyond the deep level cancels the idea
+profile_days = 20               # value area of this many bars up to the swing high; below it is "discount"
+min_pullback_bars = 3           # the swing high must be at least this many bars back
+confirm_days = 3                # look for the sellers' failed push in this many newest bars
+wick_share = 0.4                # its lower wick at least this share of the bar's range
+vol_mult = 1.2                  # its volume at least this many times the 20-bar average
+stop_atr = 0.1                  # stop this many ATRs beyond the failed low
+min_rr = 1.5                    # reward to the swing high at least this many R
+hold_days = 15                  # the every-stock replay exits at the close after this many sessions
+loss_streak = 3                 # Market brief says "Pause new entries" after this many closed losses in a row
+streak_days = 30                # counting trades closed in this many days
+
 # Option trades in the shape of premium selling, for your core names and style matches (edge/option_ideas.py):
 # a short put for a bullish idea, a bear call spread for a bearish one. Ideas to check; the app never trades.
 [option_ideas]

@@ -102,9 +102,15 @@ def _same_contract(row: Any, order: dict[str, Any]) -> bool:
 
 
 def import_orders(path: Path, found: list[dict[str, Any]], *, gamma_fields: Callable[[str, str], dict] | None = None,
-                  ) -> dict[str, int]:
-    """Apply opening and closing orders to the journal (see the module docstring); returns counts."""
+                  checklist_fields: Callable[[str, str, str], dict] | None = None) -> dict[str, int]:
+    """Apply opening and closing orders to the journal (see the module docstring); returns counts.
+
+    New entries get the day's gamma levels and the pullback checklist (location, pocket, confirmation) from the
+    daily bars before the trade day."""
     from trade_ideas.edge import gamma
+    from trade_ideas.edge import pullback
+
+    steps = checklist_fields or (lambda ticker, side, day: pullback.journal_fields(path, ticker, side, day))
 
     zone = ZoneInfo(settings.display_timezone())
     lookup = gamma_fields or (lambda ticker, day: gamma.journal_fields(path, ticker, day))
@@ -133,7 +139,9 @@ def import_orders(path: Path, found: list[dict[str, Any]], *, gamma_fields: Call
             trade_id = flow_journal.add_trade(
                 path, ticker=order["ticker"], instrument=order["instrument"], action=order["action"],
                 quantity=order["quantity"], opened_at=opened, entry_price=order["price"], strike=order["strike"],
-                expiry=order["expiry"], setup=None, **lookup(order["ticker"], day))
+                expiry=order["expiry"], setup=None, **lookup(order["ticker"], day),
+                **steps(order["ticker"], "long" if flow_journal.bias(order["instrument"], order["action"]) == "bullish"
+                        else "short", day))
             flow_journal.set_broker_refs(path, trade_id, open_ref=order["ref"])
             counts["added"] += 1
             continue

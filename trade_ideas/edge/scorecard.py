@@ -30,6 +30,7 @@ from trade_ideas.edge import edge_store
 from trade_ideas.core import markets
 from trade_ideas.core import medallion
 from trade_ideas.edge import fractal
+from trade_ideas.edge import pullback
 from trade_ideas.edge import price_signals
 from trade_ideas.edge import regime
 from trade_ideas.core import settings
@@ -561,6 +562,7 @@ FEATURES = {
     "lookalike": "Past look-alikes: did the 10 closest price shapes move the call's way",
     "measured_move": "Call vs a base breakout (measured move)",
     "hurst_fit": "Call vs the stock's tendency to trend or snap back (Hurst)",
+    "pullback": "Pullback check (Robbins Cup pullback on daily bars) at the call",
 }
 
 # Each feature's buckets from least to most, where there is a natural order. Rank correlation with the
@@ -583,6 +585,7 @@ BUCKET_ORDER = {
     "lookalike": fractal.LOOKALIKE_ORDER,
     "measured_move": fractal.MEASURED_ORDER,
     "hurst_fit": fractal.HURST_FIT_ORDER,
+    "pullback": pullback.VERDICTS,
 }
 # Features whose IC is measured on a number rather than on bucket order (same calls as the ordered buckets).
 NUMERIC_FEATURES = {"author_record": "author_prior"}
@@ -605,6 +608,7 @@ def add_features(
     calls: pd.DataFrame, universe: pd.DataFrame, scores: pd.DataFrame, regimes: pd.DataFrame | None = None,
     vols: pd.DataFrame | None = None, prices: pd.DataFrame | None = None,
     attention_prices: pd.DataFrame | None = None, fractal_context: Any = None,
+    pullback_bars: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Tag each call with signals known at call time: detail score, plan, R:R, confluence, velocity,
     the market regime and VIX spike from the close before the call (`regimes` from `regime.table`),
@@ -614,7 +618,8 @@ def add_features(
     whether attention on it was unusual and the price had already moved (`attention_prices` from
     `attention.price_table`; ``unknown`` without it), and the fractal calls from the closes before the call:
     the past look-alikes, the base breakout and the Hurst tendency (`fractal_context` from ``fractal.context``;
-    ``unknown`` without it).
+    ``unknown`` without it), and the pullback check's verdict from the daily bars before the call's day
+    (`pullback_bars`, every cached daily bar; ``unknown`` without it).
 
     Agreement counts calls from the 3 days before and from earlier the same day. A same-day call
     counts only when both posts have a time and the other one came first, so a call made later that
@@ -639,6 +644,7 @@ def add_features(
     out["attention"] = attention.tag(out, universe, attention_prices)
     out["lookalike"], out["measured_move"], out["hurst_fit"] = fractal.tag(
         fractal_context, out["ticker"], out["call_date"], out["direction"])
+    out["pullback"] = pullback.tag(pullback_bars, out["ticker"], out["call_date"], out["direction"])
     spike = float(settings.edge()["velocity_spike"])
     score_map = {(r.source, r.message_id): r for r in scores.itertuples(index=False)} if not scores.empty else {}
     detail, plan, rr_bucket = [], [], []
@@ -779,6 +785,73 @@ def signal_table(outcomes: pd.DataFrame, horizon: int, basis: str = "excess") ->
     frame.attrs["basis"] = label
     frame.attrs["overall_hit_rate"] = overall
     frame.attrs["scored"] = len(scored)
+    return frame
+
+
+OOS_COLUMNS = ["feature", "bucket", "is_n", "is_avg_pct", "is_pf", "is_win", "oos_n", "oos_avg_pct", "oos_pf",
+               "oos_win", "reads"]
+
+
+def _period(returns: pd.Series) -> tuple[int, float | None, float | None, float | None]:
+    """(calls, average return %, profit factor, win rate) of one bucket in one period."""
+    if returns.empty:
+        return 0, None, None, None
+    gains, losses = float(returns[returns > 0].sum()), float(-returns[returns < 0].sum())
+    return (len(returns), round(float(returns.mean()), 2), round(gains / losses, 2) if losses > 0 else None,
+            round(float((returns > 0).mean()), 3))
+
+
+def oos_reading(is_n: int, is_avg: float | None, is_pf: float | None, oos_n: int, oos_avg: float | None,
+                oos_pf: float | None, min_calls: int) -> str:
+    """How a bucket's newer calls compare with its older ones: the overfit check from out-of-sample testing."""
+    if is_n < min_calls or oos_n < min_calls or is_avg is None or oos_avg is None:
+        return "too few calls"
+    if is_avg <= 0:
+        return "no edge to begin with"
+    if oos_avg <= 0 or (oos_pf is not None and oos_pf < 1):
+        return "⚠️ gone out of sample"
+    if oos_avg < 0.5 * is_avg or (is_pf is not None and oos_pf is not None and oos_pf < is_pf - 0.5):
+        return "⚠️ dropped a lot"
+    return "✅ held up"
+
+
+def oos_table(outcomes: pd.DataFrame, horizon: int, basis: str = "excess", oos_fraction: float = 0.3,
+              min_calls: int = 20) -> pd.DataFrame:
+    """Each signal bucket in sample (older calls) next to out of sample (the newest `oos_fraction` of call
+    dates): average trade, profit factor and win rate, and whether the newer calls held up.
+
+    Every call is one trade on the same honest timing as the rest of the scorecard (first price someone could
+    act on, out `horizon` sessions later). The split is by date, so the out-of-sample calls all come after
+    the in-sample ones; `attrs["cutoff"]` is the first out-of-sample day."""
+    if outcomes.empty or f"ret_{horizon}d" not in outcomes:
+        return pd.DataFrame(columns=OOS_COLUMNS)
+    column, label = pick_basis(outcomes, horizon, basis)
+    scored = outcomes[outcomes[column].notna()]
+    if scored.empty:
+        return pd.DataFrame(columns=OOS_COLUMNS)
+    days = scored["call_date"].astype(str).str[:10]
+    ordered = sorted(days.unique())
+    if len(ordered) < 2:
+        return pd.DataFrame(columns=OOS_COLUMNS)
+    cutoff = ordered[min(len(ordered) - 1, max(1, int(round(len(ordered) * (1 - float(oos_fraction))))))]
+    newer = days >= cutoff
+    rows = []
+    for feature, title in FEATURES.items():
+        if feature not in scored:
+            continue
+        for bucket, group in scored.groupby(feature, sort=True):
+            if str(bucket) in ("unknown", "n/a", "not reviewed"):
+                continue
+            first = _period(group.loc[~newer.loc[group.index], column])
+            second = _period(group.loc[newer.loc[group.index], column])
+            rows.append({"feature": title, "bucket": bucket,
+                         "is_n": first[0], "is_avg_pct": first[1], "is_pf": first[2], "is_win": first[3],
+                         "oos_n": second[0], "oos_avg_pct": second[1], "oos_pf": second[2], "oos_win": second[3],
+                         "reads": oos_reading(first[0], first[1], first[2], second[0], second[1], second[2],
+                                              min_calls)})
+    frame = pd.DataFrame(rows, columns=OOS_COLUMNS)
+    frame.attrs.update({"basis": label, "cutoff": cutoff, "first_day": ordered[0], "last_day": ordered[-1],
+                        "is_calls": int((~newer).sum()), "oos_calls": int(newer.sum())})
     return frame
 
 

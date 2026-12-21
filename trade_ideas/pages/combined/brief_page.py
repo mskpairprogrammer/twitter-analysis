@@ -639,6 +639,32 @@ def _watch(db_path: str, version: tuple, journal: tuple):
     return journal_watch.check(Path(db_path))
 
 
+def pause_section(path: Path) -> None:
+    """One line when your newest closed trades (paper and real journals) all lost: pause new entries."""
+    from trade_ideas.edge import edge_store
+    from trade_ideas.edge import flow_journal
+    from trade_ideas.edge import pullback
+    from trade_ideas.pages.edge import _common
+
+    try:
+        trades = edge_store.journal(path)
+        paper = None
+        if not trades.empty:
+            paper = _watch(str(path), _common.bars_version(path),
+                           tuple(zip(trades["id"], trades["status"], trades["stop"].fillna(0),
+                                     trades["target"].fillna(0)))).evaluated
+        real = flow_journal.evaluate(flow_journal.trades(path))
+        streak = pullback.losing_streak(pullback.closed_results(paper, real))
+    except Exception:  # noqa: BLE001 - the start page must never break on the journal
+        return
+    if streak:
+        cfg = pullback.config()
+        st.error(f"**Pause new entries.** Your last {streak['losses']} closed trades lost (since {streak['since']}). "
+                 "Losses in a row are when rules get bent: review them on the Journal and trade smaller until one "
+                 f"works. ([pullback] loss_streak = {int(cfg['loss_streak'])}, counting trades closed in the last "
+                 f"{int(cfg['streak_days'])} days.)", icon="⏸️")
+
+
 def trades_section(path: Path) -> None:
     """💼 Your trades: what needs you on your journal trades (entry reached, stop or target hit, earnings while
     held, shorts into strength) and the money at risk against the cap, from cached prices."""
@@ -691,6 +717,7 @@ def main() -> None:
     # 1. Today: your trades, then today's plan. 2. The market. 3. Ideas and what's trending. 4. The rest, folded.
     st.subheader("📋 Today")
     with st.container(border=True):
+        pause_section(path)
         trades_section(path)
         plan = plan_section(path)
         tradingview_section(path, plan)

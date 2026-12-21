@@ -16,6 +16,7 @@ from trade_ideas.core import schwab_client
 from trade_ideas.core import market_data
 from trade_ideas.core import settings
 from trade_ideas.edge import flow_journal
+from trade_ideas.edge import pullback
 from trade_ideas.edge import gamma
 from trade_ideas.edge import schwab_import
 from trade_ideas.pages.edge import _common
@@ -147,6 +148,7 @@ def real_trades(path) -> None:
             settled, failed = st.session_state.pop("tj_settle_msg")
             st.caption(f"Settled {settled} entr{'y' if settled == 1 else 'ies'}."
                        + (f" Couldn't download: {', '.join(f'{k} ({v})' for k, v in failed.items())}" if failed else ""))
+        _winners_section(evaluated)
         _outcomes_section(evaluated)
         _review_section(path, evaluated)
     else:
@@ -341,6 +343,24 @@ def _table(evaluated: pd.DataFrame, tz_name: str) -> None:
     )
 
 
+def _winners_section(evaluated: pd.DataFrame) -> None:
+    """Which checklist steps your winning trades had, next to your losing ones."""
+    table = flow_journal.steps_by_result(evaluated)
+    st.subheader("🏆 Which steps your winners had")
+    if table.empty:
+        st.caption("Shows once closed trades have checklist steps filled in (by you, or from the bars and gamma "
+                   "levels when you leave them blank).")
+        return
+    st.caption("Each row is one checklist step, counted over closed trades where it was filled in. A step that shows "
+               "up far more often in winners than in losers is one your trades depend on. Treat it as a hint until "
+               "each row has 20+ trades.")
+    st.dataframe(table, hide_index=True, width="stretch",
+                 column_config={"in_winners": st.column_config.NumberColumn("in winners", format="percent"),
+                                "in_losers": st.column_config.NumberColumn("in losers", format="percent"),
+                                "win_rate_with": st.column_config.NumberColumn("win rate with it", format="percent"),
+                                "win_rate_without": st.column_config.NumberColumn("win rate without", format="percent")})
+
+
 def _outcomes_section(evaluated: pd.DataFrame) -> None:
     st.subheader("🧪 Does the pattern work?")
     table = flow_journal.outcome_table(evaluated)
@@ -468,14 +488,19 @@ def _add_section(path, tz_name: str) -> None:
             thesis = st.text_area("Thesis", placeholder="Why this trade, what you saw (or why you passed)")
             exit_plan = st.text_area("Exit plan", placeholder="Where you're wrong, where you take profit")
             checklist = _checklist_inputs()
+            st.caption("Left blank, location, pocket and confirmation are filled from the daily bars before the trade "
+                       "day (the pullback check on Setups), and the gamma fields from that day's gamma levels.")
             notes = st.text_area("Notes", placeholder="Your own thoughts", help=CHECKLIST_HELP["notes"])
             shot = st.file_uploader("Entry screenshot", type=["png", "jpg", "jpeg", "webp", "gif"])
             if st.form_submit_button("Add"):
                 try:
                     opened = datetime.combine(opened_date, opened_time, ZoneInfo(tz_name))
+                    day = opened.astimezone(ZoneInfo("America/New_York")).date().isoformat()
                     if ticker and not any(checklist[k] for k in ("gamma_regime", "call_wall", "put_wall", "gamma_flip")):
-                        day = opened.astimezone(ZoneInfo("America/New_York")).date().isoformat()
                         checklist.update(gamma.journal_fields(path, ticker.strip().upper(), day))
+                    if ticker and not any(checklist[k] for k in ("location", "fib_pocket", "confirmation")):
+                        side = "long" if flow_journal.bias(instrument, action) == "bullish" else "short"
+                        checklist.update(pullback.journal_fields(path, ticker.strip().upper(), side, day))
                     trade_id = flow_journal.add_trade(
                         path, ticker=ticker, instrument=instrument, action=action, quantity=quantity,
                         opened_at=opened, status="passed" if taken == PASSED else "open",

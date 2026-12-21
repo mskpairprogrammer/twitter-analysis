@@ -242,7 +242,7 @@ Four parts, top to bottom:
 | Part | What it is |
 |---|---|
 | **🔄 Refresh now** and the **Brief** picker (top) | Writes a new brief now (a few minutes; Stocktwits limits how fast it can be read) and shows it as soon as it is written. Usually not needed: the app and the pipeline write it when due. The picker holds earlier briefs |
-| **📋 Today** | **💼 Your trades**: what needs you on your journal trades (entry reached, stop or target hit, earnings while you hold, a short into strength) and your money at risk against the cap, each with a 📈 TradingView chart link. **🎯 Today's plan**: the top 3 setups from Setups you haven't taken or passed: take before careful, then the ones at their entry, then rank. Each shows entry, stop, share count and its verdict. When the post gives no stop, the share count is risked to a 1.5× ATR stop and the card names that level. **📤 Send to TradingView** (only when the TradingView buttons are on): send the plan, and your open and watching trades if you tick it, to a TradingView watchlist, and set price alerts at their entries, stops and targets. See [TradingView buttons](#tradingview-buttons) |
+| **📋 Today** | **⏸️ Pause new entries** shows first when your newest closed trades (paper and real) lost 3 times in a row within 30 days (`[pullback] loss_streak`). **💼 Your trades**: what needs you on your journal trades (entry reached, stop or target hit, earnings while you hold, a short into strength) and your money at risk against the cap, each with a 📈 TradingView chart link. **🎯 Today's plan**: the top 3 setups from Setups you haven't taken or passed: take before careful, then the ones at their entry, then rank. Each shows entry, stop, share count and its verdict. When the post gives no stop, the share count is risked to a 1.5× ATR stop and the card names that level. **📤 Send to TradingView** (only when the TradingView buttons are on): send the plan, and your open and watching trades if you tick it, to a TradingView watchlist, and set price alerts at their entries, stops and targets. See [TradingView buttons](#tradingview-buttons) |
 | **🌡️ Market** | Calm, Choppy or Stressed from SPY's trend, the VIX and the 10-year yield, any muted side, and Gemini's backdrop. **More on the market** folds away how your calls did in each state and the **📜 Look-alikes** (earlier stretches when SPY's last sessions had the same shape, and what followed; **📚 Load all SPY history** reaches back decades) |
 | **💡 Ideas from Stocktwits** and **🔥 What's trending and why** | One card per idea (stance, confidence, signal, caution, plan, why it's trending, and the numbers in small print). Then groups of trending names that moved together, and the other trending names with what posters say (names that already have a card aren't repeated). **All trending names** folds the full list. These are posters' claims, not checked facts |
 | **Folded at the bottom** | **🗣️ What your feeds are saying** (a summary of what the accounts you follow posted; **🔄 Refresh summary** writes a new one) and **🧾 Data behind this brief** (your watchlist's talk and every candidate's numbers) |
@@ -367,13 +367,29 @@ you could have traded it (first 5-minute bar after the post, slippage both ways,
 whether the top ranks beat a random reviewed idea. It needs about 30 top-10 ideas at least 5 trading days old
 before it says much. **Import past rankings** scores rankings made before tracking started.
 
+#### Pullback check
+
+The **pullback check** column is a daily-bar version of the order-flow pullback from Chris Creamer's Robbins Cup
+video: (1) the stock trends your way, (2) the price is inside the 0.705-0.886 retracement of the last 20-day swing
+and below the value the move built (a discount), (3) sellers failed twice at the low (a long lower wick on heavy
+volume, then a bar that holds that low and closes up), and (4) the swing high is at least 1.5R away. **Pass** has
+all four; **Partial** is trending and in the pocket with something missing. Daily bars stand in for order flow,
+and the gamma regime isn't scored (no gamma history to test it). Tick **Only pullback check passes** to filter.
+On **Decide**, the **Pullback check** panel lists the steps and the plan (stop below the failed low, target the
+swing high); tick **Use the pullback stop and target** to size and journal with them. Settings: `[pullback]`.
+
 ### 🧪 Signal lab
 
 Which signals actually predict returns in your feeds. Three tabs:
 
 - **📊 Signals**: each signal split into buckets, with lift over the baseline hit rate (`+pp` beats your feed's
   average, `-pp` trails it). **Does it hold up on newer calls?** keeps only effects that hold on the newest calls
-  too. **🌀 Trend or snap back (Hurst exponent)** is at the bottom (see [Hurst](#8-reading-the-numbers)).
+  too. **In sample vs out of sample** puts each signal bucket's average trade, profit factor and win rate on older
+  calls next to the newest 30% of call days, and flags buckets that stopped working or dropped a lot (likely
+  fitted to the older calls). **🌀 Trend or snap back (Hurst exponent)** is near the bottom (see
+  [Hurst](#8-reading-the-numbers)). **🎯 Pullback check** shows how past calls did by pullback verdict; tick
+  **Also trade it on every stock with cached prices** to replay the rule on every cached stock (win rate,
+  average R and profit factor, older vs newer half, longs vs shorts).
 - **📈 Strategy backtest**: trade a rule like a small account. Set the hold, direction, P&L (stock's own move or
   hedged with SPY), slippage, max positions, max new trades a day, author filters and an optional ATR stop. Read
   total and annualized return, Sharpe, worst drawdown, trades and win rate. Heed the **Small sample** warning,
@@ -420,7 +436,7 @@ The top 3 ranked picks with full levels are added here automatically as *watchin
 `plan_hold_bars`, or never filled within `plan_fill_bars`), so they don't wait for you and never alert. Only
 trades marked **open** count as money at risk.
 
-**Real trades**: your actual trades, and setups you passed on, with the order-flow context at entry.
+**Real trades**: your actual trades, and setups you passed on, with the order-flow context at entry. Left blank, the checklist's location, pocket and confirmation are filled from the daily bars before the trade day (the pullback check), for entries you add and Schwab imports. **🏆 Which steps your winners had** compares how often each step showed up in winning and losing closed trades.
 
 **📸 Your screenshots and trading style** (at the bottom of Real trades): set your screenshot folder once (kept in
 the local database, never in config.toml). **📸 Read new screenshots** reads up to 30 new ones with the local
