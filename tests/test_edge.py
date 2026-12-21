@@ -425,6 +425,27 @@ class EdgeStoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 edge_store.set_tier(path, "x", "  ", "muted")
 
+    def test_a_tradingview_author_can_be_muted_also_in_an_older_database(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "old.db"
+            with contextlib.closing(sqlite3.connect(path)) as db:  # author_prefs as made before TradingView authors
+                db.executescript(
+                    "CREATE TABLE author_prefs (source TEXT NOT NULL CHECK (source IN ('x', 'stocktwits')),"
+                    " author TEXT NOT NULL, tier TEXT NOT NULL CHECK (tier IN ('tier1', 'normal', 'muted')),"
+                    " updated_at TEXT NOT NULL, PRIMARY KEY (source, author));"
+                    "INSERT INTO author_prefs VALUES ('x', 'spammer', 'muted', '2026-01-01T00:00:00Z');"
+                )
+            edge_store.set_tier(path, "tradingview", "WaveTimer", "muted")
+            muted = edge_store.muted_authors(path)
+            self.assertEqual(muted["tradingview"], {"wavetimer"})
+            self.assertEqual(muted["x"], {"spammer"})  # rows from before the change are kept
+            fresh = Path(directory) / "new.db"
+            self.assertEqual(edge_store.muted_authors(fresh)["tradingview"], set())
+            edge_store.set_tier(fresh, "tradingview", "pro", "tier1")
+            self.assertEqual(edge_store.tiers(fresh)[("tradingview", "pro")], "tier1")
+
     def test_journal_validation_dedupe_and_outcome_replay(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "j.db"

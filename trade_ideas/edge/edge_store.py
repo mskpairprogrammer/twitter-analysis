@@ -24,7 +24,7 @@ AUTO = "auto:"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS author_prefs (
-    source     TEXT NOT NULL CHECK (source IN ('x', 'stocktwits')),
+    source     TEXT NOT NULL CHECK (source IN ('x', 'stocktwits', 'tradingview')),
     author     TEXT NOT NULL,
     tier       TEXT NOT NULL CHECK (tier IN ('tier1', 'normal', 'muted')),
     updated_at TEXT NOT NULL,
@@ -62,6 +62,7 @@ def ensure_schema(database) -> None:
     if present != 2:
         database.executescript(_SCHEMA)
         database.commit()
+    _allow_tradingview_tiers(database)
     # Journals made before shares were saved get the column (empty: sized from the stop until set).
     columns = {row[1] for row in database.execute("PRAGMA table_info(trade_journal)")}
     if "shares" not in columns:
@@ -73,6 +74,30 @@ def ensure_schema(database) -> None:
         if column not in columns:
             database.execute(f"ALTER TABLE trade_journal ADD COLUMN {column} {kind}")
             database.commit()
+
+
+def _allow_tradingview_tiers(database) -> None:
+    """Databases made before TradingView authors could be starred or muted only accept X and Stocktwits in
+    author_prefs: rebuild the table once with the wider check, keeping every row."""
+    sql = database.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='author_prefs'").fetchone()
+    if not sql or "tradingview" in sql[0]:
+        return
+    database.executescript(
+        """
+        BEGIN;
+        ALTER TABLE author_prefs RENAME TO author_prefs_old;
+        CREATE TABLE author_prefs (
+            source     TEXT NOT NULL CHECK (source IN ('x', 'stocktwits', 'tradingview')),
+            author     TEXT NOT NULL,
+            tier       TEXT NOT NULL CHECK (tier IN ('tier1', 'normal', 'muted')),
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (source, author)
+        );
+        INSERT INTO author_prefs SELECT source, author, tier, updated_at FROM author_prefs_old;
+        DROP TABLE author_prefs_old;
+        COMMIT;
+        """
+    )
 
 
 # ------------------------------------------------------------------ author tiers
@@ -104,7 +129,7 @@ def tiers(path: Path) -> dict[tuple[str, str], str]:
 
 
 def muted_authors(path: Path) -> dict[str, set[str]]:
-    out: dict[str, set[str]] = {"x": set(), "stocktwits": set()}
+    out: dict[str, set[str]] = {"x": set(), "stocktwits": set(), "tradingview": set()}
     for (source, author), tier in tiers(path).items():
         if tier == "muted":
             out.setdefault(source, set()).add(author)

@@ -362,7 +362,7 @@ Two tabs.
 - Tab **🎯 Stated trade plans**: tick **Compute trade-plan backtest** to replay every posted entry, target and
   stop: did the target or the stop hit first?
 - **⭐ Star or 🔇 Mute an author**: ⭐ Tier 1 authors are highlighted for Gemini; 🔇 muted ones are left out of
-  rankings and Confluence. Pick the author and tier, then **Save tier**.
+  rankings and Confluence. Works for X, Stocktwits and TradingView authors. Pick the author and tier, then **Save tier**.
 
 **Track record**: does a high rank pay? Every ranking saves its whole candidate list, and each idea is scored as
 you could have traded it (first 5-minute bar after the post, slippage both ways, against SPY). The headline says
