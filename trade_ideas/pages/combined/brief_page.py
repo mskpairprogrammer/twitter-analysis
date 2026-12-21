@@ -25,6 +25,7 @@ STANCES = {"long": ("🟢", "Long"), "short": ("🔴", "Short"), "event": ("📅
            "avoid": ("⛔", "Avoid"), "watch": ("👀", "Watch")}
 CONFIDENCE = {"high": "●●●", "medium": "●●○", "low": "●○○"}
 FLASH = "brief_flash"
+FOLLOW = "brief_follow_new"  # set by 🔄 Refresh now: show the brief it writes, whatever brief is picked
 LEANS = {"bullish": "🟢", "bearish": "🔴", "mixed": "🟡", "neutral": "⚪"}
 
 
@@ -243,6 +244,7 @@ def refresh_button(path: Path, slot) -> None:
     if slot.button("🔄 Refresh now", type="primary", key="brief_refresh", width="stretch",
                    help="Fetch Stocktwits trending, your watchlist and sentiment, then have Gemini write a new "
                         "brief (about a minute).", disabled=bg_ui.running(path, "market_brief")):
+        st.session_state[FOLLOW] = True
         bg_ui.start(path, "market_brief")
 
 
@@ -432,6 +434,23 @@ def updated_line(at: str, model: str | None, wait: float, *, enabled: bool, in_a
     return f"{head} · {nxt} · ideas to research, not trade instructions."
 
 
+PICK, NEWEST = "brief_pick", "brief_newest_seen"
+
+
+def follow_newest(newest: int, state=None) -> None:
+    """Show a brief that just arrived. The dropdown keeps its choice between reruns, so without this a brief
+    written by 🔄 Refresh now (or the app's schedule) only showed after leaving the page and coming back. The
+    choice moves to the new brief when it was on the previous newest (or not made yet); a past brief picked on
+    purpose stays picked, unless 🔄 Refresh now was pressed since."""
+    state = st.session_state if state is None else state
+    seen = state.get(NEWEST)
+    if seen != newest:
+        asked = state.pop(FOLLOW, False)
+        if asked or state.get(PICK) in (None, seen):
+            state[PICK] = newest
+        state[NEWEST] = newest
+
+
 def brief_section(path: Path, head, muted: dict[str, str] | None = None) -> dict | None:
     """The newest (or chosen) Market brief: backdrop and idea cards. Returns the brief (with its snapshot), or None."""
     cfg = settings.brief()
@@ -446,7 +465,8 @@ def brief_section(path: Path, head, muted: dict[str, str] | None = None) -> dict
                 + (f"\n\nLast attempt failed: {failed['error']}" if failed else ""))
         return None
     labels = {b["id"]: f"{_when(b['at'])} ({b['trigger']})" for b in choices}
-    chosen = head.selectbox("Brief", list(labels), format_func=labels.get, key="brief_pick",
+    follow_newest(choices[0]["id"])
+    chosen = head.selectbox("Brief", list(labels), format_func=labels.get, key=PICK,
                             label_visibility="collapsed")
     brief = market_brief.load(path, chosen)
     if brief is None or not brief["brief"]:
@@ -494,7 +514,28 @@ def _plan_key(path: Path) -> tuple[str | None, int]:
 
 
 def _level(value) -> str:
-    return "—" if value is None or pd.isna(value) else f"{float(value):,.2f}"
+    """A price level as "712.46", or "—" when there is none (missing, blank or unreadable text from a post)."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    return "—" if pd.isna(number) else f"{number:,.2f}"
+
+
+def _missing(value) -> bool:
+    return value is None or (isinstance(value, float) and pd.isna(value))
+
+
+def size_text(shares, stop, source) -> str:
+    """"Size **6 shares** (to an ATR stop at 680.10)" for a plan card: says which stop the size risks to when it
+    isn't the post's own, so a card showing "Stop —" doesn't look sized against nothing."""
+    if _missing(shares):
+        return "Size: needs an entry and a stop (or an ATR: 🔄 Refresh all loads prices)"
+    text = f"Size **{int(shares):,} shares**"
+    if source in ("ATR", "suggested") and not _missing(stop):
+        kind = (f"a {settings.risk()['atr_stop_multiple']:g}× ATR stop" if source == "ATR" else "the suggested stop")
+        text += f" (risked to {kind} at {float(stop):,.2f}; the post gives none)"
+    return text
 
 
 def plan_section(path: Path) -> None:
@@ -521,11 +562,11 @@ def plan_section(path: Path) -> None:
             st.markdown(f"**#{int(row['rank'])} {name}** · {side} · {row['state']}")
             entry = plan.entry_px if plan.entry_px is not None else row["entry"]
             stop = plan.stop_px if plan.stop_px is not None else row["stop"]
-            shares = row.get("shares")
             st.markdown(f"Entry **{_level(entry)}** · Stop **{_level(stop)}**  \n"
-                        + ("Size **" + f"{int(shares):,}" + " shares**" if shares is not None and not pd.isna(shares)
-                           else "Size: needs an entry and a stop"))
-            st.caption(row["verdict"])
+                        + size_text(row.get("shares"), row.get("size_stop"), row.get("size_stop_source")))
+            st.markdown(f"**{_md(row['verdict'])}**")
+            if row.get("reasons"):
+                st.caption(_md(row["reasons"]))
     st.caption("From the latest consolidation and cached prices, sized like Setups (your risk per trade, under the "
                "portfolio cap). Ideas to check, not instructions.")
     try:
