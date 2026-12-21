@@ -576,8 +576,6 @@ def hurst_section(now: pd.DataFrame, featured: pd.DataFrame) -> None:
                                 "calls": st.column_config.NumberColumn("calls in your feed")})
 
 
-main()
-
 
 @st.cache_data(ttl=600, show_spinner=False)
 def _pullback_trades(db_path: str, version: tuple) -> pd.DataFrame:
@@ -642,3 +640,6 @@ def pullback_section(db_path: str, version: tuple, featured: pd.DataFrame) -> No
         st.caption(f"Only {whole['trades']} trades: too few to trust either way.")
     with st.expander("Every trade"):
         st.dataframe(trades.sort_values("entry_date", ascending=False), hide_index=True, width="stretch")
+
+
+main()
