@@ -321,7 +321,7 @@ so the brief page shows when it was last updated instead of making you wait for 
 | | Confluence | Tickers where several people, or all three sources, agree or disagree |
 | | Journal | Two tabs: **Paper trades** (exposure, decisions in hindsight, your edge versus the app's top picks) and **Real trades** (order-flow context, checklist, notes, results; Schwab import and gamma levels) |
 | ⚙️ **Settings** | X admin | Scrape now, schedule, reset data |
-| | Stocktwits connection | Your account and sign-in |
+| | Connections | Your account and sign-in |
 | | Automation | Setup checklist, last run, schedule, alerts |
 | | App usage | Which pages and controls you use |
 | | Chat history | Saved Gemini and assistant chats, each with its own link |

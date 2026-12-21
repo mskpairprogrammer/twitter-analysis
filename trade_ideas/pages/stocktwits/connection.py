@@ -1,4 +1,4 @@
-"""Stocktwits connection page: sign in with your Stocktwits account (OAuth) and check status."""
+"""Connections page: sign in to Stocktwits and to TradingView (each with OAuth) and check their status."""
 
 from __future__ import annotations
 
@@ -16,7 +16,17 @@ def fetch_profile() -> dict:
 
 
 def main() -> None:
-    st.title("🔌 Stocktwits connection")
+    st.title("🔌 Connections")
+    stocktwits_tab, tradingview_tab = st.tabs(["Stocktwits", "TradingView"])
+    with stocktwits_tab:
+        stocktwits_section()
+    with tradingview_tab:
+        from trade_ideas.ui import tradingview_ui
+
+        tradingview_ui.connection_section(settings.database_path())
+
+
+def stocktwits_section() -> None:
     st.caption(
         "The app talks to Stocktwits through its MCP server. Sign-in uses OAuth with your Stocktwits "
         "account; no password or API key is stored."

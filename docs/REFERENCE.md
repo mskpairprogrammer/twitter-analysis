@@ -56,7 +56,8 @@ uses your installed Google Chrome (see below).
 | `config.toml`, `trade_ideas/core/settings.py` | Non-secret settings and the loader |
 | `trade_ideas/core/analytics.py` | Period and aggregation helpers for the dashboard |
 | `app.py`, `trade_ideas/pages/x/dashboard.py`, `trade_ideas/pages/x/Admin.py`, `trade_ideas/core/admin_ops.py` | Streamlit UI (`app.py` is the entrypoint with the X / Stocktwits switch) and the operations behind the Admin page |
-| `trade_ideas/stocktwits/stocktwits_client.py`, `trade_ideas/stocktwits/stocktwits_store.py`, `trade_ideas/ui/stocktwits_ui.py`, `trade_ideas/pages/stocktwits/` | Stocktwits over MCP: OAuth client, storage and sync, shared UI helpers, and the Feed / Symbol pulse / Connection pages |
+| `trade_ideas/stocktwits/stocktwits_client.py`, `trade_ideas/stocktwits/stocktwits_store.py`, `trade_ideas/ui/stocktwits_ui.py`, `trade_ideas/pages/stocktwits/` | Stocktwits over MCP: OAuth client, storage and sync, shared UI helpers, and the Feed / Symbol pulse / Connections pages |
+| `trade_ideas/core/tradingview_mcp.py`, `trade_ideas/ui/tradingview_ui.py` | TradingView over MCP, on a button press only: OAuth client, watchlist / alerts / rating / news calls, and the buttons on Market brief, Setups, Journal and Connections |
 | `launch_app.py`, `scripts\install_shortcut.ps1` | Standalone desktop-app launcher (Chrome/Edge `--app` mode) and Windows shortcut installer |
 | `trade_ideas/core/compare_models.py` | Score LLMs against your own hand labels |
 | `scripts\schedule_task.ps1` | Windows Task Scheduler setup |
@@ -394,6 +395,36 @@ Settings: `auto_renew_login`, `login_headless`, `google_account` under `[stocktw
   enforced across both paging and price snapshots), only one sync runs at a time, and stale `running`
   syncs are reaped automatically.
 - `.vscode/mcp.json` also registers the same server for Copilot/VS Code chat.
+
+## TradingView (MCP, on a button press only)
+
+`trade_ideas/core/tradingview_mcp.py` talks to [TradingView's MCP server](https://www.tradingview.com/mcp/docs)
+(`https://mcp.tradingview.com/mcp`) with your own TradingView account; `trade_ideas/ui/tradingview_ui.py` puts the
+buttons on existing pages: **Market brief › 📤 Send to TradingView** (Today's plan and your trades to a watchlist,
+price alerts at entries / stops / targets), **Journal › 🔔 TradingView alerts for your trades** and **Setups › Decide ›
+📊 TradingView rating and news**. Sign in and the on/off switch are on **Settings › Connections › TradingView**.
+
+```powershell
+python -m trade_ideas.core.tradingview_mcp login     # one time: approve in your browser (or the Connections page)
+python -m trade_ideas.core.tradingview_mcp status    # signed in? buttons on? calls by the app today
+python -m trade_ideas.core.tradingview_mcp logout
+```
+
+- Sign-in is OAuth 2.1 with dynamic client registration and PKCE through the MCP SDK, like Stocktwits: a loopback
+  redirect on `callback_port` (8766). Tokens are in `tradingview_oauth.json` (git-ignored; the whole file is
+  DPAPI-encrypted on Windows) and refresh by themselves. When they can't, a press says to sign in again; no page
+  ever opens a browser by itself.
+- Every call is a button press: nothing in Refresh all, the pipeline, the schedule or alerts imports these modules
+  (a test checks this). Calls are never retried, so a dropped answer can't create a second alert.
+- Each button shows how many calls it can use; the app counts its own calls per day (`tradingview_calls`) and warns
+  before a press past `daily_limit`. TradingView counts calls from every client (Claude too), so the count is a floor.
+  A limit refusal stops the rest of that press and says so.
+- Tickers become `EXCHANGE:TICKER` with one symbol search the first time (US listing preferred), remembered in
+  `tradingview_symbols`. Alerts the app set are kept in `tradingview_alerts` (one per ticker, side and level), so a
+  moved stop deletes the old alert and creates the new one, and an unchanged one costs nothing.
+- Only watchlist, alert, symbol-search, technical-rating and news tools are used; paper-trading and order tools are
+  never called. TradingView's MCP terms: personal use, no bots or automated trading.
+- Settings: `[tradingview]` in config.toml.
 
 ## Combined ideas (X + Stocktwits)
 

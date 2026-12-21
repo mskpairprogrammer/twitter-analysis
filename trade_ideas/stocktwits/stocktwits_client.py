@@ -261,7 +261,7 @@ def _provider(
             return
         if login != TAB:
             raise NotConnectedError(
-                "Stocktwits sign-in expired. Reconnect on Settings > Stocktwits connection "
+                "Stocktwits sign-in expired. Reconnect on Settings > Connections "
                 "or run `python -m trade_ideas.stocktwits.stocktwits_client login`."
             )
         loopback = _Loopback(port)
@@ -395,7 +395,7 @@ class Session:
 async def open_session(*, login: str = UNATTENDED, read_timeout_s: float = MCP_DEFAULT_SSE_READ_TIMEOUT):
     if login == UNATTENDED and not is_connected() and not can_auto_renew():
         raise NotConnectedError(
-            "Stocktwits isn't connected. Use Settings > Stocktwits connection "
+            "Stocktwits isn't connected. Use Settings > Connections "
             "or run `python -m trade_ideas.stocktwits.stocktwits_client login`."
         )
     storage = FileTokenStorage(token_path())

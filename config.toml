@@ -83,6 +83,22 @@ auto_task_name = "StocktwitsAutoSync" # Windows scheduled task name
 auto_interval_minutes = 30            # how often the scheduled pipeline runs
 auto_review_days = 7                  # the automatic review covers the most recent N days (incl. today)
 
+# TradingView MCP (trade_ideas/core/tradingview_mcp.py): buttons on Market brief, Setups and Journal that send
+# Today's plan to a watchlist, set price alerts at entries / stops / targets, and read one ticker's rating or news.
+# Every call is a button press (never Refresh all, the schedule or alert emails) and counts toward your TradingView
+# plan's daily limit. Sign in and turn the buttons on in Settings > Connections > TradingView; they're off until then.
+[tradingview]
+url = "https://mcp.tradingview.com/mcp"
+token_file = "tradingview_oauth.json"  # OAuth tokens (sensitive, git-ignored; DPAPI-encrypted on Windows)
+callback_port = 8766                   # loopback port for the sign-in redirect (Stocktwits uses 8765)
+watchlist_name = "Trading app plan"    # watchlist the plan is sent to (made the first time)
+daily_limit = 50                       # your plan's MCP calls a day: Premium 50, Ultimate 500 (or 500 with the AI add-on)
+alert_resolution = "1"                 # chart timeframe an alert is checked on: "1" = every minute, "1D" = daily close
+alert_days = 30                        # alerts expire after this many days (a swing hold is days to weeks)
+alert_push = true                      # TradingView app notification when an alert fires
+alert_email = false                    # email when an alert fires
+news_limit = 5                         # headlines shown per ticker on Setups
+
 # Edge tools: live price validation, author backtests, confluence and the trade journal.
 # Daily bars come from Yahoo Finance's public chart endpoint and are cached in the database.
 # One unattended run of everything: X scrape -> Stocktwits sync + classify -> X and Stocktwits

@@ -224,7 +224,7 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(sections, ["Feeds", "Combined", "Edge", "Settings"])
         self.assertEqual(len(catalog), 16)
         self.assertEqual([p["title"] for p in catalog if p["section"] == "Settings"],
-                         ["X admin", "Stocktwits connection", "Automation", "App usage", "Chat history"])
+                         ["X admin", "Connections", "Automation", "App usage", "Chat history"])
         import app
 
         paths = {p["page"] for p in catalog}

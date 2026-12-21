@@ -575,8 +575,9 @@ def size_text(shares, stop, source) -> str:
     return text
 
 
-def plan_section(path: Path) -> None:
-    """🎯 Today's plan: the top 3 setups (take before careful, then state and rank) with entry, stop and size."""
+def plan_section(path: Path) -> list[dict]:
+    """🎯 Today's plan: the top 3 setups (take before careful, then state and rank) with entry, stop and size.
+    Returns the plan's levels (ticker, side, entry, stop, target) for the TradingView buttons under it."""
     from trade_ideas.edge import setups
     from trade_ideas.pages.edge import _common
 
@@ -586,10 +587,11 @@ def plan_section(path: Path) -> None:
         best, empty = _top_setups(str(path), _common.bars_version(path), ranking, journal)
     except Exception as error:  # noqa: BLE001 - the plan must never break the start page
         st.caption(f"Today's plan unavailable ({error}).")
-        return
+        return []
     if empty:
         st.info(f"{empty} Click **🔄 Refresh all** in the sidebar to rank the latest ideas and load their prices.")
-        return
+        return []
+    levels: list[dict] = []
     columns = st.columns(len(best))
     for column, row in zip(columns, best.to_dict("records")):
         plan = setups.evaluate(row["direction"], row["entry"], row["target"], row["stop"], row["price"])
@@ -599,6 +601,8 @@ def plan_section(path: Path) -> None:
             st.markdown(f"**#{int(row['rank'])} {name}** · {side} · {row['state']}")
             entry = plan.entry_px if plan.entry_px is not None else row["entry"]
             stop = plan.stop_px if plan.stop_px is not None else row["stop"]
+            levels.append({"ticker": name, "side": side, "entry": entry, "stop": stop,
+                           "target": plan.target_px if plan.target_px is not None else row["target"], "filled": False})
             st.markdown(f"Entry **{_level(entry)}** · Stop **{_level(stop)}**  \n"
                         + size_text(row.get("shares"), row.get("size_stop"), row.get("size_stop_source")))
             st.markdown(f"**{_md(row['verdict'])}**")
@@ -612,6 +616,19 @@ def plan_section(path: Path) -> None:
         st.page_link("trade_ideas/pages/edge/setups_page.py", label="Open Setups to decide: take or pass", icon="🎯")
     except Exception:  # noqa: BLE001 - outside the app shell (a page run on its own) there is no page to link
         pass
+    return levels
+
+
+def tradingview_section(path: Path, plan: list[dict]) -> None:
+    """📤 Send to TradingView (only when the buttons are on in Settings): watchlist and alerts, each on a press."""
+    from trade_ideas.edge import edge_store
+    from trade_ideas.ui import tradingview_ui
+
+    try:
+        trades = edge_store.journal(path)
+        tradingview_ui.plan_panel(path, plan, trades)
+    except Exception as error:  # noqa: BLE001 - the start page must never break on these buttons
+        st.caption(f"TradingView buttons unavailable ({error}).")
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -675,7 +692,8 @@ def main() -> None:
     st.subheader("📋 Today")
     with st.container(border=True):
         trades_section(path)
-        plan_section(path)
+        plan = plan_section(path)
+        tradingview_section(path, plan)
     muted = market_section(path, (brief or {}).get("brief", {}).get("backdrop") if brief else None)
     if brief is not None:
         ideas_section(brief, muted)

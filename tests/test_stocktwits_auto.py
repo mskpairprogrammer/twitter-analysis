@@ -89,7 +89,7 @@ class PipelineTests(unittest.TestCase):
             result, _ = self.run_pipeline(connected=False)
         self.assertFalse(result["ok"])
         self.assertEqual(result["steps"]["sync"]["status"], "error")
-        self.assertIn("Stocktwits connection", result["steps"]["sync"]["detail"])
+        self.assertIn("Connections", result["steps"]["sync"]["detail"])
         self.assertEqual(result["steps"]["classify"]["status"], "ok")
         self.assertEqual(result["steps"]["review"]["status"], "ok")
 

@@ -41,7 +41,7 @@ def setup_checklist() -> None:
         (
             stocktwits_browser.has_session(),
             "Stocktwits saved browser session",
-            "Settings > Stocktwits connection > **Sign in with saved browser**, so expired Stocktwits sign-ins renew "
+            "Settings > Connections > **Sign in with saved browser**, so expired Stocktwits sign-ins renew "
             "themselves.",
         ),
         (

@@ -38,7 +38,7 @@ SOURCES: dict[str, list[st.Page]] = {
     ],
     "Settings": [
         st.Page("trade_ideas/pages/x/Admin.py", title="X admin", icon="⚙️", url_path="x-admin"),
-        st.Page("trade_ideas/pages/stocktwits/connection.py", title="Stocktwits connection", icon="🔌",
+        st.Page("trade_ideas/pages/stocktwits/connection.py", title="Connections", icon="🔌",
                 url_path="stocktwits-connection"),
         st.Page("trade_ideas/pages/combined/automation_page.py", title="Automation", icon="⏱️", url_path="automation"),
         st.Page("trade_ideas/pages/combined/usage_page.py", title="App usage", icon="📊", url_path="usage"),

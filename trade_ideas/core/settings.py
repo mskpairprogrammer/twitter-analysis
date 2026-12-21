@@ -493,6 +493,25 @@ def morningstar() -> dict[str, Any]:
     return _with_defaults("morningstar", MORNINGSTAR_DEFAULTS)
 
 
+TRADINGVIEW_DEFAULTS: dict[str, Any] = {
+    "url": "https://mcp.tradingview.com/mcp",
+    "token_file": "tradingview_oauth.json",
+    "callback_port": 8766,
+    "watchlist_name": "Trading app plan",
+    "daily_limit": 50,
+    "alert_resolution": "1",
+    "alert_days": 30,
+    "alert_push": True,
+    "alert_email": False,
+    "news_limit": 5,
+}
+
+
+def tradingview() -> dict[str, Any]:
+    """TradingView MCP buttons (watchlist, alerts, rating and news): `[tradingview]` in config.toml."""
+    return _with_defaults("tradingview", TRADINGVIEW_DEFAULTS)
+
+
 def alerts() -> dict[str, Any]:
     """When and how strong-setup alerts are sent."""
     return _with_defaults("alerts", ALERT_DEFAULTS)

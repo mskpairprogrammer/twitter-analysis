@@ -306,6 +306,9 @@ def main() -> None:
         st.caption(size.note)
     _verdict_panel(row["_verdict"])
     _fractal_panel(detail.get(row["symbol"]) or {}, parsed.side)
+    from trade_ideas.ui import tradingview_ui
+
+    tradingview_ui.lookup_panel(path, row["symbol"])
     reason = st.text_input("Why? (kept with the decision, so you can review your own calls later)",
                            key="setups_reason")
     take_col, pass_col, _ = st.columns([1, 1, 3])

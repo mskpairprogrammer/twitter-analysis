@@ -120,9 +120,10 @@ The app never types a password for you and never solves a CAPTCHA. Each sign-in 
 | Service | Where | Notes |
 |---|---|---|
 | **X** | Terminal: `python -m trade_ideas.x.x_trade_scraper --login`, then sign in **with Google** | Expired logins renew from that saved session |
-| **Stocktwits** | **Settings › Stocktwits connection**: **Connect to Stocktwits**, then **Sign in with saved browser** | The saved browser session lets expired sign-ins renew by themselves |
+| **Stocktwits** | **Settings › Connections › Stocktwits**: **Connect to Stocktwits**, then **Sign in with saved browser** | The saved browser session lets expired sign-ins renew by themselves |
 | **YouTube** | **Combined › YouTube for you**, under *YouTube accounts* | Read-only. Add each Google account whose likes should count |
 | **Schwab** (optional) | **Edge › Journal › Real trades**, Schwab section | Read-only, lasts 7 days, then sign in again |
+| **TradingView** (optional) | **Settings › Connections › TradingView**: **Sign in to TradingView** | Approve the app in the browser tab with your TradingView account. Turns on the TradingView buttons; renews by itself |
 
 ### 2.3 Your account size and risk
 
@@ -241,7 +242,7 @@ Four parts, top to bottom:
 | Part | What it is |
 |---|---|
 | **🔄 Refresh now** and the **Brief** picker (top) | Writes a new brief now (a few minutes; Stocktwits limits how fast it can be read) and shows it as soon as it is written. Usually not needed: the app and the pipeline write it when due. The picker holds earlier briefs |
-| **📋 Today** | **💼 Your trades**: what needs you on your journal trades (entry reached, stop or target hit, earnings while you hold, a short into strength) and your money at risk against the cap, each with a 📈 TradingView chart link. **🎯 Today's plan**: the top 3 setups from Setups you haven't taken or passed: take before careful, then the ones at their entry, then rank. Each shows entry, stop, share count and its verdict. When the post gives no stop, the share count is risked to a 1.5× ATR stop and the card names that level |
+| **📋 Today** | **💼 Your trades**: what needs you on your journal trades (entry reached, stop or target hit, earnings while you hold, a short into strength) and your money at risk against the cap, each with a 📈 TradingView chart link. **🎯 Today's plan**: the top 3 setups from Setups you haven't taken or passed: take before careful, then the ones at their entry, then rank. Each shows entry, stop, share count and its verdict. When the post gives no stop, the share count is risked to a 1.5× ATR stop and the card names that level. **📤 Send to TradingView** (only when the TradingView buttons are on): send the plan, and your open and watching trades if you tick it, to a TradingView watchlist, and set price alerts at their entries, stops and targets. See [TradingView buttons](#tradingview-buttons) |
 | **🌡️ Market** | Calm, Choppy or Stressed from SPY's trend, the VIX and the 10-year yield, any muted side, and Gemini's backdrop. **More on the market** folds away how your calls did in each state and the **📜 Look-alikes** (earlier stretches when SPY's last sessions had the same shape, and what followed; **📚 Load all SPY history** reaches back decades) |
 | **💡 Ideas from Stocktwits** and **🔥 What's trending and why** | One card per idea (stance, confidence, signal, caution, plan, why it's trending, and the numbers in small print). Then groups of trending names that moved together, and the other trending names with what posters say (names that already have a card aren't repeated). **All trending names** folds the full list. These are posters' claims, not checked facts |
 | **Folded at the bottom** | **🗣️ What your feeds are saying** (a summary of what the accounts you follow posted; **🔄 Refresh summary** writes a new one) and **🧾 Data behind this brief** (your watchlist's talk and every candidate's numbers) |
@@ -334,7 +335,9 @@ config.toml.
 4. Read the verdict box. Open **Why** to see each warning in full.
 5. Look at **Fractals: what similar price paths did** if it's there (measured move, IPO template, past
    look-alikes).
-6. Type a reason, then **✅ Take (journal it)** or **⛔ Pass**. A take goes to the Journal as a paper trade:
+6. Optional: **📊 TradingView rating and news** (when the TradingView buttons are on) reads TradingView's technical
+   rating (daily or weekly) or the latest headlines for that ticker, each on its own button.
+7. Type a reason, then **✅ Take (journal it)** or **⛔ Pass**. A take goes to the Journal as a paper trade:
    **open** when price is at or past the entry, or **watching** when the setup is still Waiting, until price fills
    the entry (then it turns open by itself, and only then counts as money at risk).
 
@@ -405,6 +408,9 @@ Two tabs.
   size it from the stop), move the **Stop** or **Target** (the new level counts from today; R stays measured
   against the first stop) and notes, then **Save**. **Delete** removes it.
 - The table's **chart** column opens each ticker in TradingView.
+- **🔔 TradingView alerts for your trades** (when the TradingView buttons are on): alerts at the stop and target
+  of each open trade, and at the entry of trades still waiting for it. After you move a stop, press the button again
+  to move its alert.
 - **➕ Add a trade manually**: ticker, side, entry, optional target and stop.
 - **🧭 Your take/pass decisions in hindsight**: were your takes and passes right?
 - **🆚 Your edge versus the app's**: your trades against the app's top 3 over the same period, scored the same way.
@@ -448,11 +454,36 @@ Manual control of the X scraper. Locked by `ADMIN_PASSWORD` if set.
 - **🧹 Reset data**: empties the raw and classified post tables so the next run reloads from scratch. A backup is
   saved first; type PURGE to confirm.
 
-### 🔌 Stocktwits connection
+### 🔌 Connections
 
-Shows whether you're connected and as whom. **Connect to Stocktwits** signs in through your browser; **Sign in
-with saved browser** saves a session so expired sign-ins renew by themselves. **Disconnect** removes the saved
-tokens.
+Two tabs.
+
+**Stocktwits**: whether you're connected and as whom. **Connect to Stocktwits** signs in through your browser;
+**Sign in with saved browser** saves a session so expired sign-ins renew by themselves. **Disconnect** removes the
+saved tokens.
+
+**TradingView**: **Sign in to TradingView** opens a browser tab where you approve the app with your TradingView
+account (no password or key is stored; the sign-in is saved encrypted and renews by itself). The switch **Show the
+TradingView buttons** is off until you sign in and turns on when you do; turn it off to hide every TradingView button
+and block every call. The page also shows how many TradingView calls the app made today. **Disconnect** deletes the
+sign-in and turns the buttons off.
+
+#### TradingView buttons
+
+They use your own TradingView account through TradingView's MCP server, and only when you press one:
+
+| Where | Button | Calls it can use |
+|---|---|---|
+| Market brief › Today › **📤 Send to TradingView** | **Send N tickers to “Trading app plan”**: puts Today's plan (and, ticked, your open and watching trades) on that watchlist, making it the first time. Tick **Also remove symbols…** to drop ones no longer in the list | 1 per ticker the app hasn't looked up before (to find its exchange, then remembered), plus 2 to 4 for the watchlist |
+| Market brief › **📤 Send to TradingView**, and Journal › **🔔 TradingView alerts for your trades** | **Create N alerts in TradingView**: the table above the button lists every alert (ticker, entry / stop / target, price, which way price must cross) and what happens to an alert the app set before. Untick the ones you don't want, then press the button | 1 per new alert; 2 to move one (TradingView can't change an alert's price, so the old one is deleted) |
+| Setups › Decide › **📊 TradingView rating and news** | **Technical rating** (daily or weekly) and **News**, one button each | 1 each, plus 1 the first time for a new ticker |
+
+Each button shows how many calls it can use. Every call counts toward your TradingView plan's daily limit (50 a day
+on Premium, 500 on Ultimate), together with calls from Claude or other apps, so the app's count is a floor. Set
+`daily_limit` under `[tradingview]` in config.toml to your plan's number; the app warns before a press that would go
+past it. Alerts fire once, notify you in the TradingView app (email too with `alert_email = true`) and expire after
+`alert_days` (30). Nothing here runs from Refresh all, the schedule or alert emails, and the app never places
+orders, paper or real. TradingView's MCP terms are personal use only, with no bots or automated trading.
 
 ### Automation
 
@@ -619,7 +650,10 @@ failing, or whether X likes, YouTube uploads or X posts stopped arriving.
 | Symptom | Fix |
 |---|---|
 | Automation says the X login expired | `python -m trade_ideas.x.x_trade_scraper --login`, sign in with Google |
-| Stocktwits: "sign-in expired" | **Settings › Stocktwits connection › Connect to Stocktwits**, then **Sign in with saved browser** |
+| Stocktwits: "sign-in expired" | **Settings › Connections › Stocktwits › Connect to Stocktwits**, then **Sign in with saved browser** |
+| TradingView: "sign-in has expired" or "didn't accept the saved sign-in" | **Settings › Connections › TradingView › Sign in again** |
+| TradingView: "call limit is used up" | Your plan's daily MCP limit is spent (calls from Claude count too). It resets each day. Nothing after the refused call was sent |
+| TradingView buttons don't show | Turn them on in **Settings › Connections › TradingView** (they're off until you sign in) |
 | Schwab says "sign-in needed" | The 7-day sign-in ran out: sign in again on **Journal › Real trades** |
 | "Set GEMINI_API_KEY in .env" | Add the key to `.env` and restart the app |
 | A step shows ⏭️ skipped | A sign-in or key it needs isn't set up. That's fine if you don't use it |
