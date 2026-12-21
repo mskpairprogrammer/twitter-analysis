@@ -83,7 +83,8 @@ class PipelineTests(TempDb):
             auto_pipeline, "run_taste_rerank", return_value="2 reranked with m"), patch.object(
             auto_pipeline, "run_brief", return_value="5 ideas"
         ), patch.object(auto_pipeline, "run_digest", return_value="40 posts, 3 groups"), patch.object(
-            auto_pipeline, "run_schwab", return_value="gamma NVDA positive"):
+            auto_pipeline, "run_schwab", return_value="gamma NVDA positive"), patch.object(
+            auto_pipeline, "run_tradingview", return_value="2 new ideas (1 pages)"):
             result = auto_pipeline.run_pipeline(self.path, sleep=lambda _s: None, log=logs.append, **kwargs)
         return result, logs, gemini_calls, review_calls, st_run
 

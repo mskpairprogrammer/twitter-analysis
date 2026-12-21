@@ -574,6 +574,21 @@ def youtube() -> dict[str, Any]:
     return _with_defaults("youtube", YOUTUBE_DEFAULTS)
 
 
+TRADINGVIEW_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "url": "https://www.tradingview.com/ideas/followed-authors/",
+    "browser_profile": "tradingview_browser_profile",
+    "max_pages": 3,
+    "full_text": True,
+    "headless": True,
+    "min_interval_minutes": 120,
+}
+
+
+def tradingview() -> dict[str, Any]:
+    return _with_defaults("tradingview", TRADINGVIEW_DEFAULTS)
+
+
 def taste() -> dict[str, Any]:
     """Liked-post collection and the "For you" taste model."""
     return _with_defaults("taste", TASTE_DEFAULTS)
