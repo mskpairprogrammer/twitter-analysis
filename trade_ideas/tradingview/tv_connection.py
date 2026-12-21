@@ -6,6 +6,7 @@ the Streamlit server and the profile lock keeps two of them from sharing the bro
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -28,11 +29,13 @@ class Result:
     message: str
 
 
-def _run(args: list[str], timeout_s: int, runner: Callable[..., subprocess.CompletedProcess]) -> tuple[int, str]:
+def _run(args: list[str], timeout_s: int, runner: Callable[..., subprocess.CompletedProcess],
+         stdin_text: str | None = None) -> tuple[int, str]:
+    feed: dict = {"input": stdin_text} if stdin_text is not None else {"stdin": subprocess.DEVNULL}
     try:
         done = runner(
             [sys.executable, "-u", "-m", "trade_ideas.tradingview.tv_scraper", *args],
-            cwd=str(settings.ROOT), stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+            cwd=str(settings.ROOT), **feed, capture_output=True, text=True, encoding="utf-8",
             errors="replace", creationflags=_NO_WINDOW, timeout=timeout_s,
             env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
         )
@@ -45,6 +48,24 @@ def _run(args: list[str], timeout_s: int, runner: Callable[..., subprocess.Compl
 def _last_line(output: str) -> str:
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     return lines[-1].removeprefix("Error: ") if lines else ""
+
+
+def sign_in_in_browser(runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+                       receive: Callable[[], list] | None = None) -> Result:
+    """Like Stocktwits' Connect: a TradingView tab opens in the browser you already use; once you're signed in
+    there, the helper extension hands the cookies to the app, which copies them into the reader's profile."""
+    from trade_ideas.tradingview import tv_browser_link
+
+    try:
+        cookies = (receive or (lambda: tv_browser_link.receive_cookies(timeout_s=LOGIN_TIMEOUT_S)))()
+    except (tv_browser_link.NoExtension, RuntimeError) as error:
+        return Result(False, str(error))
+    code, output = _run(["--import-cookies"], CHECK_TIMEOUT_S, runner, stdin_text=json.dumps(cookies))
+    if code == 0:
+        return Result(True, "Signed in to TradingView from your browser; the reader has the session now.")
+    if code == tv_scraper.LOGIN_REQUIRED_EXIT:
+        return Result(False, "TradingView didn't accept the copied sign-in. Try again, or use the separate window.")
+    return Result(False, _last_line(output) or f"Couldn't save the sign-in (exit {code}).")
 
 
 def sign_in(runner: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> Result:

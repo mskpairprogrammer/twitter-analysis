@@ -566,6 +566,7 @@ TRADINGVIEW_DEFAULTS: dict[str, Any] = {
     "full_text": True,
     "headless": True,
     "min_interval_minutes": 120,
+    "callback_port": 8766,          # the sign-in extension posts to 127.0.0.1 on this port (keep it in its manifest)
 }
 
 

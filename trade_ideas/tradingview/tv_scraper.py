@@ -16,6 +16,7 @@ Then:
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sqlite3
 import sys
@@ -405,6 +406,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--login", action="store_true", help="sign in to TradingView in a visible browser")
     parser.add_argument("--check", action="store_true", help="check the saved sign-in (hidden), exit 3 if it's gone")
+    parser.add_argument("--import-cookies", action="store_true",
+                        help="read tradingview.com cookies (JSON, from the browser extension) on stdin into the "
+                             "reader's profile, then check them; exit 3 if TradingView doesn't accept them")
     parser.add_argument("--max-pages", type=int, default=int(cfg["max_pages"]))
     parser.add_argument("--older", action="store_true", help="keep paging past ideas already stored")
     parser.add_argument("--headless", action=argparse.BooleanOptionalAction, default=bool(cfg["headless"]))
@@ -415,6 +419,14 @@ def main(argv: list[str] | None = None) -> int:
     feed_url = str(cfg["url"])
     if urlsplit(feed_url).hostname not in ("www.tradingview.com", "tradingview.com"):
         parser.error("[tradingview] url must be on tradingview.com")
+    cookies = None
+    if args.import_cookies:
+        from trade_ideas.tradingview import tv_browser_link
+
+        cookies = tv_browser_link.to_playwright(json.loads(sys.stdin.read() or "[]"))
+        if not any(c["name"] == "sessionid" for c in cookies):
+            print("Error: no TradingView session cookie was given.", file=sys.stderr)
+            return 1
     with ExitStack() as stack:
         if args.log_file:
             log_path = Path(args.log_file)
@@ -427,7 +439,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\n=== run started {time.strftime('%Y-%m-%d %H:%M:%S')} ===")
         path = settings.database_path()
         try:
-            with xs.profile_lock(LOCK_PATH), real_chrome(False if args.login else args.headless) as context:
+            with xs.profile_lock(LOCK_PATH), real_chrome(False if args.login else args.headless or bool(cookies)) as context:
                 page = context.pages[0] if context.pages else context.new_page()
                 if not args.login and args.headless:
                     xs.mask_headless_user_agent(context, page)
@@ -440,13 +452,19 @@ def main(argv: list[str] | None = None) -> int:
                     set_session(path, login_at=medallion.utc_now(), check_ok=1, checked_at=medallion.utc_now())
                     print("Signed in; session saved.")
                     return 0
-                if args.check:
+                if cookies is not None:
+                    context.add_cookies(cookies)
+                if args.check or cookies is not None:
                     ok = True
                     try:
                         _browser_page_loader(page)(feed_url)
                     except LoginRequired:
                         ok = False
-                    set_session(path, checked_at=medallion.utc_now(), check_ok=int(ok))
+                    now = medallion.utc_now()
+                    if cookies is not None and ok:
+                        set_session(path, login_at=now, checked_at=now, check_ok=1)
+                    else:
+                        set_session(path, checked_at=now, check_ok=int(ok))
                     print("Signed in." if ok else "Not signed in.")
                     return 0 if ok else LOGIN_REQUIRED_EXIT
                 with closing(medallion.connect(path)) as db:

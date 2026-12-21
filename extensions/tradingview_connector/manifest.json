@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "Trading Tips: TradingView sign-in",
+  "version": "1.0",
+  "description": "Hands your TradingView sign-in to the Trading Tips app on this PC (127.0.0.1) when you click Sign in to TradingView there. Reads tradingview.com cookies only.",
+  "permissions": ["cookies", "storage"],
+  "host_permissions": ["https://*.tradingview.com/*", "http://127.0.0.1:8766/*"],
+  "background": {"service_worker": "background.js"}
+}
