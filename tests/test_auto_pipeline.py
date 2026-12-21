@@ -10,9 +10,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
-from playwright.sync_api import sync_playwright
 from streamlit.testing.v1 import AppTest
 import streamlit as st
+
+from tests.browser_support import start_browser
 
 from trade_ideas.core import admin_ops
 from trade_ideas.combined import auto_pipeline
@@ -364,8 +365,7 @@ class OpenFeedTests(unittest.TestCase):
 class XLoginBrowserTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls._pw = sync_playwright().start()
-        cls.browser = cls._pw.chromium.launch()
+        cls._pw, cls.browser = start_browser()
 
     @classmethod
     def tearDownClass(cls):

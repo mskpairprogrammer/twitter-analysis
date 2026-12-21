@@ -369,6 +369,80 @@ def score(path: Path, symbols: Iterable[str], *, model: dict[str, Any] | None = 
             .sort_values(["liquid", "style_score"], ascending=False).reset_index(drop=True))
 
 
+class NoFolder(ValueError):
+    """No screenshot folder is set yet (Journal > Real trades > Your screenshots)."""
+
+
+def saved_folder(path: Path) -> Path | None:
+    """The screenshot folder picked in the app (kept in the local database, never in config.toml)."""
+    from trade_ideas.core import local_prefs
+
+    name = local_prefs.get(path, local_prefs.SCREENSHOT_FOLDER)
+    return Path(name) if name else None
+
+
+def due(path: Path, *, hours: float | None = None, now: datetime | None = None) -> bool:
+    """True when there are screenshots not read yet, or the newest model is older than `hours`
+    (``[style] retrain_hours``) or missing. False without a folder."""
+    from trade_ideas.edge import screenshot_study
+
+    folder = saved_folder(path)
+    if folder is None or not folder.is_dir():
+        return False
+    if screenshot_study.pending(path, folder):
+        return True
+    model = latest(path)
+    if not model:
+        return True
+    hours = float(settings.style().get("retrain_hours", 20) if hours is None else hours)
+    trained = datetime.fromisoformat(model["trained_at"])
+    return ((now or datetime.now(timezone.utc)) - trained).total_seconds() >= hours * 3600
+
+
+def refresh(path: Path, *, folder: Path | None = None, limit: int | None = None,
+            log: Callable[[str], None] = lambda _m: None) -> str:
+    """Read new screenshots with the local vision model (at most `limit`), fetch any missing price history, and
+    retrain the style model. Returns a one-line summary. Raises NoFolder without a folder."""
+    from trade_ideas.edge import screenshot_study
+
+    folder = folder or saved_folder(path)
+    if folder is None:
+        raise NoFolder("no screenshot folder set yet (Journal › Real trades › Your screenshots)")
+    if not Path(folder).is_dir():
+        raise ValueError(f"the screenshot folder isn't there any more: {folder}")
+    limit = int(settings.style().get("read_per_refresh", 30)) if limit is None else limit
+    log(f"Reading up to {limit} new screenshots with the local vision model…")
+    counts = screenshot_study.read(path, Path(folder), limit=limit or None, log=log)
+    parts = [f"{counts['ok']} screenshots read" + (f", {counts['failed']} failed" if counts["failed"] else "")
+             + (f", {counts['left']} left for next time" if counts["left"] else "")]
+    log("Fetching price history for the stocks you looked at…")
+    symbols = set(universe(path)) | set(looked_at(path, Path(folder)).symbol)
+    got = download(path, symbols, log=log)
+    if got.get("fetched"):
+        parts.append(f"{got['fetched']} histories downloaded")
+    log("Retraining your style model…")
+    try:
+        result = train(path, folder=Path(folder))
+    except ValueError as error:
+        parts.append(f"not retrained: {error}")
+    else:
+        metrics = result["metrics"]
+        parts.append(f"style model retrained on {result['positives']} ticker-days you looked at "
+                     f"(held-back AUC {metrics['auc']:.2f})" if metrics.get("auc") is not None else
+                     f"style model retrained on {result['positives']} ticker-days you looked at")
+    return "; ".join(parts)
+
+
+def job(path: Path, args: dict[str, Any], log: Callable[[str], None]) -> tuple[str, str]:
+    """Journal's 📸 buttons as a background job (trade_ideas.core.bg_jobs)."""
+    try:
+        return "success", refresh(path, limit=args.get("limit"), log=log).capitalize() + "."
+    except NoFolder as error:
+        return "warning", str(error).capitalize() + "."
+    except Exception as error:  # noqa: BLE001 - shown on the page
+        return "error", f"Couldn't update your style model: {error}"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)

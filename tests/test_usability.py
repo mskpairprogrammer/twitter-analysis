@@ -88,12 +88,13 @@ class RefreshAllTests(unittest.TestCase):
             return run
 
         runners = {"consolidate": step("consolidate", "skip"), "prices": step("prices", "error"),
-                   "history": step("history"), "stocktwits": step("stocktwits"), "brief": step("brief")}
+                   "history": step("history"), "stocktwits": step("stocktwits"), "brief": step("brief"),
+                   "style": step("style", "skip")}
         lines: list[str] = []
         rows = refresh_all.run(Path("x.db"), lines.append, runners=runners)
-        self.assertEqual(ran, ["consolidate", "prices", "history", "stocktwits", "brief"])
-        self.assertEqual([r["status"] for r in rows], ["skipped", "error", "ok", "ok", "ok"])
-        self.assertIn("Step 1 of 5: Consolidating ideas with Gemini…", lines)
+        self.assertEqual(ran, ["consolidate", "prices", "history", "stocktwits", "brief", "style"])
+        self.assertEqual([r["status"] for r in rows], ["skipped", "error", "ok", "ok", "ok", "skipped"])
+        self.assertIn("Step 1 of 6: Consolidating ideas with Gemini…", lines)
         kind, message = refresh_all.summary(rows)
         self.assertEqual(kind, "warning")
         self.assertIn("1 step failed", message)
@@ -217,13 +218,14 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(len(at.exception), 0, at.exception)
         return at
 
-    def test_sixteen_pages_in_four_groups_with_settings_together(self):
+    def test_eighteen_pages_in_four_groups_with_settings_together(self):
         catalog = self.app().session_state["_page_catalog"]
         sections = list(dict.fromkeys(p["section"] for p in catalog))
         self.assertEqual(sections, ["Feeds", "Combined", "Edge", "Settings"])
-        self.assertEqual(len(catalog), 16)
+        self.assertEqual(len(catalog), 18)  # 16, plus TradingView ideas and TradingView connection
         self.assertEqual([p["title"] for p in catalog if p["section"] == "Settings"],
-                         ["X admin", "Stocktwits connection", "Automation", "App usage", "Chat history"])
+                         ["X admin", "Stocktwits connection", "TradingView connection", "Automation", "App usage",
+                          "Chat history"])
         import app
 
         paths = {p["page"] for p in catalog}
@@ -329,13 +331,37 @@ class PlanAndVerdictPageTests(unittest.TestCase):
     def test_market_brief_opens_with_todays_top_setups(self):
         at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60).run()
         self.assertEqual(len(at.exception), 0, at.exception)
-        self.assertIn("🎯 Today's plan", [h.value for h in at.subheader])
+        self.assertIn("📋 Today", [h.value for h in at.subheader])
+        self.assertIn("**🎯 Today's plan**", [m.value for m in at.markdown])
         cards = [m.value for m in at.markdown if m.value.startswith("**#")]
         self.assertEqual(cards[:2], ["**#3 ANT** · long · Waiting", "**#2 CAT** · long · At entry"])
         sizes = [m.value for m in at.markdown if m.value.startswith("Entry **")]
         self.assertTrue(sizes[0].startswith("Entry **100.00** · Stop **95.00**"), sizes)
         self.assertIn("shares**", sizes[0])
         self.assertFalse(any("BEE" in c for c in cards))  # a pass never makes the plan
+        self.assertIn("**✅ Take: Waiting, R:R 2.00, no warnings**", [m.value for m in at.markdown])
+        self.assertTrue(any("Careful: low reward:risk" in m.value for m in at.markdown))
+        shown = " ".join([m.value for m in at.markdown] + [c.value for c in at.caption])
+        self.assertNotIn("Verdict(", shown)
+        self.assertTrue(any("under your 1.5 minimum" in c.value for c in at.caption))  # the reason, in plain words
+
+    def test_a_card_with_no_stop_names_the_atr_stop_its_size_uses(self):
+        import sqlite3
+
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE combined_ranking_items SET stop = '' WHERE ticker = 'CAT'")
+        at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60).run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        cat = next(m.value for m in at.markdown if m.value.startswith("Entry **20.00**"))
+        self.assertIn("Stop **—**", cat)
+        self.assertRegex(cat, r"Size \*\*[\d,]+ shares\*\* \(risked to a 1.5× ATR stop at [\d.]+; the post gives none\)")
+
+    def test_no_stop_and_no_atr_is_unsized_not_zero_shares(self):
+        from trade_ideas.pages.combined import brief_page
+
+        self.assertTrue(brief_page.size_text(None, None, None).startswith("Size: needs an entry and a stop"))
+        self.assertEqual(brief_page.size_text(6, 95.0, "post"), "Size **6 shares**")
+        self.assertIn("the suggested stop at 110.00", brief_page.size_text(6, 110.0, "suggested"))
 
     def test_empty_plan_points_to_refresh_all(self):
         os.environ["DB_PATH"] = str(Path(self.dir.name) / "empty.db")

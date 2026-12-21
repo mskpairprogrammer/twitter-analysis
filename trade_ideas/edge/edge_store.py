@@ -9,14 +9,18 @@ from typing import Any
 import pandas as pd
 
 from trade_ideas.core import medallion
+from trade_ideas.core import settings
 from trade_ideas.edge import setups
 
 TIERS = ("tier1", "normal", "muted")
 TIER_LABELS = {"tier1": "⭐ Tier 1", "normal": "Normal", "muted": "🔇 Muted"}
 JOURNAL_COLUMNS = [
     "id", "created_at", "source", "author", "ticker", "side", "entry", "target", "stop",
-    "url", "thesis", "status", "notes", "closed_at", "exit_price", "shares",
+    "url", "thesis", "status", "notes", "closed_at", "exit_price", "shares", "initial_stop", "levels_set_at",
 ]
+# Notes that mark how an entry got into the journal (risk.log_decision and idea_tracker.auto_journal write them).
+TAKEN_WAITING = "taken (waiting for entry)"
+AUTO = "auto:"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS author_prefs (
@@ -59,9 +63,16 @@ def ensure_schema(database) -> None:
         database.executescript(_SCHEMA)
         database.commit()
     # Journals made before shares were saved get the column (empty: sized from the stop until set).
-    if "shares" not in {row[1] for row in database.execute("PRAGMA table_info(trade_journal)")}:
+    columns = {row[1] for row in database.execute("PRAGMA table_info(trade_journal)")}
+    if "shares" not in columns:
         database.execute("ALTER TABLE trade_journal ADD COLUMN shares INTEGER")
         database.commit()
+    # A moved stop or target: the first stop (R is measured against it) and when the levels last changed (the
+    # replay uses the old levels before that day and the new ones from it).
+    for column, kind in (("initial_stop", "REAL"), ("levels_set_at", "TEXT")):
+        if column not in columns:
+            database.execute(f"ALTER TABLE trade_journal ADD COLUMN {column} {kind}")
+            database.commit()
 
 
 # ------------------------------------------------------------------ author tiers
@@ -144,8 +155,14 @@ def add_trade(
             if duplicate:
                 if status == "open" and duplicate[1] == "watching":
                     # Taking an idea that was only being watched (an auto-journaled pick, say) opens it.
-                    db.execute("UPDATE trade_journal SET status='open', shares=COALESCE(?, shares) WHERE id=?",
-                               (shares, duplicate[0]))
+                    db.execute("UPDATE trade_journal SET status='open', shares=COALESCE(?, shares), "
+                               "notes=COALESCE(?, notes) WHERE id=?", (shares, notes, duplicate[0]))
+                    db.commit()
+                elif status == "watching" and duplicate[1] == "watching" and notes:
+                    # Taking a watched pick before price reaches its entry: it's yours now (not an auto pick that
+                    # settles by itself), waiting for its fill.
+                    db.execute("UPDATE trade_journal SET shares=COALESCE(?, shares), notes=? WHERE id=?",
+                               (shares, notes, duplicate[0]))
                     db.commit()
                 return int(duplicate[0])
         cursor = db.execute(
@@ -159,9 +176,27 @@ def add_trade(
 
 
 def update_trade(path: Path, trade_id: int, *, status: str | None = None, notes: str | None = None,
-                 exit_price: float | None = None, shares: int | None = None) -> None:
+                 exit_price: float | None = None, shares: int | None = None, stop: float | None = None,
+                 target: float | None = None, now: str | None = None) -> None:
+    """Change a journal entry. A new `stop` or `target` (a trailed stop, say) counts from today: the replay keeps
+    the old levels before today, and R stays measured against the first stop."""
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
+        if stop is not None or target is not None:
+            row = db.execute("SELECT side, entry, stop, target FROM trade_journal WHERE id=?", (trade_id,)).fetchone()
+            if row is None:
+                raise ValueError("no such journal entry")
+            side, entry, old_stop, old_target = row
+            sign = 1 if side == "long" else -1
+            new_stop = old_stop if stop is None else float(stop)
+            new_target = old_target if target is None else float(target)
+            if new_target is not None and (new_target - entry) * sign <= 0:
+                raise ValueError("target must be beyond entry in the trade direction")
+            if new_stop is not None and new_target is not None and (new_target - new_stop) * sign <= 0:
+                raise ValueError("stop must be on the losing side of the target")
+            if new_stop != old_stop or new_target != old_target:
+                db.execute("UPDATE trade_journal SET initial_stop=COALESCE(initial_stop, stop), stop=?, target=?, "
+                           "levels_set_at=? WHERE id=?", (new_stop, new_target, now or medallion.utc_now(), trade_id))
         if status is not None:
             if status not in ("watching", "open", "closed"):
                 raise ValueError("invalid status")
@@ -216,16 +251,12 @@ def evaluate_journal(entries: pd.DataFrame, bars: pd.DataFrame, quotes: dict[str
             outcome, exit_px = "Closed", float(entry.exit_price)
         else:
             outcome, exit_px = "No data", None
-            result = setups.replay_plan(
-                group, entry.side, entry.entry,
-                None if pd.isna(entry.target) else float(entry.target),
-                None if pd.isna(entry.stop) else float(entry.stop),
-                setups.replay_start(entry.created_at),
-            )
+            result = replay_entry(group, entry)
             outcome, exit_px = result.outcome, result.exit_px
         mark = exit_px if exit_px is not None else (price if outcome == "Open" else None)
         pnl = (mark / entry.entry - 1) * sign * 100 if mark else None
-        risk_pct = (entry.entry - entry.stop) * sign / entry.entry * 100 if pd.notna(entry.stop) else None
+        first_stop = _first_stop(entry)
+        risk_pct = (entry.entry - first_stop) * sign / entry.entry * 100 if first_stop is not None else None
         r_mult = pnl / risk_pct if pnl is not None and risk_pct else None
         setup = setups.evaluate(entry.side, entry.entry, entry.target, entry.stop, price)
         alert = None
@@ -245,9 +276,102 @@ def evaluate_journal(entries: pd.DataFrame, bars: pd.DataFrame, quotes: dict[str
                 "r_multiple": None if r_mult is None else round(r_mult, 2),
                 "alert": alert,
                 "earnings": note,
+                "exit_px": exit_px,
             }
         )
     return pd.concat([entries.reset_index(drop=True), pd.DataFrame(rows)], axis=1)
+
+
+def _num(value) -> float | None:
+    return None if value is None or pd.isna(value) else float(value)
+
+
+def _first_stop(entry: Any) -> float | None:
+    """The stop R is measured against: the first one, when the stop was moved since."""
+    first = _num(getattr(entry, "initial_stop", None))
+    return first if first is not None else _num(entry.stop)
+
+
+def replay_entry(bars: pd.DataFrame | None, entry: Any, *, fill_within: int | None = None,
+                 hold_for: int | None = None) -> setups.PlanResult:
+    """Replay a journal entry. Levels moved on a later day (``levels_set_at``) apply from that day: before it the
+    first stop and the old target count, so a stop trailed up today never "hits" on a dip from last week."""
+    target, stop = _num(entry.target), _num(entry.stop)
+    start = setups.replay_start(entry.created_at)
+    moved = getattr(entry, "levels_set_at", None)
+    if not moved or pd.isna(moved) or bars is None or bars.empty:
+        return setups.replay_plan(bars, entry.side, entry.entry, target, stop, start,
+                                  fill_within=fill_within, hold_for=hold_for)
+    switch = max(start, setups.replay_start(moved))
+    before = bars[bars["bar_date"] < switch]
+    # The old target isn't saved; before the move only the first stop can end the trade (a target hit before the
+    # move would have been closed, not moved).
+    first = setups.replay_plan(before, entry.side, entry.entry, None, _first_stop(entry), start,
+                               fill_within=fill_within)
+    if first.outcome in ("Stopped out", "Target hit"):
+        return first
+    after = bars[bars["bar_date"] >= switch].sort_values("bar_date")
+    if first.fill_date is None:  # not filled before the move: replay the new plan from the move on
+        return setups.replay_plan(after, entry.side, entry.entry, target, stop, switch,
+                                  fill_within=fill_within, hold_for=hold_for)
+    sign = 1 if entry.side == "long" else -1
+    held, last_date = first.bars_held or 0, first.last_date
+    for bar in after.itertuples(index=False):
+        if pd.isna(bar.low) or pd.isna(bar.high):
+            continue
+        held += 1
+        day = str(bar.bar_date)
+        if stop is not None and (bar.low <= stop if sign > 0 else bar.high >= stop):
+            return setups.PlanResult("Stopped out", setups.stop_exit(sign, stop, getattr(bar, "open", None), True),
+                                     first.fill_date, held, day)
+        if target is not None and (bar.high >= target if sign > 0 else bar.low <= target):
+            return setups.PlanResult("Target hit", target, first.fill_date, held, day)
+        last_date = day
+        if hold_for is not None and held >= hold_for:
+            return setups.PlanResult("Timed out", float(bar.close), first.fill_date, held, day)
+    return setups.PlanResult("Open", None, first.fill_date, held, last_date)
+
+
+def settle(path: Path, bars: pd.DataFrame, quotes: dict[str, dict[str, Any]], calendar: Any = None,
+           today: str | None = None, *, fill_within: int | None = None, hold_for: int | None = None,
+           ) -> tuple[pd.DataFrame, list[str]]:
+    """Bring the journal up to date with prices, then evaluate it. Returns (evaluated journal, what changed).
+
+    * A setup you took before price reached its entry (status watching, notes start "taken (waiting…") turns
+      **open** once a bar fills the entry, so it counts as money at risk only from then on.
+    * An auto-journaled pick (notes start "auto:", still watching) **closes by itself** when its plan ends the way
+      the scorecards replay plans: target or stop hit, timed out after `[edge] plan_hold_bars`, or never filled
+      within `plan_fill_bars`. Those are the app's paper picks, not your trades, so they shouldn't wait for you.
+    Trades you opened yourself never change here."""
+    cfg = settings.edge()
+    fill_within = int(cfg["plan_fill_bars"]) if fill_within is None else fill_within
+    hold_for = int(cfg["plan_hold_bars"]) if hold_for is None else hold_for
+    entries = journal(path)
+    by_symbol = {s: g.sort_values("bar_date") for s, g in bars.groupby("symbol")} if not bars.empty else {}
+    changes: list[str] = []
+    for entry in entries.itertuples(index=False):
+        if entry.status != "watching":
+            continue
+        notes = str(entry.notes or "")
+        group = by_symbol.get(entry.ticker)
+        if group is None or group.empty:
+            continue
+        if notes.startswith(TAKEN_WAITING):
+            result = replay_entry(group, entry)
+            if result.fill_date:
+                update_trade(path, int(entry.id), status="open")
+                changes.append(f"{entry.ticker} {entry.side} filled at {entry.entry:g} on {result.fill_date}: now open")
+        elif notes.startswith(AUTO):
+            result = replay_entry(group, entry, fill_within=fill_within, hold_for=hold_for)
+            since = group[group["bar_date"] >= setups.replay_start(entry.created_at)]
+            expired = result.outcome == "Not triggered" and len(since) >= fill_within
+            if result.outcome in ("Target hit", "Stopped out", "Timed out") or expired:
+                why = "never reached its entry" if expired else result.outcome.lower()
+                update_trade(path, int(entry.id), status="closed", exit_price=result.exit_px,
+                             notes=f"{notes} · closed by itself: {why}")
+                changes.append(f"{entry.ticker} {entry.side} (auto pick) closed: {why}")
+    fresh = journal(path) if changes else entries
+    return evaluate_journal(fresh, bars, quotes, calendar, today), changes
 
 
 def _journal_earnings(entry: Any, outcome: str, result: Any, calendar: Any, today: str | None) -> str | None:

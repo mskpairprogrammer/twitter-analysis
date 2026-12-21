@@ -20,6 +20,8 @@ from trade_ideas.edge import odds
 from trade_ideas.edge import option_ideas
 from trade_ideas.edge import regime
 from trade_ideas.core import market_data
+from trade_ideas.core import morningstar
+from trade_ideas.core import tradingview
 from trade_ideas.edge import risk
 from trade_ideas.edge import safety
 from trade_ideas.core import settings
@@ -83,6 +85,7 @@ def main() -> None:
         st.rerun()
     _common.show_refresh_result("setups")
     _regime(path)
+    _morningstar_loader(path)
 
     exposure = exposure_summary(path)
     _show_exposure(exposure)
@@ -121,12 +124,33 @@ def main() -> None:
         f"Only my style (≥ {min_style})", value=False, key="setups_only_style",
         help="Ideas whose stock looks like the ones you take screenshots of (your style model; [style] min_score).",
     )
-    each_warning = right.checkbox(
+    min_stars = int(settings.morningstar()["min_rating"])
+    only_stars = right.checkbox(
+        f"Only Morningstar ≥ {min_stars}★", value=False, key="setups_only_stars",
+        help="Ideas whose stock has at least this Morningstar rating in your latest Schwab screener export "
+             "([morningstar] min_rating). Load the export under ⭐ Morningstar ratings above.",
+    )
+    hide_decided = left.checkbox(
+        "Hide setups I already took or passed", value=True, key="setups_hide_decided",
+        help=f"Setups you decided on in the last {int(CFG.get('decided_days', 3))} days ([edge] decided_days). "
+             "Untick to see them again, marked in the decided column.",
+    )
+    all_columns = left.checkbox(
+        "Show all columns", value=False, key="setups_all_columns",
+        help="The table starts with the columns you need to decide. Tick this for the odds, fractal, options and "
+             "plan-detail columns too.",
+    )
+    each_warning = left.checkbox(
         "Show each warning as a column", value=False, key="setups_each_warning",
         help="The verdict folds the safety, short-risk, catalyst and moves-with warnings into one line (listed under "
              "why). Tick this to see each one in its own column too.",
     )
     view = frame[frame["state"].isin(chosen)]
+    decided_count = int(frame["decided"].astype(bool).sum())
+    if hide_decided:
+        view = view[~view["decided"].astype(bool)]
+    if only_stars:
+        view = view[view["ms_rating"].fillna(0) >= min_stars]
     if only_rr:
         view = view[view["rr"].fillna(0) >= float(CFG["min_rr"])]
     if hide_flagged:
@@ -141,14 +165,9 @@ def main() -> None:
                           for c in (verdict.TAKE, verdict.CAREFUL, verdict.PASS)))
 
     warnings = ["safety_flags", "short_risk", "catalysts", "moves_with"] if each_warning else []
-    shown = view[
-        ["rank", "verdict", "why", "source", "ticker", "direction", "style", "state", "evidence", *warnings,
-         "price", "your_levels", "entry",
-         "target", "stop", "rr", "target_first", "exp_r", "shares", "lookalikes", "measured_move", "mm_first",
-         "ipo_path", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
-         "iv_rv", "iv_rank", "option_idea", "max_pain", "short_interest", "style_like", "flags", "score", "author", "url"]
-    ]
-    st.caption(f"Showing {len(shown)} of {len(frame)}.")
+    shown = view[table_columns(all_columns, warnings, decided=not hide_decided)]
+    st.caption(f"Showing {len(shown)} of {len(frame)}."
+               + (f" {decided_count} you already took or passed are hidden." if hide_decided and decided_count else ""))
     st.dataframe(
         _common.with_author_links(shown),
         hide_index=True,
@@ -221,6 +240,15 @@ def main() -> None:
                 "size", help=f"Shares risking {RISK['risk_per_trade_pct']:g}% of ${RISK['account_size']:,.0f} to the stop "
                              f"(or {RISK['atr_stop_multiple']:g} ATR when the post has none). Set in [risk]."),
             "flags": st.column_config.TextColumn("plan notes"),
+            "decided": st.column_config.TextColumn("decided", help="Your take or pass on this ticker and side, and when."),
+            "chart": st.column_config.LinkColumn("chart", display_text="📈 TradingView",
+                                                 help="Opens the ticker's chart in your TradingView account."),
+            "tradingview": st.column_config.TextColumn(
+                "TradingView", help="Technical and analyst ratings from your latest TradingView screener export. "
+                                    "Blank: not in the export."),
+            "morningstar": st.column_config.TextColumn(
+                "Morningstar", help="Star rating (and moat and fair value, when the export has them) from your latest "
+                                    "Schwab screener export. Blank: not in the export."),
             "short_risk": st.column_config.TextColumn(
                 "short risk", help="A short against a strong uptrend (above rising 20/50-day averages, near its recent "
                                    "high after a climb, or a new listing near its day-1 high), or a short with no stop. "
@@ -309,13 +337,16 @@ def main() -> None:
             risk.log_decision(
                 path, decision=decision, ticker=row["symbol"], side=parsed.side, entry=parsed.entry_px,
                 target=parsed.target_px, stop=parsed.stop_px, shares=size.shares, checks=checks, reason=reason,
-                source=row["source"], author=row["author"], url=row["url"],
+                source=row["source"], author=row["author"], url=row["url"], state=row["state"],
             )
         except ValueError as error:
             st.error(str(error))
         else:
             st.success(
-                f"Took {row['symbol']} {parsed.side} @ {parsed.entry_px:g} ({size.shares} shares) — it's in the Journal."
+                (f"Took {row['symbol']} {parsed.side} @ {parsed.entry_px:g} ({size.shares} shares). It's in the Journal as "
+                 "watching until price fills the entry, then it turns open by itself."
+                 if row["state"] == "Waiting" else
+                 f"Took {row['symbol']} {parsed.side} @ {parsed.entry_px:g} ({size.shares} shares) — it's in the Journal.")
                 if decision == "take" else f"Logged a pass on {row['symbol']}. The Journal will show if passing was right."
             )
 
@@ -351,13 +382,21 @@ def build(path, ideas: pd.DataFrame, *, exposure: dict | None = None, fractals: 
     exposure = exposure if exposure is not None else exposure_summary(path)
     open_risk = float(exposure["risk_dollars"]) if exposure else 0.0  # new sizes fit under the portfolio cap
     shorts = _short_checks(frame, bars, open_risk)
-    sizes = []
+    sizes, size_stops, size_sources = [], [], []
     for row, short in zip(frame.itertuples(index=False), shorts):
         plan = setups.evaluate(row.direction, row.entry, row.target, row.stop, None)
         stop, label = _sizing_stop(plan.stop_px, short)
-        sizes.append(risk.position_size(plan.side, plan.entry_px, stop, row.atr_pct, open_risk=open_risk,
-                                        stop_label=label).shares if plan.side and plan.entry_px else None)
+        size = (risk.position_size(plan.side, plan.entry_px, stop, row.atr_pct, open_risk=open_risk, stop_label=label)
+                if plan.side and plan.entry_px else None)
+        # No stop and no ATR sizes nothing: blank, not 0 shares (0 means the portfolio risk cap is used up).
+        unsized = size is None or size.stop_source == "none"
+        sizes.append(None if unsized else size.shares)
+        size_stops.append(None if unsized else size.stop_used)
+        size_sources.append(None if unsized else ("suggested" if size.stop_source == "post" and label == "suggested"
+                                                  else size.stop_source))
     frame["shares"] = sizes
+    frame["size_stop"] = size_stops       # the stop the size risks to: the post's, a suggested one, or an ATR stop
+    frame["size_stop_source"] = size_sources
     frame["short_risk"] = [c.note if c is not None and c.warn else "" for c in shorts]
     past = _odds_history(str(path), _common.bars_version(path))
     chances = [odds.estimate(past, setups.evaluate(r.direction, r.entry, r.target, r.stop, None).side,
@@ -371,6 +410,13 @@ def build(path, ideas: pd.DataFrame, *, exposure: dict | None = None, fractals: 
     frame["catalysts"] = [catalysts.note(upcoming.get(s or "")) for s in frame["symbol"]]
     frame["moves_with"] = _moves_with(path, frame)
     frame["style"], frame["style_like"] = _style_columns(path, frame, bars)
+    frame["decided"] = decided_column(path, frame)
+    rated = _ratings(path)
+    frame["ms_rating"] = [(rated.get(s or "") or {}).get("rating") for s in frame["symbol"]]
+    frame["morningstar"] = [morningstar.label(rated.get(s or ""), None if pd.isna(p) else float(p))
+                            for s, p in zip(frame["symbol"], frame["price"])]
+    frame["tradingview"] = [morningstar.tv_label(rated.get(s or "")) for s in frame["symbol"]]
+    frame["chart"] = [tradingview.chart_url(s) for s in frame["symbol"]]
     frame["option_idea"], frame["max_pain"] = _option_columns(path, frame)
     frame["your_levels"] = _level_column(path, frame, bars)
     frame["short_interest"] = _short_interest_column(path, frame)
@@ -387,6 +433,82 @@ def build(path, ideas: pd.DataFrame, *, exposure: dict | None = None, fractals: 
     frame["_verdict"] = judged
     return {"frame": frame, "bars": bars, "quotes": quotes, "past": past, "detail": detail, "open_risk": open_risk,
             "notes": notes}
+
+
+COMPACT = ["rank", "verdict", "why", "ticker", "chart", "direction", "style", "morningstar", "tradingview", "state",
+           "price", "your_levels", "entry", "stop", "target", "rr", "exp_r", "shares", "url"]
+FULL = ["rank", "verdict", "why", "source", "ticker", "chart", "direction", "style", "morningstar", "tradingview",
+        "state", "evidence",
+        "price", "your_levels", "entry", "target", "stop", "rr", "target_first", "exp_r", "shares", "lookalikes",
+        "measured_move", "mm_first", "ipo_path", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
+        "iv_rv", "iv_rank", "option_idea", "max_pain", "short_interest", "style_like", "flags", "score", "author", "url"]
+
+
+def table_columns(full: bool, warnings: list[str], *, decided: bool = False) -> list[str]:
+    """The Setups table's columns: the ones needed to decide, or all of them; warnings go after the state."""
+    columns = list(FULL if full else COMPACT)
+    at = columns.index("state") + 1
+    columns[at:at] = warnings
+    if decided:
+        columns.insert(columns.index("verdict") + 1, "decided")
+    return columns
+
+
+def decided_column(path, frame: pd.DataFrame) -> list[str]:
+    """"✅ took Dec 20" / "⛔ passed Dec 20" per idea you decided on lately (same ticker and side), else ""."""
+    try:
+        recent = risk.decided(path)
+    except Exception:  # noqa: BLE001 - a marker must never break the page
+        return [""] * len(frame)
+    if not recent:
+        return [""] * len(frame)
+    sides = [setups.evaluate(r.direction, r.entry, r.target, r.stop, None).side for r in frame.itertuples(index=False)]
+    return [recent.get((s or "", side or ""), "") for s, side in zip(frame["symbol"], sides)]
+
+
+def _ratings(path) -> dict:
+    try:
+        morningstar.refresh_if_changed(path)  # a new export at the remembered path is read again
+        return morningstar.ratings(path)
+    except Exception:  # noqa: BLE001 - ratings are extra: they must never break the page
+        return {}
+
+
+def _morningstar_loader(path) -> None:
+    """⭐ Morningstar ratings: load a Schwab screener export (upload, or a file path that's re-read when it changes)."""
+    from trade_ideas.core import local_prefs
+
+    rated = _ratings(path)
+    remembered = local_prefs.get(path, local_prefs.MORNINGSTAR_CSV)
+    newest = max((v["imported_at"] for v in rated.values()), default="")
+    title = (f"⭐ Screener ratings ({len(rated)} tickers, last read {newest[:10]})" if rated
+             else "⭐ Screener ratings (load a Schwab or TradingView export)")
+    with st.expander(title):
+        st.caption("Schwab: in the stock screener, add the Morningstar rating column (moat and fair value too, if you "
+                   "like) and export to CSV. TradingView: in the stock screener, show the Technical Rating and "
+                   "Analyst Rating columns and export. Upload a file here, or give its path so the page re-reads it "
+                   "whenever you export again. Nothing is sent anywhere; the path is kept in the local database.")
+        upload = st.file_uploader("Screener export (CSV)", type=["csv"], key="setups_ms_upload")
+        if upload is not None and st.button("Read this file", key="setups_ms_read"):
+            try:
+                count = morningstar.save(path, morningstar.parse(upload.getvalue().decode("utf-8-sig", "replace")),
+                                         source=upload.name)
+            except ValueError as error:
+                st.error(str(error))
+            else:
+                st.success(f"Read {count} tickers from {upload.name}.")
+                st.rerun()
+        where = st.text_input("Or file paths to re-read when they change (separate several with ;)", value=remembered,
+                              key="setups_ms_path", placeholder=r"C:\Users\you\Downloads\screener.csv")
+        if st.button("Save and read", key="setups_ms_save"):
+            try:
+                count = morningstar.remember(path, where)
+            except (OSError, ValueError) as error:
+                st.error(f"Couldn't read that file: {error}")
+            else:
+                st.success(f"Read {count} rows. The page reads each file again whenever it changes."
+                           if where.strip() else "Forgot the saved paths.")
+                st.rerun()
 
 
 def _style_columns(path, frame: pd.DataFrame, bars: pd.DataFrame) -> tuple[list, list]:
@@ -469,6 +591,7 @@ def top_setups(path, n: int = 3) -> tuple[pd.DataFrame, str | None]:
     if ideas.empty:
         return pd.DataFrame(), "The latest consolidation has no ideas."
     frame = build(path, ideas, fractals=False)["frame"]
+    frame = frame[~frame["decided"].astype(bool)]  # taken or passed already: today's plan moves on to the next
     best = verdict.top(frame, list(frame["_verdict"]), n)
     if best.empty:
         return best, "None of the latest ideas is actionable right now (all extended, invalidated or passed)."
@@ -488,6 +611,7 @@ def style_matches(path) -> pd.DataFrame:
     calls = [v.call for v in frame["_verdict"]]
     keep = (frame["style"].fillna(-1) >= int(settings.style()["min_score"])) & frame["state"].isin(verdict.ACTIONABLE)
     keep &= pd.Series([c in (verdict.TAKE, verdict.CAREFUL) for c in calls], index=frame.index)
+    keep &= ~frame["decided"].astype(bool)  # you already took or passed it
     return frame[keep].sort_values("style", ascending=False).drop_duplicates("symbol")
 
 

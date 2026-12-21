@@ -15,6 +15,9 @@ Confluence alerts: a market where X, Stocktwits and YouTube all lean the same wa
 `confluence_days` (the Confluence page's "All 3 sources agree"). Each repeats only if the direction flips
 or `confluence_days` have passed.
 
+Trade alerts: one of your journal trades reached its entry, hit its stop or target, has earnings coming while you
+hold it, or is a short running into strength (``journal_watch``). Each trade alerts once per kind.
+
 Delivery: a Windows toast on this PC (no data leaves it), plus optional email (SMTP settings in .env)
 and optional phone push via ntfy.sh (ALERT_NTFY_TOPIC in .env), which do send the alert text out.
 """
@@ -60,6 +63,14 @@ CREATE TABLE IF NOT EXISTS style_alerts (
     at        TEXT NOT NULL,
     PRIMARY KEY (ticker, direction, day)
 );
+CREATE TABLE IF NOT EXISTS trade_alerts (
+    trade_id  INTEGER NOT NULL,
+    kind      TEXT NOT NULL,
+    message   TEXT NOT NULL,
+    channels  TEXT,
+    at        TEXT NOT NULL,
+    PRIMARY KEY (trade_id, kind)
+);
 CREATE TABLE IF NOT EXISTS idea_alerts (
     source     TEXT NOT NULL,
     message_id TEXT NOT NULL,
@@ -75,7 +86,7 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 def ensure_schema(database) -> None:
     if database.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
-                        "AND name IN ('idea_alerts','confluence_alerts','style_alerts')").fetchone()[0] == 3:
+                        "AND name IN ('idea_alerts','confluence_alerts','style_alerts','trade_alerts')").fetchone()[0] == 4:
         return
     database.executescript(_SCHEMA)
     database.commit()
@@ -368,6 +379,47 @@ def send_style(path: Path, *, channels: dict[str, Callable[[str, str], bool]] | 
                         for r, m in zip(fresh, messages)])
         db.commit()
     return messages
+
+
+def send_trades(path: Path, *, channels: dict[str, Callable[[str, str], bool]] | None = None,
+                watch: Callable[[Path], Any] | None = None) -> list[str]:
+    """Alert on what needs you on your journal trades (entry reached, stop or target hit, earnings while held, a
+    short into strength), once per trade and kind. Auto-journaled picks you never took don't alert."""
+    if not (settings.alerts()["enabled"] and settings.alerts().get("trades", True)):
+        return []
+    if watch is None:
+        from trade_ideas.edge import journal_watch
+
+        watch = journal_watch.check
+    items = watch(path).items
+    if not items:
+        return []
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        done = {(r[0], r[1]) for r in db.execute("SELECT trade_id, kind FROM trade_alerts")}
+    fresh = [i for i in items if (i.trade_id, i.kind) not in done]
+    if not fresh:
+        return []
+    if channels is None:
+        channels = delivery_channels()
+    from trade_ideas.edge import journal_watch
+
+    messages = [journal_watch.message(i) for i in fresh]
+    title = "Your trades: " + ", ".join(f"{i.ticker} {TRADE_WORDS.get(i.kind, i.kind)}" for i in fresh)
+    body = "\n".join(messages) + "\n\nOpen Journal > Paper trades to close or update them."
+    delivered = [name for name, deliver in channels.items() if _deliver(deliver, title[:120], body)]
+    if not delivered:
+        return []  # nothing went out: the next run tries again
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        db.executemany("INSERT OR IGNORE INTO trade_alerts (trade_id, kind, message, channels, at) VALUES (?,?,?,?,?)",
+                       [(i.trade_id, i.kind, m, ",".join(delivered), medallion.utc_now()) for i, m in zip(fresh, messages)])
+        db.commit()
+    return messages
+
+
+TRADE_WORDS = {"stop": "stop hit", "target": "target hit", "entry": "at entry", "earnings": "earnings ahead",
+               "short": "short into strength"}
 
 
 def recent(path: Path, limit: int = 50) -> pd.DataFrame:

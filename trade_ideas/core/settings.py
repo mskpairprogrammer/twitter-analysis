@@ -18,6 +18,9 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parents[2]  # project folder (trade_ideas/core/settings.py)
 load_dotenv(ROOT / ".env")  # does not override variables that are already set
 
+if not __package__ and str(ROOT) not in sys.path:  # run as a file (scripts\schedule_*.ps1): make the package importable
+    sys.path.insert(0, str(ROOT))
+
 from trade_ideas.core import env_crypto  # noqa: E402
 
 env_crypto.decrypt_environ()  # .env values stored as dpapi:... (python -m trade_ideas.core.env_crypto) become plain here
@@ -319,6 +322,7 @@ def edge() -> dict[str, Any]:
         "iv_rv_low": 0.9,
         "iv_rv_high": 1.3,
         "auto_journal_top": 3,
+        "decided_days": 3,
         "momentum_days": 20,
         "momentum_strong_pct": 5.0,
         "stock_vol_low_pct": 2.0,
@@ -375,6 +379,7 @@ ALERT_DEFAULTS: dict[str, Any] = {
     "taste_min": 0,
     "confluence": True,
     "confluence_days": 3,
+    "trades": True,  # alert when a journal trade reaches its entry, stop or target, or has earnings coming
 }
 
 STYLE_DEFAULTS: dict[str, Any] = {
@@ -382,9 +387,15 @@ STYLE_DEFAULTS: dict[str, Any] = {
     "min_score": 70,     # "matches your style" from this score (0-100) up
     "alert": True,       # email/pop-up when an actionable setup matches your style
     "similar": 3,        # past ticker-days shown as evidence for a match
+    "read_per_refresh": 30,   # new screenshots read per Refresh all / pipeline run (about 10 s each, local model)
+    "retrain_hours": 20,      # the pipeline retrains the style model at most this often
     "core_symbols": 5,   # your most-screenshotted stocks join the daily options / gamma snapshot
     "alert_from": "09:00",   # style alerts only in this New York time window (pre-open and the first hour)
     "alert_until": "10:30",
+}
+
+MORNINGSTAR_DEFAULTS: dict[str, Any] = {
+    "min_rating": 4,    # Setups' "Only Morningstar ≥ N★" filter
 }
 
 TASTE_DEFAULTS: dict[str, Any] = {
@@ -479,6 +490,11 @@ def health() -> dict[str, Any]:
 def style() -> dict[str, Any]:
     """Your trading style model (trade_ideas/edge/style_model.py) on Setups and in alerts."""
     return _with_defaults("style", STYLE_DEFAULTS)
+
+
+def morningstar() -> dict[str, Any]:
+    """Morningstar ratings read from a Schwab screener export, shown on Setups."""
+    return _with_defaults("morningstar", MORNINGSTAR_DEFAULTS)
 
 
 def alerts() -> dict[str, Any]:

@@ -1,6 +1,6 @@
 import unittest
 
-from playwright.sync_api import sync_playwright
+from tests.browser_support import start_browser
 
 from trade_ideas.stocktwits import stocktwits_browser as sb
 
@@ -10,8 +10,7 @@ class StepTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls._pw = sync_playwright().start()
-        cls.browser = cls._pw.chromium.launch()
+        cls._pw, cls.browser = start_browser()
 
     @classmethod
     def tearDownClass(cls):

@@ -67,8 +67,8 @@ LOG_PATH = PROJECT_DIR / "logs" / "pipeline.log"
 STATUS_PATH = PROJECT_DIR / "logs" / "pipeline_status.json"
 LOCK_PATH = PROJECT_DIR / "logs" / "pipeline.lock"
 SCRAPE_LOG = PROJECT_DIR / "logs" / "scrape.log"
-STEPS = ("ollama", "x_scrape", "tradingview", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini", "likes",
-         "taste_rerank", "youtube", "yt_rerank", "schwab", "brief", "digest",
+STEPS = ("ollama", "x_scrape", "tradingview", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini",
+         "likes", "taste_rerank", "youtube", "yt_rerank", "schwab", "brief", "digest", "style",
          "alerts")
 STEP_LABELS = {
     "ollama": "Ollama",
@@ -87,6 +87,7 @@ STEP_LABELS = {
     "schwab": "Schwab gamma + trade import",
     "brief": "Market brief",
     "digest": "Feed summary",
+    "style": "Screenshots + style model",
     "alerts": "Alerts",
 }
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -696,6 +697,19 @@ def run_digest(path: Path, *, now: datetime | None = None, make: Callable[..., d
     return (f"{posts} posts, {len(groups)} groups: " + ", ".join("/".join(g["tickers"]) for g in groups))[:300]
 
 
+def run_style(path: Path) -> str:
+    """New screenshots read and the style model retrained (before the alerts, so style alerts use it)."""
+    from trade_ideas.edge import style_model
+
+    if not settings.style()["enabled"]:
+        raise Skipped("the style model is off ([style] enabled)")
+    if style_model.saved_folder(path) is None:
+        raise Skipped("no screenshot folder set (Journal > Real trades > Your screenshots)")
+    if not style_model.due(path):
+        raise Skipped("no new screenshots, and the model is recent")
+    return style_model.refresh(path)
+
+
 def run_alerts(path: Path) -> str:
     if not settings.alerts()["enabled"]:
         raise Skipped("alerts are turned off ([alerts] enabled)")
@@ -706,6 +720,12 @@ def run_alerts(path: Path) -> str:
     except Exception as error:  # noqa: BLE001 - confluence alerts are extra: they must not fail the idea alerts
         return note + f", confluence alerts failed ({type(error).__name__}: {error})"[:200]
     note += f", {len(agreed)} confluence alert{'s' if len(agreed) != 1 else ''}: {agreed[0]}" if agreed else ""
+    try:
+        trades = alerts.send_trades(path)
+    except Exception as error:  # noqa: BLE001 - trade alerts are extra: they must not fail the others
+        note += f", trade alerts failed ({type(error).__name__}: {error})"[:200]
+    else:
+        note += f", {len(trades)} trade alert{'s' if len(trades) != 1 else ''}: {trades[0]}" if trades else ""
     try:
         styled = alerts.send_style(path)
     except Exception as error:  # noqa: BLE001 - style alerts are extra: they must not fail the others
@@ -803,6 +823,7 @@ def run_pipeline(
     attempt("schwab", lambda: run_schwab(path))
     attempt("brief", lambda: run_brief(path))
     attempt("digest", lambda: run_digest(path))
+    attempt("style", lambda: run_style(path))
     attempt("alerts", lambda: run_alerts(path))
 
     result["finished_at"] = medallion.utc_now()
