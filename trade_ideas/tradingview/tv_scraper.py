@@ -56,6 +56,10 @@ CREATE TABLE IF NOT EXISTS tv_ideas (
     scraped_at    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS tv_ideas_published ON tv_ideas (published_at);
+CREATE TABLE IF NOT EXISTS tv_session (
+    key    TEXT PRIMARY KEY,               -- login_at / checked_at / check_ok
+    value  TEXT
+);
 CREATE TABLE IF NOT EXISTS tv_runs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at   TEXT NOT NULL,
@@ -320,6 +324,32 @@ def _finish_run(db, run_id: int, stats: RunStats, status: str, error: str | None
     db.commit()
 
 
+def set_session(path: Path, **values: Any) -> None:
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        db.executemany("INSERT OR REPLACE INTO tv_session (key, value) VALUES (?, ?)",
+                       [(k, None if v is None else str(v)) for k, v in values.items()])
+        db.commit()
+
+
+def session(path: Path) -> dict[str, Any]:
+    """What the app knows about the sign-in: `profile` (a saved browser profile exists), `login_at`,
+    `checked_at` and `check_ok` (the last --check), `signed_in` (a profile and a sign-in or passing check on
+    record) and `expired` (since then a read or a check was sent to the sign-in page)."""
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        stored = dict(db.execute("SELECT key, value FROM tv_session").fetchall())
+    last = last_run(path)
+    expired = bool(last and last["status"] == "error" and "sign in" in str(last["error"] or "").lower()
+                   and (not stored.get("login_at") or last["started_at"] > stored["login_at"]))
+    if stored.get("check_ok") == "0" and stored.get("checked_at", "") > (stored.get("login_at") or ""):
+        expired = True
+    profile = settings.resolve_path(settings.tradingview()["browser_profile"]).is_dir()
+    return {"profile": profile, "signed_in": profile and bool(stored.get("login_at") or stored.get("check_ok") == "1"),
+            "login_at": stored.get("login_at"), "checked_at": stored.get("checked_at"),
+            "check_ok": stored.get("check_ok"), "expired": expired}
+
+
 def last_run(path: Path) -> dict[str, Any] | None:
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
@@ -337,6 +367,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = settings.tradingview()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--login", action="store_true", help="sign in to TradingView in a visible browser")
+    parser.add_argument("--check", action="store_true", help="check the saved sign-in (hidden), exit 3 if it's gone")
     parser.add_argument("--max-pages", type=int, default=int(cfg["max_pages"]))
     parser.add_argument("--older", action="store_true", help="keep paging past ideas already stored")
     parser.add_argument("--headless", action=argparse.BooleanOptionalAction, default=bool(cfg["headless"]))
@@ -377,8 +408,18 @@ def main(argv: list[str] | None = None) -> int:
                         if not wait_for_login(context, page):
                             print("Sign-in not detected; the browser was closed or timed out.", file=sys.stderr)
                             return 1
+                        set_session(path, login_at=medallion.utc_now(), check_ok=1, checked_at=medallion.utc_now())
                         print("Signed in; session saved.")
                         return 0
+                    if args.check:
+                        ok = True
+                        try:
+                            _browser_page_loader(page)(feed_url)
+                        except LoginRequired:
+                            ok = False
+                        set_session(path, checked_at=medallion.utc_now(), check_ok=int(ok))
+                        print("Signed in." if ok else "Not signed in.")
+                        return 0 if ok else LOGIN_REQUIRED_EXIT
                     with closing(medallion.connect(path)) as db:
                         ensure_schema(db)
                         run_id = _start_run(db)

@@ -38,11 +38,15 @@ def load(path: Path, days: int) -> pd.DataFrame:
 
 def status_line(path: Path) -> None:
     last = tv_scraper.last_run(path)
-    profile = settings.resolve_path(settings.tradingview()["browser_profile"])
-    if not profile.is_dir():
-        st.info(f"Not signed in to TradingView yet. Run this once in a terminal and sign in:\n\n`{LOGIN_COMMAND}`\n\n"
-                "After that the pipeline reads new ideas on its own.")
+    info = tv_scraper.session(path)
+    if not info["signed_in"]:
+        st.info("Not signed in to TradingView yet. Sign in once on the connection page; after that the pipeline "
+                "reads new ideas on its own.")
+        st.page_link("trade_ideas/pages/tradingview/connection.py", label="TradingView connection", icon="📐")
         return
+    if info["expired"]:
+        st.warning("The TradingView session has expired: sign in again.")
+        st.page_link("trade_ideas/pages/tradingview/connection.py", label="TradingView connection", icon="📐")
     if last is None:
         st.caption("Signed in; no read yet. The pipeline's TradingView step will run it.")
     elif last["status"] == "error":

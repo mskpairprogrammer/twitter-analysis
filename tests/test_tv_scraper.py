@@ -121,11 +121,12 @@ class PipelineStepTest(unittest.TestCase):
 
     def test_skipped_until_signed_in(self):
         with patch.object(settings, "tradingview", return_value=self.cfg()):
-            with self.assertRaisesRegex(auto_pipeline.Skipped, "--login"):
+            with self.assertRaisesRegex(auto_pipeline.Skipped, "Sign in"):
                 auto_pipeline.run_tradingview(self.path, runner=lambda *a, **k: None)
 
     def test_runs_reports_and_respects_the_interval(self):
         self.profile.mkdir()
+        tv.set_session(self.path, login_at="2026-12-20T10:00:00+00:00")
 
         def runner(*_a, **_k):
             with closing(medallion.connect(self.path)) as db:
@@ -141,10 +142,67 @@ class PipelineStepTest(unittest.TestCase):
 
     def test_login_expired_is_an_error_with_the_fix(self):
         self.profile.mkdir()
+        tv.set_session(self.path, login_at="2026-12-20T10:00:00+00:00")
         with patch.object(settings, "tradingview", return_value=self.cfg()):
-            with self.assertRaisesRegex(RuntimeError, "--login"):
+            with self.assertRaisesRegex(RuntimeError, "sign in again"):
                 auto_pipeline.run_tradingview(
                     self.path, runner=lambda *a, **k: subprocess.CompletedProcess([], tv.LOGIN_REQUIRED_EXIT))
+
+
+
+class ConnectionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "t.db"
+        self.profile = Path(self.tmp.name) / "profile"
+        cfg = {**settings.TRADINGVIEW_DEFAULTS, "browser_profile": str(self.profile)}
+        self.patches = [patch.object(settings, "tradingview", return_value=cfg),
+                        patch.object(settings, "database_path", return_value=self.path),
+                        patch.object(tv, "LOCK_PATH", Path(self.tmp.name) / "tv.lock")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    @staticmethod
+    def runner(code, out=""):
+        return lambda *a, **k: subprocess.CompletedProcess(a[0], code, stdout=out, stderr="")
+
+    def test_sign_in_and_check_report_plainly(self):
+        from trade_ideas.tradingview import tv_connection as conn
+        self.assertTrue(conn.sign_in(self.runner(0)).ok)
+        failed = conn.sign_in(self.runner(1, "Sign-in not detected; the browser was closed or timed out."))
+        self.assertEqual((failed.ok, failed.message), (False, "Sign-in not detected; the browser was closed or timed out."))
+        self.assertIn("expired", conn.check(self.runner(tv.LOGIN_REQUIRED_EXIT)).message)
+
+        def slow(*_a, **_k):
+            raise subprocess.TimeoutExpired("x", 1)
+        self.assertIn("no answer", conn.check(slow).message)
+
+    def test_session_status_follows_login_check_and_expired_reads(self):
+        self.assertFalse(tv.session(self.path)["profile"])
+        self.profile.mkdir()
+        self.assertFalse(tv.session(self.path)["signed_in"])  # a profile alone (a failed check) isn't a sign-in
+        tv.set_session(self.path, login_at="2026-12-20T10:00:00+00:00")
+        self.assertEqual(tv.session(self.path)["expired"], False)
+        with closing(medallion.connect(self.path)) as db:
+            run = tv._start_run(db)
+            tv._finish_run(db, run, tv.RunStats(), "error", "TradingView asked to sign in: run ...")
+        self.assertTrue(tv.session(self.path)["expired"])
+        tv.set_session(self.path, login_at="2099-01-01T00:00:00+00:00")  # signed in again after that read
+        self.assertFalse(tv.session(self.path)["expired"])
+
+    def test_sign_out_deletes_the_profile(self):
+        from trade_ideas.tradingview import tv_connection as conn
+        self.profile.mkdir()
+        (self.profile / "Cookies").write_text("x")
+        tv.set_session(self.path, login_at="2026-12-20T10:00:00+00:00")
+        self.assertTrue(conn.sign_out().ok)
+        self.assertFalse(self.profile.exists())
+        self.assertIsNone(tv.session(self.path)["login_at"])
 
 
 if __name__ == "__main__":

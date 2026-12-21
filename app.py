@@ -42,6 +42,8 @@ SOURCES: dict[str, list[st.Page]] = {
         st.Page("trade_ideas/pages/x/Admin.py", title="X admin", icon="⚙️", url_path="x-admin"),
         st.Page("trade_ideas/pages/stocktwits/connection.py", title="Stocktwits connection", icon="🔌",
                 url_path="stocktwits-connection"),
+        st.Page("trade_ideas/pages/tradingview/connection.py", title="TradingView connection", icon="📐",
+                url_path="tradingview-connection"),
         st.Page("trade_ideas/pages/combined/automation_page.py", title="Automation", icon="⏱️", url_path="automation"),
         st.Page("trade_ideas/pages/combined/usage_page.py", title="App usage", icon="📊", url_path="usage"),
         st.Page("trade_ideas/pages/combined/chat_history_page.py", title="Chat history", icon="🗂️", url_path="chat-history"),

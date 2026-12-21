@@ -256,8 +256,8 @@ def run_tradingview(
     cfg = settings.tradingview()
     if not cfg.get("enabled", True):
         raise Skipped("turned off ([tradingview] enabled)")
-    if not settings.resolve_path(cfg["browser_profile"]).is_dir():
-        raise Skipped("not signed in yet: run `python -m trade_ideas.tradingview.tv_scraper --login` once")
+    if not tv_scraper.session(path)["signed_in"]:
+        raise Skipped("not signed in yet: Settings › TradingView connection › Sign in")
     last = tv_scraper.last_run(path)
     if not force and last and last["status"] == "ok":
         started = datetime.fromisoformat(last["started_at"].replace("Z", "+00:00"))
@@ -276,7 +276,7 @@ def run_tradingview(
     except subprocess.TimeoutExpired as error:
         raise RuntimeError(f"TradingView read still running after {timeout_s // 60} min") from error
     if result.returncode == tv_scraper.LOGIN_REQUIRED_EXIT:
-        raise RuntimeError("TradingView sign-in expired: run `python -m trade_ideas.tradingview.tv_scraper --login`.")
+        raise RuntimeError("TradingView sign-in expired: sign in again on Settings › TradingView connection.")
     latest = tv_scraper.last_run(path) or {}
     if result.returncode != 0:
         reason = latest.get("error") if latest.get("status") == "error" else None
