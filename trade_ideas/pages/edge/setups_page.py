@@ -16,6 +16,7 @@ from trade_ideas.edge import fractal
 from trade_ideas.edge import hold_risk
 from trade_ideas.edge import ipo_base
 from trade_ideas.edge import odds
+from trade_ideas.edge import option_ideas
 from trade_ideas.edge import regime
 from trade_ideas.core import market_data
 from trade_ideas.edge import risk
@@ -144,7 +145,7 @@ def main() -> None:
          "price", "entry",
          "target", "stop", "rr", "target_first", "exp_r", "shares", "lookalikes", "measured_move", "mm_first",
          "ipo_path", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
-         "iv_rv", "iv_rank", "style_like", "flags", "score", "author", "url"]
+         "iv_rv", "iv_rank", "option_idea", "max_pain", "style_like", "flags", "score", "author", "url"]
     ]
     st.caption(f"Showing {len(shown)} of {len(frame)}.")
     st.dataframe(
@@ -165,6 +166,14 @@ def main() -> None:
                 help="0-100: how much this stock, as of today's open, looks like the stocks you took screenshots of "
                      "(trend, averages, volatility, volume, gap, 52-week range). It says nothing about the order-flow "
                      "trigger: open Bookmap for that. Blank without a trained style model or for a thinly traded stock."),
+            "option_idea": st.column_config.TextColumn(
+                "option idea", width="large",
+                help="Premium-selling version of the idea from the latest option chain (Schwab, or IBKR through TWS): "
+                     "a short put if bullish, a bear call spread if bearish, at about 0.25 delta and ~30 days "
+                     "([option_ideas]). An idea to check, not an order."),
+            "max_pain": st.column_config.NumberColumn(
+                "max pain", format="$%.2f",
+                help="The price at which that expiry's open options would pay holders the least. Context only."),
             "style_like": st.column_config.TextColumn(
                 "like your", help="Your past ticker-days (screenshots) most like this stock today."),
             "price": st.column_config.NumberColumn(format="$%.2f"),
@@ -350,6 +359,7 @@ def build(path, ideas: pd.DataFrame, *, exposure: dict | None = None, fractals: 
     frame["catalysts"] = [catalysts.note(upcoming.get(s or "")) for s in frame["symbol"]]
     frame["moves_with"] = _moves_with(path, frame)
     frame["style"], frame["style_like"] = _style_columns(path, frame, bars)
+    frame["option_idea"], frame["max_pain"] = _option_columns(path, frame)
     detail: dict = {}
     if fractals:
         shapes = _fractal_columns(path, frame, bars)
@@ -383,6 +393,22 @@ def _style_columns(path, frame: pd.DataFrame, bars: pd.DataFrame) -> tuple[list,
     by = {r.symbol: r for r in scored.itertuples(index=False) if r.liquid and r.symbol not in style_model.NOT_STOCKS}
     return ([round(float(by[s].style_score) * 100) if s in by else None for s in frame["symbol"]],
             [by[s].like if s in by else "" for s in frame["symbol"]])
+
+
+def _option_columns(path, frame: pd.DataFrame) -> tuple[list, list]:
+    """The saved option idea matching each idea's direction (short put if bullish, bear call spread if bearish),
+    and max pain for its expiry. Blank until the pipeline has fetched a chain for the ticker."""
+    try:
+        saved = option_ideas.latest(path, [s for s in frame["symbol"] if s])
+    except Exception:  # noqa: BLE001 - extra columns never break the page
+        saved = {}
+    texts, pains = [], []
+    for symbol, direction in zip(frame["symbol"], frame["direction"]):
+        side = {"long": "bullish", "short": "bearish"}.get(setups.parse_side(direction) or "")
+        found = saved.get((symbol, side)) if side else None
+        texts.append(found["text"] if found else "")
+        pains.append(found["max_pain"] if found else None)
+    return texts, pains
 
 
 def top_setups(path, n: int = 3) -> tuple[pd.DataFrame, str | None]:

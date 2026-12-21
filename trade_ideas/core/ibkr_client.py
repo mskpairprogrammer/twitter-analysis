@@ -98,14 +98,14 @@ def to_chain(spot: float | None, rows: list[dict[str, Any]], *, today: date | No
 
 
 def pick_contracts(spot: float, expirations: list[str], strikes: list[float], *, days: int, max_expiries: int,
-                   strike_pct: float, today: date | None = None) -> tuple[list[str], list[float]]:
-    """The nearest `max_expiries` expirations within `days` (skipping ones under 2 days out), and the strikes
-    within `strike_pct`% of the price."""
+                   strike_pct: float, today: date | None = None, min_days: int = 2) -> tuple[list[str], list[float]]:
+    """The nearest `max_expiries` expirations between `min_days` and `days` out, and the strikes within
+    `strike_pct`% of the price."""
     today = today or date.today()
     near = []
     for text in sorted(set(expirations)):
         left = (datetime.strptime(text, "%Y%m%d").date() - today).days
-        if 2 <= left <= days:
+        if min_days <= left <= days:
             near.append(text)
     band = spot * strike_pct / 100
     return near[:max_expiries], sorted(s for s in set(strikes) if abs(s - spot) <= band)
@@ -115,7 +115,7 @@ def pick_contracts(spot: float, expirations: list[str], strikes: list[float], *,
 
 
 class Backend(Protocol):
-    def option_rows(self, symbol: str, *, days: int) -> tuple[float | None, list[dict[str, Any]]]:
+    def option_rows(self, symbol: str, *, days: int, min_days: int = 2) -> tuple[float | None, list[dict[str, Any]]]:
         """(spot price, flat contract rows) for one underlying."""
 
     def close(self) -> None: ...
@@ -149,7 +149,7 @@ class IbAsyncBackend:
                 return float(value)
         return None
 
-    def option_rows(self, symbol: str, *, days: int) -> tuple[float | None, list[dict[str, Any]]]:
+    def option_rows(self, symbol: str, *, days: int, min_days: int = 2) -> tuple[float | None, list[dict[str, Any]]]:
         lib, cfg = self.lib, self.cfg
         stock = lib.Stock(symbol.upper(), "SMART", "USD")
         if not self.ib.qualifyContracts(stock):
@@ -164,7 +164,7 @@ class IbAsyncBackend:
         chosen = max(params, key=lambda p: len(p.strikes))
         expiries, strikes = pick_contracts(spot, list(chosen.expirations), list(chosen.strikes), days=days,
                                            max_expiries=int(cfg["max_expiries"]),
-                                           strike_pct=float(cfg["strike_pct"]))
+                                           strike_pct=float(cfg["strike_pct"]), min_days=min_days)
         wanted = [lib.Option(stock.symbol, e, k, r, "SMART", tradingClass=chosen.tradingClass,
                              multiplier=chosen.multiplier, currency="USD")
                   for e in expiries for k in strikes for r in ("C", "P")]
@@ -201,7 +201,7 @@ class IbApiBackend:
     def __init__(self, cfg: dict[str, Any]):
         raise NotImplementedError('the ibapi backend isn\'t built yet: set [ibkr] backend = "ib_async"')
 
-    def option_rows(self, symbol: str, *, days: int):  # pragma: no cover - not built
+    def option_rows(self, symbol: str, *, days: int, min_days: int = 2):  # pragma: no cover - not built
         raise NotImplementedError
 
     def close(self) -> None:  # pragma: no cover - not built
@@ -222,19 +222,19 @@ def connect(cfg: dict[str, Any] | None = None) -> Backend:
 # ------------------------------------------------------------------ what the app calls
 
 
-def option_chain(symbol: str, *, days: int = 45, backend: Backend | None = None) -> dict[str, Any]:
+def option_chain(symbol: str, *, days: int = 45, min_days: int = 2, backend: Backend | None = None) -> dict[str, Any]:
     """One underlying's option chain, Schwab-shaped. Opens and closes its own connection unless given one."""
     own = backend is None
     backend = backend or connect()
     try:
-        spot, rows = backend.option_rows(symbol, days=days)
+        spot, rows = backend.option_rows(symbol, days=days, min_days=min_days)
     finally:
         if own:
             backend.close()
     return to_chain(spot, rows)
 
 
-def chain_fetcher(days: int = 45):
+def chain_fetcher(days: int = 45, min_days: int = 2):
     """A ``fetch(symbol)`` for gamma.snapshot that reuses one connection for every symbol of a run. Call
     ``.close()`` on it when done."""
     state: dict[str, Any] = {"backend": None}
@@ -242,7 +242,7 @@ def chain_fetcher(days: int = 45):
     def fetch(symbol: str) -> dict[str, Any]:
         if state["backend"] is None:
             state["backend"] = connect()
-        return option_chain(symbol, days=days, backend=state["backend"])
+        return option_chain(symbol, days=days, min_days=min_days, backend=state["backend"])
 
     def close() -> None:
         if state["backend"] is not None:

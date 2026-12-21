@@ -332,8 +332,13 @@ def send_style(path: Path, *, channels: dict[str, Callable[[str, str], bool]] | 
                now: datetime | None = None, matches: Callable[[Path], pd.DataFrame] | None = None) -> list[str]:
     """Alert on actionable setups whose stock matches your style ([style] min_score), once a day per ticker and
     direction."""
-    if not (settings.alerts()["enabled"] and settings.style()["enabled"] and settings.style()["alert"]):
+    style = settings.style()
+    if not (settings.alerts()["enabled"] and style["enabled"] and style["alert"]):
         return []
+    moment = now or datetime.now(timezone.utc)
+    clock = moment.astimezone(medallion.market_tz()).strftime("%H:%M")
+    if not (str(style.get("alert_from", "00:00")) <= clock <= str(style.get("alert_until", "23:59"))):
+        return []  # outside the window (just before the open and the first hour): the next run in it sends
     if matches is None:
         from trade_ideas.pages.edge import setups_page  # lazy: page code, and only needed here
 
@@ -341,7 +346,6 @@ def send_style(path: Path, *, channels: dict[str, Callable[[str, str], bool]] | 
     frame = matches(path)
     if frame is None or frame.empty:
         return []
-    moment = now or datetime.now(timezone.utc)
     day = moment.astimezone(medallion.market_tz()).date().isoformat()
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)

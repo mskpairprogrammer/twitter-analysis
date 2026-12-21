@@ -525,7 +525,7 @@ def run_schwab(path: Path, *, now: datetime | None = None) -> str:
     The snapshot also covers the top consolidated ideas (`[schwab] vol_idea_symbols`), so Setups can show
     their implied volatility, expected move and earnings move."""
     from trade_ideas.core import schwab_client
-    from trade_ideas.edge import flow_journal, gamma, schwab_import, vol
+    from trade_ideas.edge import flow_journal, gamma, option_ideas, schwab_import, vol
 
     cfg = settings.schwab()
     if not cfg["enabled"]:
@@ -538,7 +538,7 @@ def run_schwab(path: Path, *, now: datetime | None = None) -> str:
     journal = flow_journal.trades(path)
     open_tickers = journal.loc[journal["status"] == "open", "ticker"].tolist() if not journal.empty else []
     notes = []
-    core = [s.upper() for s in [*cfg["gex_symbols"], *open_tickers] if s]
+    core = list(dict.fromkeys(s.upper() for s in [*cfg["gex_symbols"], *open_tickers, *_style_core(path)] if s))
     ideas = [s for s in vol.idea_symbols(path, int(cfg.get("vol_idea_symbols", 0) or 0)) if s not in core]
     levels = gamma.snapshot(path, [*core, *ideas], now=now)
     saved = [f"{s} {v['regime']} (flip {v['flip']})" for s, v in levels.items()
@@ -552,9 +552,45 @@ def run_schwab(path: Path, *, now: datetime | None = None) -> str:
         missed = sum(1 for s in ideas if isinstance(levels.get(s), str))
         if done or missed:
             notes.append(f"options data for {done} idea tickers" + (f" ({missed} without a chain)" if missed else ""))
+    oc = option_ideas.config()
+    notes.append(_option_ideas(path, core, lambda sym: schwab_client.option_chain(
+        sym, strike_count=int(cfg["gex_strikes"]), days=int(oc["dte_max"])), "schwab", now=now))
     counts = schwab_import.run(path, now=now)
     notes.append(f"trades: {counts['added']} added, {counts['matched']} matched, {counts['closed']} closed")
     return ", ".join(notes)
+
+
+def _option_ideas(path: Path, core: list[str], fetch: Callable[[str], dict[str, Any]], source: str, *,
+                  now: datetime | None = None) -> str:
+    """Short-put / bear-call-spread ideas for your core names and today's style matches (never fails the step)."""
+    from trade_ideas.edge import option_ideas
+
+    if not option_ideas.config()["enabled"]:
+        return "option ideas off"
+    symbols = list(core)
+    try:
+        from trade_ideas.pages.edge import setups_page
+
+        matches = setups_page.style_matches(path)
+        symbols = [*(matches["symbol"].tolist() if not matches.empty else []), *symbols]
+    except Exception:  # noqa: BLE001 - core names still get ideas
+        pass
+    try:
+        done = option_ideas.refresh(path, symbols, fetch, source=source, now=now)
+    except Exception as error:  # noqa: BLE001
+        return f"option ideas failed ({type(error).__name__})"
+    made = sum(1 for v in done.values() if v.endswith("ideas") and not v.startswith("0"))
+    return f"option ideas for {made} of {len(done)} tickers"
+
+
+def _style_core(path: Path) -> list[str]:
+    """Your most-screenshotted stocks ([style] core_symbols), so their option levels are always ready."""
+    try:
+        from trade_ideas.edge import style_model
+
+        return style_model.favorites(path, int(settings.style().get("core_symbols", 0) or 0))
+    except Exception:  # noqa: BLE001 - extra symbols only
+        return []
 
 
 def _options_from_ibkr(path: Path, cfg: dict[str, Any], why: str, *, now: datetime | None = None) -> str:
@@ -568,17 +604,26 @@ def _options_from_ibkr(path: Path, cfg: dict[str, Any], why: str, *, now: dateti
         raise Skipped(f"{why}; IBKR not available either ({reach['error']})"[:300])
     journal = flow_journal.trades(path)
     open_tickers = journal.loc[journal["status"] == "open", "ticker"].tolist() if not journal.empty else []
-    core = [s.upper() for s in [*cfg["gex_symbols"], *open_tickers] if s]
+    core = list(dict.fromkeys(s.upper() for s in [*cfg["gex_symbols"], *open_tickers, *_style_core(path)] if s))
     ideas = [s for s in vol.idea_symbols(path, int(cfg.get("vol_idea_symbols", 0) or 0)) if s not in core]
     fetch = ibkr_client.chain_fetcher(days=int(cfg["gex_days"]))
     try:
         levels = gamma.snapshot(path, [*core, *ideas], chain=fetch, now=now)
     finally:
         fetch.close()
+    from trade_ideas.edge import option_ideas
+
+    oc = option_ideas.config()
+    wide = ibkr_client.chain_fetcher(days=int(oc["dte_max"]), min_days=int(oc["dte_min"]))
+    try:
+        idea_note = _option_ideas(path, core, wide, "ibkr", now=now)
+    finally:
+        wide.close()
     done = [s for s, v in levels.items() if isinstance(v, dict)]
     failed = [f"{s}: {v}" for s, v in levels.items() if isinstance(v, str)]
     note = f"options data from IBKR for {len(done)} tickers" if done else "options data already taken today"
-    return note + (f"; failed for {'; '.join(failed[:3])}" if failed else "") + f" ({why.split(':')[0]})"
+    return (note + (f"; failed for {'; '.join(failed[:3])}" if failed else "") + f", {idea_note}"
+            + f" ({why.split(':')[0]})")
 
 
 def run_brief(path: Path, *, now: datetime | None = None, make: Callable[..., dict[str, Any]] | None = None) -> str:

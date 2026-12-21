@@ -24,7 +24,7 @@ class FakeBackend:
         self.closed = False
         self.asked = []
 
-    def option_rows(self, symbol, *, days):
+    def option_rows(self, symbol, *, days, min_days=2):
         self.asked.append((symbol, days))
         return 100.0, rows()
 

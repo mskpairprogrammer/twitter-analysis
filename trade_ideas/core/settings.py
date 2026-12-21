@@ -382,6 +382,9 @@ STYLE_DEFAULTS: dict[str, Any] = {
     "min_score": 70,     # "matches your style" from this score (0-100) up
     "alert": True,       # email/pop-up when an actionable setup matches your style
     "similar": 3,        # past ticker-days shown as evidence for a match
+    "core_symbols": 5,   # your most-screenshotted stocks join the daily options / gamma snapshot
+    "alert_from": "09:00",   # style alerts only in this New York time window (pre-open and the first hour)
+    "alert_until": "10:30",
 }
 
 TASTE_DEFAULTS: dict[str, Any] = {
