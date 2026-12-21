@@ -1,0 +1,85 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image
+
+from trade_ideas.edge import screenshot_study as study
+
+
+class NameTests(unittest.TestCase):
+    def test_snagit_names_give_time_ticker_and_kind(self):
+        self.assertEqual(study.parse_name("2025-08-07_09-39-33_QBTS_filled-orders.png"),
+                         {"taken_at": "2025-08-07 09:39:33", "name_ticker": "QBTS", "name_kind": "filled-orders"})
+        self.assertEqual(study.parse_name("2025-06-20_14-32-10_smc-choch-chart.png"),
+                         {"taken_at": "2025-06-20 14:32:10", "name_ticker": "", "name_kind": "smc-choch-chart"})
+        self.assertEqual(study.parse_name("random.png")["taken_at"], "")
+
+    def test_order_screens_are_told_apart_from_charts(self):
+        self.assertEqual(study.kind_of("filled-orders"), "orders")
+        self.assertEqual(study.kind_of("order-confirmation"), "orders")
+        self.assertEqual(study.kind_of("bookmap"), "chart")
+
+
+class ReadTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.db = root / "app.db"
+        self.folder = root / "shots"
+        self.folder.mkdir()
+        for name in ("2025-08-07_09-39-33_QBTS_filled-orders.png", "2025-08-07_09-45-00_QBTS_filled-orders.png",
+                     "2025-08-07_09-30-00_QBTS_bookmap.png"):
+            Image.new("RGB", (40, 20), "black").save(self.folder / name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def fake(self, model, prompt, image):
+        if prompt is study.ORDER_PROMPT:
+            return {"screen": "filled orders", "orders": [
+                {"time": "8/7/25 09:38:41", "side": "BUY", "pos_effect": "TO CLOSE", "symbol": "QBTS",
+                 "type": "STOCK", "price": 17.39},
+                {"time": "8/7/25 08:43:20", "side": "SELL", "pos_effect": "TO OPEN", "symbol": "QBTS",
+                 "type": "STOCK", "price": 17.66},
+                {"time": "8/7/25 09:40:00", "side": "SELL", "symbol": "QBTS", "price": 18.0, "status": "canceled"},
+            ]}
+        return {"tool": "bookmap", "ticker": "QBTS", "studies": ["CVD"], "annotations": "arrow up"}
+
+    def test_reads_each_screenshot_once_and_resumes(self):
+        seen = []
+
+        def ask(model, prompt, image):
+            seen.append(prompt)
+            return self.fake(model, prompt, image)
+
+        first = study.read(self.db, self.folder, limit=2, model="m", ask=ask, log=lambda _m: None)
+        self.assertEqual((first["ok"], first["left"]), (2, 1))
+        second = study.read(self.db, self.folder, model="m", ask=ask, log=lambda _m: None)
+        self.assertEqual((second["ok"], second["left"]), (1, 0))
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(study.read(self.db, self.folder, model="m", ask=ask, log=lambda _m: None)["ok"], 0)
+        chart = study.shots(self.db).query("kind == 'chart'").iloc[0]
+        self.assertEqual(json.loads(chart.data)["annotations"], "arrow up")
+
+    def test_a_failed_image_is_saved_and_tried_again_next_run(self):
+        def broken(model, prompt, image):
+            raise TimeoutError("busy")
+
+        counts = study.read(self.db, self.folder, model="m", ask=broken, log=lambda _m: None)
+        self.assertEqual(counts["failed"], 3)
+        self.assertEqual(len(study.pending(self.db, self.folder)), 3)
+        study.read(self.db, self.folder, model="m", ask=self.fake, log=lambda _m: None)
+        self.assertEqual(study.status(self.db)["read"], 3)
+
+    def test_fills_are_deduped_across_screenshots_and_skip_canceled_orders(self):
+        study.read(self.db, self.folder, model="m", ask=self.fake, log=lambda _m: None)
+        frame = study.fills(self.db)
+        self.assertEqual(list(frame.time), ["2025-08-07 08:43:20", "2025-08-07 09:38:41"])
+        self.assertEqual(list(frame.side), ["SELL", "BUY"])
+        self.assertEqual(list(frame.price), [17.66, 17.39])
+
+
+if __name__ == "__main__":
+    unittest.main()
