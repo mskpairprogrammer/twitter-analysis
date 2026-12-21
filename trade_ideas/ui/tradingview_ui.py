@@ -71,7 +71,7 @@ def connection_section(path: Path) -> None:
         tv.set_enabled(path, wanted)
         st.rerun()
     st.caption(calls_line(path)
-               + f" Set `daily_limit` under `[tradingview]` in config.toml to your plan's number (Premium 50, "
+               + f" Set `daily_limit` under `[tradingview_mcp]` in config.toml to your plan's number (Premium 50, "
                  "Ultimate 500).")
     left, right, _ = st.columns([1.3, 1, 2])
     if left.button("Sign in to TradingView" if not connected else "Sign in again", type="primary", key="tv_login",

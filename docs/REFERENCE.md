@@ -424,7 +424,7 @@ python -m trade_ideas.core.tradingview_mcp logout
   moved stop deletes the old alert and creates the new one, and an unchanged one costs nothing.
 - Only watchlist, alert, symbol-search, technical-rating and news tools are used; paper-trading and order tools are
   never called. TradingView's MCP terms: personal use, no bots or automated trading.
-- Settings: `[tradingview]` in config.toml.
+- Settings: `[tradingview_mcp]` in config.toml.
 
 ## Combined ideas (X + Stocktwits)
 

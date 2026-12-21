@@ -480,7 +480,7 @@ They use your own TradingView account through TradingView's MCP server, and only
 
 Each button shows how many calls it can use. Every call counts toward your TradingView plan's daily limit (50 a day
 on Premium, 500 on Ultimate), together with calls from Claude or other apps, so the app's count is a floor. Set
-`daily_limit` under `[tradingview]` in config.toml to your plan's number; the app warns before a press that would go
+`daily_limit` under `[tradingview_mcp]` in config.toml to your plan's number; the app warns before a press that would go
 past it. Alerts fire once, notify you in the TradingView app (email too with `alert_email = true`) and expire after
 `alert_days` (30). Nothing here runs from Refresh all, the schedule or alert emails, and the app never places
 orders, paper or real. TradingView's MCP terms are personal use only, with no bots or automated trading.

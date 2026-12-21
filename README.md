@@ -81,6 +81,9 @@ Each network has a feed page in three layers: 🥉 raw posts, 🥈 the AI's read
 **Symbol pulse** is a live Stocktwits snapshot for any ticker: price, watchers, sentiment and message
 volume, plus posts from the people you follow.
 
+**TradingView ideas** lists new ideas from the TradingView authors you follow, read by the pipeline like the
+X feed. TradingView labels each idea Long or Short itself, so no AI is needed to read the ticker or the side.
+
 ![Symbol pulse](docs/screenshots/symbol-pulse.png)
 
 ### 🎯 Edge: who and what actually works
@@ -267,6 +270,7 @@ The tool never types a password and never solves a CAPTCHA.
 | Service | How | What's stored |
 |---|---|---|
 | **X** | `python -m trade_ideas.x.x_trade_scraper --login` once, with Google, in the scraper's own Chrome profile. Expired logins are renewed from that session | A Google sign-in cookie in `x_browser_profile/` |
+| **TradingView** | Settings › TradingView connection: **Sign in to TradingView** opens Chrome in its own window on the reader's profile (like Stocktwits' saved browser); sign in there. Or `python -m trade_ideas.tradingview.tv_scraper --login`. **Check sign-in**, **Read new ideas now** and **Sign out** are there too. The pipeline's TradingView step is skipped until then | A sign-in cookie in `tradingview_browser_profile/` |
 | **Stocktwits** | Stocktwits › Connection: **Connect to Stocktwits** (approve in your browser) or **Sign in with saved browser** (renews by itself). If sign-in fails, sync falls back to reading the website | `stocktwits_oauth.json`, and optionally a Google cookie in `stocktwits_browser_profile/` |
 | **YouTube** | YouTube for you › accounts: sign in with each Google account. Read-only | Tokens in `youtube_tokens/` |
 | **Schwab** | Edge › Journal › Real trades › 🔗 Schwab: open the Schwab sign-in, approve, paste back the address you land on. Lasts 7 days. Read-only: it never places orders | `schwab_tokens.json` |
@@ -311,6 +315,7 @@ so the brief page shows when it was last updated instead of making you wait for 
 |---|---|---|
 | 📰 **Feeds** | Feed | Two tabs, **X** and **Stocktwits**, each with Gold · Top ideas · Trends · Silver · Bronze · Prices · Runs |
 | | Symbol pulse | Live price, sentiment and posts for any ticker |
+| | TradingView ideas | New ideas from the TradingView authors you follow: chart, Long/Short label, full text; filter by side, author or symbol |
 | 🧭 **Combined** | Market brief | Home page: today's top 3 setups (entry, stop, size), backdrop and ideas from your watchlist, trending list and own sources |
 | | Combined ideas | Ranked list, sentiment chart, Gemini scenario chat |
 | | For you | Posts you'd probably like, with the reason, plus ticker filters |

@@ -130,10 +130,13 @@ def _find_chrome() -> Path:
 
 
 @contextmanager
-def _chrome(headless: bool):
-    """Start a normal (not Playwright-launched) Chrome on the dedicated profile with a debugging port."""
+def _chrome(headless: bool, profile: Path | None = None, name: str = "Stocktwits"):
+    """Start a normal (not Playwright-launched) Chrome on a dedicated profile with a debugging port.
+
+    Google accepts a sign-in in it (it isn't flagged as automated). TradingView's sign-in uses it too, with its
+    own `profile`."""
     executable = _find_chrome()
-    profile = profile_dir()
+    profile = profile or profile_dir()
     profile.mkdir(parents=True, exist_ok=True)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
@@ -153,7 +156,8 @@ def _chrome(headless: bool):
                 break
             except OSError:
                 if process.poll() is not None:
-                    raise BrowserLoginError("Chrome closed immediately; is it already open on the Stocktwits profile?")
+                    raise BrowserLoginError(f"Chrome closed immediately; is it already open on the {name} profile? "
+                                            "Close that window and try again.")
                 time.sleep(0.25)
         else:
             raise BrowserLoginError("Chrome didn't start in time.")
