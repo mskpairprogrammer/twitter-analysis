@@ -51,6 +51,15 @@ CREATE TABLE IF NOT EXISTS confluence_alerts (
     channels  TEXT,
     at        TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS style_alerts (
+    ticker    TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    day       TEXT NOT NULL,
+    message   TEXT NOT NULL,
+    channels  TEXT,
+    at        TEXT NOT NULL,
+    PRIMARY KEY (ticker, direction, day)
+);
 CREATE TABLE IF NOT EXISTS idea_alerts (
     source     TEXT NOT NULL,
     message_id TEXT NOT NULL,
@@ -66,7 +75,7 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 def ensure_schema(database) -> None:
     if database.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
-                        "AND name IN ('idea_alerts','confluence_alerts')").fetchone()[0] == 2:
+                        "AND name IN ('idea_alerts','confluence_alerts','style_alerts')").fetchone()[0] == 3:
         return
     database.executescript(_SCHEMA)
     database.commit()
@@ -304,6 +313,55 @@ def send_confluence(path: Path, *, channels: dict[str, Callable[[str, str], bool
             "INSERT INTO confluence_alerts (market, direction, message, channels, at) VALUES (?, ?, ?, ?, ?)",
             [(r.ticker, r.consensus, m, ",".join(delivered), moment.isoformat(timespec="seconds"))
              for r, m in zip(fresh, messages)])
+        db.commit()
+    return messages
+
+
+def _price(value) -> str:
+    return "?" if value is None or pd.isna(value) else f"{float(value):g}"
+
+
+def style_message(row: Any) -> str:
+    like = f" (like your {row.style_like})" if getattr(row, "style_like", "") else ""
+    return (f"{row.symbol} {row.direction or ''}: {row.verdict}; my style {int(row.style)}{like}. "
+            f"{row.state}: entry {_price(row.entry)}, target {_price(row.target)}, stop {_price(row.stop)}. "
+            "Check the order flow in Bookmap before taking it.").replace("  ", " ")
+
+
+def send_style(path: Path, *, channels: dict[str, Callable[[str, str], bool]] | None = None,
+               now: datetime | None = None, matches: Callable[[Path], pd.DataFrame] | None = None) -> list[str]:
+    """Alert on actionable setups whose stock matches your style ([style] min_score), once a day per ticker and
+    direction."""
+    if not (settings.alerts()["enabled"] and settings.style()["enabled"] and settings.style()["alert"]):
+        return []
+    if matches is None:
+        from trade_ideas.pages.edge import setups_page  # lazy: page code, and only needed here
+
+        matches = setups_page.style_matches
+    frame = matches(path)
+    if frame is None or frame.empty:
+        return []
+    moment = now or datetime.now(timezone.utc)
+    day = moment.astimezone(medallion.market_tz()).date().isoformat()
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        done = {(r[0], r[1]) for r in db.execute("SELECT ticker, direction FROM style_alerts WHERE day = ?", (day,))}
+    fresh = [r for r in frame.itertuples(index=False) if (r.symbol, str(r.direction or "")) not in done]
+    if not fresh:
+        return []
+    if channels is None:
+        channels = delivery_channels()
+    messages = [style_message(r) for r in fresh]
+    title = "Matches your style: " + ", ".join(r.symbol for r in fresh)
+    delivered = [name for name, deliver in channels.items() if _deliver(deliver, title[:120], "\n".join(messages))]
+    if not delivered:
+        return []  # nothing went out: the next run tries again
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        db.executemany("INSERT OR IGNORE INTO style_alerts (ticker, direction, day, message, channels, at) "
+                       "VALUES (?,?,?,?,?,?)",
+                       [(r.symbol, str(r.direction or ""), day, m, ",".join(delivered), moment.isoformat(timespec="seconds"))
+                        for r, m in zip(fresh, messages)])
         db.commit()
     return messages
 

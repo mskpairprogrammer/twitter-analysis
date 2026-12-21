@@ -377,6 +377,13 @@ ALERT_DEFAULTS: dict[str, Any] = {
     "confluence_days": 3,
 }
 
+STYLE_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "min_score": 70,     # "matches your style" from this score (0-100) up
+    "alert": True,       # email/pop-up when an actionable setup matches your style
+    "similar": 3,        # past ticker-days shown as evidence for a match
+}
+
 TASTE_DEFAULTS: dict[str, Any] = {
     "x_handle": "",
     "stocktwits_username": "",
@@ -463,6 +470,11 @@ HEALTH_DEFAULTS: dict[str, Any] = {
 def health() -> dict[str, Any]:
     """Problem notifications after pipeline runs (`[health]` in config.toml)."""
     return _with_defaults("health", HEALTH_DEFAULTS)
+
+
+def style() -> dict[str, Any]:
+    """Your trading style model (trade_ideas/edge/style_model.py) on Setups and in alerts."""
+    return _with_defaults("style", STYLE_DEFAULTS)
 
 
 def alerts() -> dict[str, Any]:

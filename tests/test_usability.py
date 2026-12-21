@@ -148,12 +148,14 @@ class BriefScheduleTests(unittest.TestCase):
 
     def test_due_only_when_on_idle_and_old_enough(self):
         self.now = datetime(2026, 12, 21, 16, 0, tzinfo=timezone.utc)
-        self.assertTrue(self.due())  # no brief yet
-        self.add_brief(self.now - timedelta(minutes=30))
-        self.assertFalse(self.due())  # hourly while the market is open
-        self.assertTrue(self.due(now=self.now + timedelta(minutes=31)))
-        self.assertFalse(self.due(now=self.now + timedelta(minutes=31), running=True))
-        self.assertFalse(self.due(now=self.now + timedelta(minutes=31), pipeline_running=True))
+        hourly = {**settings.BRIEF_DEFAULTS, "interval_market_minutes": 60}  # not the live config.toml's interval
+        with patch.object(settings, "brief", return_value=hourly):
+            self.assertTrue(self.due())  # no brief yet
+            self.add_brief(self.now - timedelta(minutes=30))
+            self.assertFalse(self.due())  # hourly while the market is open
+            self.assertTrue(self.due(now=self.now + timedelta(minutes=31)))
+            self.assertFalse(self.due(now=self.now + timedelta(minutes=31), running=True))
+            self.assertFalse(self.due(now=self.now + timedelta(minutes=31), pipeline_running=True))
         for off in ({"enabled": False}, {"app_schedule": False}):
             with patch.object(settings, "brief", return_value={**settings.BRIEF_DEFAULTS, **off}):
                 self.assertFalse(self.due(now=self.now + timedelta(minutes=31)), off)

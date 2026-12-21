@@ -75,5 +75,41 @@ class TrainTests(unittest.TestCase):
                 self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='price_bars'").fetchone())
 
 
+
+class StyleAlertTests(unittest.TestCase):
+    def test_style_alerts_go_out_once_a_day_per_ticker_and_retry_when_nothing_was_delivered(self):
+        from datetime import datetime, timezone
+        from unittest import mock
+
+        from trade_ideas.combined import alerts
+
+        frame = pd.DataFrame([{"symbol": "MU", "direction": "long", "verdict": "✅ Take: at entry, no warnings",
+                               "style": 95, "style_like": "NVDA 2026-02-19", "state": "At entry",
+                               "entry": 410.0, "target": 450.0, "stop": 395.0}])
+        sent = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(alerts.settings, "alerts", return_value={"enabled": True}), \
+                mock.patch.object(alerts.settings, "style", return_value={"enabled": True, "alert": True}):
+            path = Path(tmp) / "app.db"
+            moment = datetime(2026, 12, 21, 15, 0, tzinfo=timezone.utc)
+            failed = alerts.send_style(path, channels={"email": lambda t, b: False}, now=moment,
+                                       matches=lambda _p: frame)
+            self.assertEqual(failed, [])
+            first = alerts.send_style(path, channels={"email": lambda t, b: sent.append((t, b)) or True},
+                                      now=moment, matches=lambda _p: frame)
+            again = alerts.send_style(path, channels={"email": lambda t, b: sent.append((t, b)) or True},
+                                      now=moment, matches=lambda _p: frame)
+            tomorrow = alerts.send_style(path, channels={"email": lambda t, b: sent.append((t, b)) or True},
+                                         now=datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc),
+                                         matches=lambda _p: frame)
+        self.assertEqual(len(first), 1)
+        self.assertEqual(again, [])
+        self.assertEqual(len(tomorrow), 1)
+        self.assertIn("MU long", first[0])
+        self.assertIn("my style 95 (like your NVDA 2026-02-19)", first[0])
+        self.assertIn("entry 410, target 450, stop 395", first[0])
+        self.assertEqual(sent[0][0], "Matches your style: MU")
+
+
 if __name__ == "__main__":
     unittest.main()

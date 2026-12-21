@@ -601,7 +601,12 @@ def run_alerts(path: Path) -> str:
         agreed = alerts.send_confluence(path)
     except Exception as error:  # noqa: BLE001 - confluence alerts are extra: they must not fail the idea alerts
         return note + f", confluence alerts failed ({type(error).__name__}: {error})"[:200]
-    return note + (f", {len(agreed)} confluence alert{'s' if len(agreed) != 1 else ''}: {agreed[0]}" if agreed else "")
+    note += f", {len(agreed)} confluence alert{'s' if len(agreed) != 1 else ''}: {agreed[0]}" if agreed else ""
+    try:
+        styled = alerts.send_style(path)
+    except Exception as error:  # noqa: BLE001 - style alerts are extra: they must not fail the others
+        return note + f", style alerts failed ({type(error).__name__}: {error})"[:200]
+    return note + (f", {len(styled)} style alert{'s' if len(styled) != 1 else ''}: {styled[0]}" if styled else "")
 
 
 # ------------------------------------------------------------------ the pipeline

@@ -279,9 +279,13 @@ def train(path: Path, *, folder: Path | None = None, holdout_fraction: float = 0
                "chance": round(float(y_new.mean()), 3), "holdout_from": str(cut)}
     X_all, mean, std = _standardize(data)
     w, b = _fit(X_all, data.label.to_numpy(float))
+    mine = data.label.to_numpy() == 1
+    examples = [[sym, day, [round(float(v), 3) for v in vec]]
+                for sym, day, vec in zip(data.symbol[mine], data.date[mine], X_all[mine])]
     params = {"features": FEATURES, "w": w.round(4).tolist(), "b": round(float(b), 4),
               "mean": mean.tolist(), "std": std.tolist(),
-              "min_dollar_vol": float(data[data.label == 1].dollar_vol.quantile(LIQUID_QUANTILE))}
+              "min_dollar_vol": float(data[data.label == 1].dollar_vol.quantile(LIQUID_QUANTILE)),
+              "examples": examples}
     result = {"positives": int(data.label.sum()), "negatives": int((data.label == 0).sum()),
               "metrics": metrics, "params": params}
     if save:
@@ -311,8 +315,28 @@ def describe(params: dict[str, Any], top: int = 6) -> list[str]:
     return [f"{'more' if w > 0 else 'less'} likely {PLAIN[name]} (weight {w:+.2f})" for name, w in pairs]
 
 
+def similar(params: dict[str, Any], vector: np.ndarray, k: int = 3) -> str:
+    """Your `k` past ticker-days closest to this standardized feature vector (by the features the model weighs
+    most), e.g. 'QBTS 2025-08-07, MU 2026-01-12'; one per ticker."""
+    examples = params.get("examples") or []
+    if not examples or k <= 0:
+        return ""
+    weight = np.abs(np.array(params["w"]))
+    points = np.array([e[2] for e in examples])
+    distance = np.sqrt((((points - np.asarray(vector)) ** 2) * weight).sum(axis=1))
+    picked, seen = [], set()
+    for index in np.argsort(distance):
+        symbol, day = examples[index][0], examples[index][1]
+        if symbol not in seen:
+            seen.add(symbol)
+            picked.append(f"{symbol} {day}")
+        if len(picked) == k:
+            break
+    return ", ".join(picked)
+
+
 def score(path: Path, symbols: Iterable[str], *, model: dict[str, Any] | None = None,
-          bars: pd.DataFrame | None = None) -> pd.DataFrame:
+          bars: pd.DataFrame | None = None, k: int = 3) -> pd.DataFrame:
     """0-1 'looks like what you trade' for each symbol, on its latest session in the history table. `liquid`
     is False for a stock traded more thinly than nearly everything you looked at (the model never compared
     against those, so its score there means little)."""
@@ -322,12 +346,13 @@ def score(path: Path, symbols: Iterable[str], *, model: dict[str, Any] | None = 
     params = model["params"]
     feats = features(load(path, symbols) if bars is None else bars)
     if feats.empty:
-        return pd.DataFrame(columns=["symbol", "date", "style_score", "liquid"])
+        return pd.DataFrame(columns=["symbol", "date", "style_score", "liquid", "like"])
     last = feats.sort_values("date").groupby("symbol").tail(1)
     X, _, _ = _standardize(last, params["mean"], params["std"])
     scored = last.assign(style_score=taste.sigmoid(X @ np.array(params["w"]) + params["b"]),
-                         liquid=last.dollar_vol >= float(params.get("min_dollar_vol", 0.0)))
-    return (scored[["symbol", "date", "style_score", "liquid"]]
+                         liquid=last.dollar_vol >= float(params.get("min_dollar_vol", 0.0)),
+                         like=[similar(params, row, k) for row in X])
+    return (scored[["symbol", "date", "style_score", "liquid", "like"]]
             .sort_values(["liquid", "style_score"], ascending=False).reset_index(drop=True))
 
 

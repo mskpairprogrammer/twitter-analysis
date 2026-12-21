@@ -22,6 +22,7 @@ from trade_ideas.edge import risk
 from trade_ideas.edge import safety
 from trade_ideas.core import settings
 from trade_ideas.edge import setups
+from trade_ideas.edge import style_model
 from trade_ideas.edge import verdict
 from trade_ideas.edge import vol
 from trade_ideas.pages.edge import _common
@@ -113,6 +114,11 @@ def main() -> None:
         "Hide flagged ideas", value=False, key="setups_hide_flagged",
         help="Penny stocks, thin volume, earnings within the hold, stale setups and possible hype.",
     )
+    min_style = int(settings.style()["min_score"])
+    only_style = right.checkbox(
+        f"Only my style (≥ {min_style})", value=False, key="setups_only_style",
+        help="Ideas whose stock looks like the ones you take screenshots of (your style model; [style] min_score).",
+    )
     each_warning = right.checkbox(
         "Show each warning as a column", value=False, key="setups_each_warning",
         help="The verdict folds the safety, short-risk, catalyst and moves-with warnings into one line (listed under "
@@ -123,6 +129,8 @@ def main() -> None:
         view = view[view["rr"].fillna(0) >= float(CFG["min_rr"])]
     if hide_flagged:
         view = view[view["flag_count"] == 0]
+    if only_style:
+        view = view[view["style"].fillna(-1) >= min_style]
     view = view.assign(_call=[verdict.ORDER[v.call] for v in view["_verdict"]],
                        _state=view["state"].map(lambda v: setups.STATE_ORDER.get(v, 99)))
     view = view.sort_values(["_call", "_state"], kind="stable").drop(columns=["_call", "_state"])
@@ -132,11 +140,11 @@ def main() -> None:
 
     warnings = ["safety_flags", "short_risk", "catalysts", "moves_with"] if each_warning else []
     shown = view[
-        ["rank", "verdict", "why", "source", "ticker", "direction", "state", "evidence", *warnings,
+        ["rank", "verdict", "why", "source", "ticker", "direction", "style", "state", "evidence", *warnings,
          "price", "entry",
          "target", "stop", "rr", "target_first", "exp_r", "shares", "lookalikes", "measured_move", "mm_first",
          "ipo_path", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
-         "iv_rv", "iv_rank", "flags", "score", "author", "url"]
+         "iv_rv", "iv_rank", "style_like", "flags", "score", "author", "url"]
     ]
     st.caption(f"Showing {len(shown)} of {len(frame)}.")
     st.dataframe(
@@ -152,6 +160,13 @@ def main() -> None:
                      "similar past plans lost money. ⚠️ Careful: actionable with at least one warning (listed under "
                      "why; the take/pass panel shows each in full). ✅ Take: actionable with nothing against it."),
             "why": st.column_config.TextColumn("why", help="The warnings behind a Careful or Pass verdict."),
+            "style": st.column_config.NumberColumn(
+                "my style", format="%d",
+                help="0-100: how much this stock, as of today's open, looks like the stocks you took screenshots of "
+                     "(trend, averages, volatility, volume, gap, 52-week range). It says nothing about the order-flow "
+                     "trigger: open Bookmap for that. Blank without a trained style model or for a thinly traded stock."),
+            "style_like": st.column_config.TextColumn(
+                "like your", help="Your past ticker-days (screenshots) most like this stock today."),
             "price": st.column_config.NumberColumn(format="$%.2f"),
             "rr": st.column_config.NumberColumn("R:R", format="%.2f"),
             "target_first": st.column_config.NumberColumn(
@@ -334,6 +349,7 @@ def build(path, ideas: pd.DataFrame, *, exposure: dict | None = None, fractals: 
     notes = [note] if note else []
     frame["catalysts"] = [catalysts.note(upcoming.get(s or "")) for s in frame["symbol"]]
     frame["moves_with"] = _moves_with(path, frame)
+    frame["style"], frame["style_like"] = _style_columns(path, frame, bars)
     detail: dict = {}
     if fractals:
         shapes = _fractal_columns(path, frame, bars)
@@ -347,6 +363,26 @@ def build(path, ideas: pd.DataFrame, *, exposure: dict | None = None, fractals: 
     frame["_verdict"] = judged
     return {"frame": frame, "bars": bars, "quotes": quotes, "past": past, "detail": detail, "open_risk": open_risk,
             "notes": notes}
+
+
+def _style_columns(path, frame: pd.DataFrame, bars: pd.DataFrame) -> tuple[list, list]:
+    """'Looks like what you trade' (0-100) per idea from your style model, and your most similar past ticker-days.
+    Blank without a trained model, for a stock thinner than nearly all you looked at, or with too little history."""
+    blank = [None] * len(frame), [""] * len(frame)
+    cfg = settings.style()
+    if not cfg["enabled"] or bars.empty:
+        return blank
+    try:
+        model = style_model.latest(path)
+        if not model:
+            return blank
+        scored = style_model.score(path, [s for s in frame["symbol"] if s], model=model, bars=bars,
+                                   k=int(cfg["similar"]))
+    except Exception:  # noqa: BLE001 - the style column is extra: it must never break the page
+        return blank
+    by = {r.symbol: r for r in scored.itertuples(index=False) if r.liquid and r.symbol not in style_model.NOT_STOCKS}
+    return ([round(float(by[s].style_score) * 100) if s in by else None for s in frame["symbol"]],
+            [by[s].like if s in by else "" for s in frame["symbol"]])
 
 
 def top_setups(path, n: int = 3) -> tuple[pd.DataFrame, str | None]:
@@ -363,6 +399,22 @@ def top_setups(path, n: int = 3) -> tuple[pd.DataFrame, str | None]:
     if best.empty:
         return best, "None of the latest ideas is actionable right now (all extended, invalidated or passed)."
     return best, None
+
+
+def style_matches(path) -> pd.DataFrame:
+    """Actionable setups (Take or Careful, at entry / triggered / waiting) whose stock matches your style
+    ([style] min_score), best style first: the style alert's list. Cached prices only, no download."""
+    current = combined_rankings.latest(path)
+    if current.job_id is None or current.status == "error":
+        return pd.DataFrame()
+    ideas, _ = combined_rankings.items_frame(path, current.job_id)
+    if ideas.empty:
+        return pd.DataFrame()
+    frame = build(path, ideas, fractals=False)["frame"]
+    calls = [v.call for v in frame["_verdict"]]
+    keep = (frame["style"].fillna(-1) >= int(settings.style()["min_score"])) & frame["state"].isin(verdict.ACTIONABLE)
+    keep &= pd.Series([c in (verdict.TAKE, verdict.CAREFUL) for c in calls], index=frame.index)
+    return frame[keep].sort_values("style", ascending=False).drop_duplicates("symbol")
 
 
 @st.cache_data(ttl=300, show_spinner=False)

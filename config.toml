@@ -458,6 +458,14 @@ taste_min = 0                   # e.g. 85: also alert on a taste match >= 85% wi
 # Optional: email (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ALERT_EMAIL_TO in .env)
 # Optional: phone push via ntfy.sh (ALERT_NTFY_TOPIC in .env). The alert text then leaves this PC.
 
+# Your trading style, learned from your own screenshots (trade_ideas/edge/style_model.py; train it with
+# python -m trade_ideas.edge.style_model train --folder "<your screenshot folder>"). Setups shows a style column.
+[style]
+enabled = true
+min_score = 70                  # "matches your style" from this score (0-100) up
+alert = true                    # alert (pop-up / email) when an actionable setup matches your style, once a day per ticker
+similar = 3                     # your most similar past ticker-days shown as evidence
+
 # Defaults for the Admin page's "Run now" form.
 [adhoc]
 max_posts = 1000
