@@ -410,6 +410,7 @@ TASTE_DEFAULTS: dict[str, Any] = {
     "tie_tier_pct": 0.5,
     "edge_min_calls": 30,
     "missed_scan": 600,
+    "style_boost": 0.05,          # added to a post's score when it names a stock that matches your trading style
     "rerank": True,
     "rerank_model": "",
     "rerank_pool": 50,

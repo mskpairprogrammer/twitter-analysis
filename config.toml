@@ -260,6 +260,7 @@ edge_min_calls = 30             # priced calls needed before taste can be proven
 missed_scan = 600               # "you'd like these": newest posts per source scanned for each ranking
 # Stage-2 Gemini reranker, as on YouTube for you: scores the top Stage-1 posts in one LLM call to demote hype/promo.
 rerank = true                   # blend cached Gemini rerank scores into For you suggestions (and rerank in the pipeline)
+style_boost = 0.05              # lift posts naming a stock that matches your trading style ([style] min_score); 0 turns it off
 rerank_model = ""               # Gemini model; "" = the YouTube reranker's model ([youtube] rerank_model, then summary_model)
 rerank_pool = 50                # Stage-1 posts sent to the reranker per run
 

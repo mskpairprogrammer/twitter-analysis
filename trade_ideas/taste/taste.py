@@ -904,6 +904,33 @@ def cached_rerank(db, posts: Sequence[Post]) -> dict[str, tuple[float, str, bool
     return found
 
 
+def _style_hits(path: Path, posts: Sequence[Post], boost: float) -> dict[tuple[str, str], tuple[str, int]]:
+    """{post key: (ticker, style score)} for posts naming a liquid stock whose style score clears
+    `[style] min_score`. Posts with no ticker are never touched (general market posts keep their place,
+    the boost is small and only ever added). Empty when the style model is off, untrained or failing."""
+    style_cfg = settings.style()
+    if boost <= 0 or not style_cfg.get("enabled", True):
+        return {}
+    try:
+        from trade_ideas.edge import style_model
+
+        wanted = {t for p in posts for t in post_tickers(p)} - set(style_model.NOT_STOCKS)
+        if not wanted:
+            return {}
+        scored = style_model.score(path, sorted(wanted))
+    except Exception:  # noqa: BLE001 - For you never breaks over the style model
+        return {}
+    good = {r.symbol: int(round(r.style_score * 100)) for r in scored.itertuples()
+            if r.liquid and r.style_score * 100 >= float(style_cfg["min_score"])}
+    hits = {}
+    for post in posts:
+        matches = [(good[t], t) for t in post_tickers(post) if t in good]
+        if matches:
+            score, ticker = max(matches)
+            hits[post.key] = (ticker, score)
+    return hits
+
+
 def suggestions(
     path: Path, *, source: str | None = None, days: int | None = None, top: int | None = None,
     only: Iterable[str] | None = None,
@@ -940,6 +967,13 @@ def suggestions(
                 if post.key in reranked:
                     llm_score, _reason, keep = reranked[post.key]
                     scores[i] = gemini_rerank.blend(float(scores[i]), llm_score, keep)
+        style_hits = _style_hits(path, candidates, float(cfg.get("style_boost", 0.0)))
+        if style_hits:
+            scores = scores.astype(float).copy()
+            boost = float(cfg["style_boost"])
+            for i, post in enumerate(candidates):
+                if post.key in style_hits:
+                    scores[i] = min(1.0, float(scores[i]) + boost)
         order = _diverse(candidates, np.argsort(-scores, kind="mergesort"), int(top or cfg["top_n"]),
                          per_author=int(cfg["per_author"]))
         for post in liked_posts:
@@ -958,6 +992,8 @@ def suggestions(
                 "because": None if similar is None else {
                     "author": similar.author, "text": similar.text, "url": similar.url, "source": similar.source},
             })
+            if post.key in style_hits:
+                out[-1]["style_match"] = style_hits[post.key]
             if post.key in reranked:
                 out[-1]["reranked"] = True
                 out[-1]["rerank_reason"] = reranked[post.key][1]

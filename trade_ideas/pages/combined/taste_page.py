@@ -202,6 +202,10 @@ def suggestion_card(path: Path, item: dict, index: int, moods: tuple[str | None,
         st.markdown(_plain(item["text"]))
         if item.get("rerank_reason"):
             st.caption(_plain(f"✨ Gemini: {item['rerank_reason']}"))
+        if item.get("style_match"):
+            ticker, style_score = item["style_match"]
+            st.caption(_plain(f"🎯 Your style: ${ticker} scores {style_score} on the style model "
+                              "(looks like the stocks you screenshot); moved up a little."))
         if item["reasons"]:
             st.caption(_plain("Why: " + " · ".join(item["reasons"])))
         if line := mood_line(item.get("tickers") or [], moods[1], moods[0]):
