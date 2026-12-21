@@ -45,12 +45,36 @@ def _cached_ticker_options(
     st_end: str | None,
 ) -> list[str]:
     del x_sig, st_sig
+    from trade_ideas.tradingview import tv_rankings
+
     path = Path(db_path)
+    tv_tickers = {i["ticker"] for i in tv_rankings.top_ideas(path, limit=100_000, start_date=st_start,
+                                                             end_date=st_end) if i["ticker"]}
     return sorted(
-        set(stocktwits_rankings.available_tickers(path, source="x", start_date=x_start, end_date=x_end))
+        tv_tickers
+        | set(stocktwits_rankings.available_tickers(path, source="x", start_date=x_start, end_date=x_end))
         | set(stocktwits_rankings.available_tickers(path, source="stocktwits", start_date=st_start, end_date=st_end))
         | (set(combined_rankings.job_tickers(path, combined_job_id)) if combined_job_id else set())
     )
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_tv_count(
+    db_path: str,
+    sig: tuple,
+    start_date: str | None,
+    end_date: str | None,
+    tickers: tuple[str, ...] | None,
+) -> int:
+    """Reviewed TradingView ideas in the window (they go to Gemini with the X and Stocktwits ideas)."""
+    del sig
+    from trade_ideas.tradingview import tv_rankings
+
+    return len(tv_rankings.top_ideas(Path(db_path), limit=100_000, start_date=start_date, end_date=end_date,
+                                     tickers=tickers))
+
+
+_SOURCE_NAMES = {"x": "X", "stocktwits": "Stocktwits", "tradingview": "TradingView"}
 
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -142,14 +166,14 @@ def _taste_section(path: Path, job_id: str, edge: dict | None) -> None:
             who = f"@{pick['author']}" if pick["source"] == "x" else pick["author"]
             text = " ".join(pick["text"].split())
             text = (text[:220] + ("…" if len(text) > 220 else "")).replace("$", "\\$")
-            source = "X" if pick["source"] == "x" else "Stocktwits"
+            source = _SOURCE_NAMES.get(pick["source"], pick["source"])
             liked = " · you liked it" if pick["liked"] else ""
             st.markdown(f"**{pick['taste']:.0f}%** · [{who}]({pick['url']}) · {source}{liked}  \n{text}")
             st.caption(f"Not ranked: {pick['why_not']}".replace("$", "\\$"))
 
 
 _COMBINED_AUTHOR_LINK = st.column_config.LinkColumn(
-    "author", display_text=r"https://(?:x|stocktwits)\.com/(.+)"
+    "author", display_text=r"https://(?:x\.com|stocktwits\.com|www\.tradingview\.com/u)/([^/]+)"
 )
 
 
@@ -164,6 +188,8 @@ def _with_mixed_author_links(frame: pd.DataFrame) -> pd.DataFrame:
             links.append(None)
         elif source == "x":
             links.append(f"https://x.com/{handle}")
+        elif source == "tradingview":
+            links.append(f"https://www.tradingview.com/u/{handle}/")
         else:
             links.append(f"https://stocktwits.com/{handle}")
     out["author"] = links
@@ -322,7 +348,8 @@ def _render_consolidated_results(
     )
     st.caption(
         f"Consolidated: {stamp} · Gemini model: {current.model} · "
-        f"from {current.x_count} X and {current.st_count} Stocktwits ideas{window_suffix}{ticker_suffix}."
+        f"from {current.x_count} X, {current.st_count} Stocktwits and {current.tv_count} TradingView ideas"
+        f"{window_suffix}{ticker_suffix}."
     )
     if latest is not None and latest.job_id and latest.job_id != current.job_id:
         if latest.status == "error":
@@ -385,7 +412,7 @@ def _render_consolidated_results(
         "combined_top_ideas",
         _with_mixed_author_links(frame),
         caption=(
-            "Combined ranking chosen by Gemini across both sources, ordered by **evidence**: the expected "
+            "Combined ranking chosen by Gemini across X, Stocktwits and TradingView, ordered by **evidence**: the expected "
             "return vs SPY measured from the author's past calls and signals that held up out of sample. "
             "Setup detail is only a minimum bar. Fields are model-selected quotes; verify the original post "
             "before acting. See **Edge › Track record** for whether the ranking has beaten a random pick."
@@ -581,6 +608,7 @@ def _market_badge(path: Path) -> None:
 
 def _clear_caches() -> None:
     _cached_ticker_options.clear()
+    _cached_tv_count.clear()
     _cached_scored_count.clear()
     _cached_items_frame.clear()
 
@@ -590,9 +618,10 @@ def main() -> None:
         st.set_page_config(page_title="Combined trade ideas", page_icon="🧭", layout="wide")
     st.title("🧭 Combined top ideas")
     st.caption(
-        "Sends the current top X and Stocktwits ideas — their ticker, direction, entry, target, "
+        "Sends the current top X, Stocktwits and TradingView ideas — their ticker, direction, entry, target, "
         "stop and thesis quotes plus local setup-detail scores — to Google Gemini, which picks and "
-        "ranks a single blended list. Review posts on the X and Stocktwits **Top ideas** tabs first. "
+        "ranks a single blended list. Review posts on the X and Stocktwits **Top ideas** tabs first; "
+        "TradingView ideas from the authors you follow are reviewed by the pipeline. "
         "Scores measure stated setup detail, not expected profit; this is not personalized financial "
         "advice."
     )
@@ -636,9 +665,15 @@ def main() -> None:
     st_total = _cached_scored_count(str(path), "stocktwits", st_sig, None, None, None)
     x_eligible = _cached_scored_count(str(path), "x", x_sig, x_start, x_end, active_tickers)
     st_eligible = _cached_scored_count(str(path), "stocktwits", st_sig, st_start, st_end, active_tickers)
+    from trade_ideas.tradingview import tv_rankings
+
+    tv_counts = tv_rankings.counts(path)
+    tv_sig = (tv_counts["reviewed"], tv_counts["failed"])
+    tv_total = tv_counts["reviewed"]
+    tv_eligible = _cached_tv_count(str(path), tv_sig, st_start, st_end, active_tickers)
     is_filtered = filter_by_dates or bool(active_tickers)
 
-    left, right = st.columns(2)
+    left, right, third = st.columns(3)
     left.metric(
         "X ideas matching filters" if is_filtered else "X ideas reviewed",
         x_eligible,
@@ -651,19 +686,28 @@ def main() -> None:
         delta=f"of {st_total} reviewed" if is_filtered and st_eligible != st_total else None,
         delta_color="off",
     )
+    third.metric(
+        "TradingView ideas matching filters" if is_filtered else "TradingView ideas reviewed",
+        tv_eligible,
+        delta=f"of {tv_total} reviewed" if is_filtered and tv_eligible != tv_total else None,
+        delta_color="off",
+        help="Ideas from the TradingView authors you follow, read by the same local reviewer each pipeline run.",
+    )
 
-    col1, col2, col3 = st.columns(3)
+    col1, col2, col4, col3 = st.columns(4)
     x_limit = col1.slider("X ideas to send", min_value=1, max_value=50, value=30, key="combined_x_limit")
     st_limit = col2.slider("Stocktwits ideas to send", min_value=1, max_value=50, value=30, key="combined_st_limit")
+    tv_limit = col4.slider("TradingView ideas to send", min_value=0, max_value=50, value=30, key="combined_tv_limit",
+                           help="0 leaves TradingView out of this ranking.")
     combined_limit = col3.slider("Combined ranking size", min_value=1, max_value=50, value=30, key="combined_limit")
 
     missing = extractors.missing_key("gemini")
-    no_reviews = x_status.job_id is None and st_status.job_id is None
-    no_matching_ideas = x_eligible == 0 and st_eligible == 0
+    no_reviews = x_status.job_id is None and st_status.job_id is None and not tv_total
+    no_matching_ideas = x_eligible == 0 and st_eligible == 0 and (tv_eligible == 0 or tv_limit == 0)
     if missing:
         st.warning(f"Set {missing} in `.env` to enable Gemini consolidation.")
     elif no_reviews:
-        st.info("Review posts on the X or Stocktwits tab first.")
+        st.info("Review posts on the X or Stocktwits tab first, or let the pipeline review TradingView ideas.")
     elif no_matching_ideas:
         st.info(
             "No reviewed ideas match the active date/ticker filters. "
@@ -677,7 +721,7 @@ def main() -> None:
         type="secondary" if for_window.job_id else "primary",
     ):
         bg_ui.start(path, "consolidate", {
-            "x_limit": x_limit, "st_limit": st_limit, "combined_limit": combined_limit,
+            "x_limit": x_limit, "st_limit": st_limit, "combined_limit": combined_limit, "tv_limit": tv_limit,
             "x_start": x_start, "x_end": x_end, "st_start": st_start, "st_end": st_end,
             "tickers": list(active_tickers) if active_tickers else None,
         })

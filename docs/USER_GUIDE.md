@@ -252,10 +252,12 @@ A **mood** figure (for example "mood 72 ↑15 in 5d") is the Stocktwits crowd's 
 
 ### 🧭 Combined ideas
 
-Merges the best X and Stocktwits ideas into one list ranked by Gemini.
+Merges the best X, Stocktwits and TradingView ideas into one list ranked by Gemini. The list feeds Setups and
+Today's plan.
 
 1. Set the period in the sidebar, and optionally **Tickers**.
-2. Choose how many **X ideas to send**, **Stocktwits ideas to send** and the **Combined ranking size**.
+2. Choose how many **X ideas to send**, **Stocktwits ideas to send**, **TradingView ideas to send** (0 leaves
+   TradingView out) and the **Combined ranking size**.
 3. Click **Consolidate with Gemini**. (Refresh all and the pipeline do this for you.)
 
 Below the ranking: **⭐ Your taste vs this ranking** (posts you'd probably like that didn't make the list), a
@@ -484,7 +486,11 @@ saved tokens.
 sign-in**, **Read new ideas now** and **Disconnect** (tick the box first) are here too. The pipeline's TradingView
 step is skipped until you sign in. Once read, ideas the author labelled Long or Short and that name a ticker
 count as calls like X and Stocktwits posts: in the Author scorecard (Source › TradingView), Signal lab, Confluence
-and its alert, and the Market brief's feed summary. Settings: `[tradingview]`.
+and its alert, and the Market brief's feed summary. Each run's **TradingView review** step also reads new ideas
+with the same local Ollama reviewer as X and Stocktwits posts (the idea's title and description, quotes only; the
+author's Long or Short label counts as the direction), and the reviewed ideas go to the Gemini ranking on
+**Combined ideas**, so they can reach Setups and Today's plan. Settings: `[tradingview]`, and `gemini_tv_limit` and
+`tv_review_limit` under `[pipeline]`.
 
 **TradingView buttons (MCP)**: **Sign in to TradingView** opens a browser tab where you approve the app with your TradingView
 account (no password or key is stored; the sign-in is saved encrypted and renews by itself). The switch **Show the

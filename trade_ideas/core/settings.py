@@ -270,6 +270,8 @@ PIPELINE_DEFAULTS: dict[str, Any] = {
     "gemini_x_limit": 10,
     "gemini_st_limit": 10,
     "gemini_combined_limit": 10,
+    "gemini_tv_limit": 10,
+    "tv_review_limit": 50,
     "step_timeout_minutes": 50,
 }
 

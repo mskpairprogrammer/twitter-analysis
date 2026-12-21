@@ -116,6 +116,8 @@ start_ollama = true               # start `ollama serve` when the local Ollama s
 gemini_x_limit = 30               # ideas sent to Gemini from X / Stocktwits, and the combined list size
 gemini_st_limit = 30
 gemini_combined_limit = 30
+gemini_tv_limit = 30              # TradingView ideas sent to Gemini (0 leaves TradingView out of the ranking)
+tv_review_limit = 50              # TradingView ideas the local reviewer reads per run (the rest wait for the next run)
 step_timeout_minutes = 50         # give up waiting on one step (scrape, classify, a review) after this long
 
 [edge]
