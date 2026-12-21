@@ -59,12 +59,17 @@ CREATE TABLE IF NOT EXISTS trading_shots (
 )
 """
 
-ORDER_PROMPT = """This is a screenshot from a broker (thinkorswim): filled orders, an order confirmation or an order ticket.
-List every order row you can read. Use only what is visible; never guess a number. Quantities may be blanked out.
-Return JSON: {"screen": "filled orders" | "order confirmation" | "order entry" | "other",
+ORDER_PROMPT = """This is a screenshot from a broker (thinkorswim): filled orders, an order confirmation, an order ticket,
+or the Monitor tab with positions. Use only what is visible; never guess a number. Quantities may be blanked out.
+"orders": only rows listed under Filled Orders, an order confirmation or an order ticket (empty if there are none;
+a position is not an order). "positions": open positions from a position statement, one row per stock or option
+line (empty if none are shown). Keep it short: no account numbers, totals or news.
+Return JSON: {"screen": "filled orders" | "order confirmation" | "order entry" | "positions" | "other",
  "orders": [{"time": "M/D/YY HH:MM:SS or empty", "side": "BUY|SELL", "pos_effect": "TO OPEN|TO CLOSE|",
  "symbol": "", "type": "STOCK|CALL|PUT", "strike": number or null, "exp": "", "price": number or null,
- "status": "filled|working|canceled|"}]}"""
+ "status": "filled|working|canceled|"}],
+ "positions": [{"symbol": "", "type": "STOCK|CALL|PUT", "strike": number or null, "exp": "",
+ "side": "long|short", "cost": number or null}]}"""
 
 CHART_PROMPT = """This is a trader's screenshot of a chart or order-flow tool (TradingView, thinkorswim, Bookmap,
 an option chain, Stocktwits, an AI answer, ...). Describe what the trader was looking at, using only what is
@@ -119,7 +124,7 @@ def ask_ollama(model: str, prompt: str, image_b64: str, *, opener: Callable[...,
         body = json.dumps({
             "model": model, "stream": False, "format": "json",
             "messages": [{"role": "user", "content": prompt, "images": [image_b64]}],
-            "options": {"temperature": 0, "repeat_penalty": 1.1, "num_predict": 900},
+            "options": {"temperature": 0, "repeat_penalty": 1.1, "num_predict": 1500},
         }).encode("utf-8")
         request = urllib.request.Request(f"{images._ollama_root()}/api/chat", data=body,
                                          headers={"Content-Type": "application/json"})
