@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 
 import streamlit as st
 
-from trade_ideas.core import analytics, settings
+from trade_ideas.core import settings
 from trade_ideas.tradingview import tv_connection, tv_scraper
 
 
 def _when(stamp: str | None) -> str:
-    if not stamp:
-        return "never"
-    zone = analytics._zone(settings.display_timezone())
-    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(zone).strftime("%b %d %I:%M %p")
+    return tv_connection.when(stamp) or "never"
 
 
 def _show(result: tv_connection.Result) -> None:
@@ -53,30 +49,10 @@ def main() -> None:
     info = status_section(path)
 
     st.markdown("#### Sign in")
-    st.write("A TradingView tab opens in the browser you already use, like **Connect to Stocktwits**. Sign in "
-             "there (if you already are, there's nothing to do); the app picks the sign-in up by itself and this "
-             "page updates. Later reads run in the reader's own hidden Chrome with that sign-in.")
+    st.write("Chrome opens in its own window on the reader's TradingView profile, the same way as Stocktwits' "
+             "**Sign in with saved browser**. Sign in there (Google is fine); Chrome closes by itself once the "
+             "sign-in is detected, and this page updates. Later reads use that same Chrome, hidden.")
     if st.button("Sign in to TradingView", type="primary"):
-        with st.spinner("Finish the sign-in in the TradingView tab that opened in your browser (up to 15 minutes)…"):
-            _show(tv_connection.sign_in_in_browser())
-        st.rerun()
-    with st.expander("One-time setup: the browser extension"):
-        from trade_ideas.tradingview import tv_browser_link
-
-        st.markdown(
-            "TradingView has no app sign-in like Stocktwits' OAuth, so a small extension hands the sign-in to the "
-            "app. Install it once in Chrome, in the profile (window) you normally use: Sign in opens its tab there "
-            "(`[tradingview] signin_browser`):\n\n"
-            "1. Open `chrome://extensions` (Edge: `edge://extensions`) and turn on **Developer mode**.\n"
-            "2. Click **Load unpacked** and choose this folder:\n\n"
-            f"   `{tv_browser_link.extension_dir()}`\n\n"
-            "It reads **tradingview.com cookies only**, sends them **only to this PC** (127.0.0.1), and only "
-            "after you click **Sign in to TradingView** here.")
-
-    st.markdown("#### Or sign in in a separate window")
-    st.write("No extension needed: Chrome opens on the reader's own TradingView profile, the same way as "
-             "Stocktwits' **Sign in with saved browser**, and closes once you're signed in.")
-    if st.button("Sign in with a separate Chrome window"):
         with st.spinner("Finish the sign-in in the Chrome window that opened (up to 15 minutes)…"):
             _show(tv_connection.sign_in())
         st.rerun()

@@ -533,5 +533,3 @@ max_pages = 3                   # list pages per run (a run also stops at ideas 
 full_text = true                # open each new idea once to read its whole description
 headless = true
 min_interval_minutes = 120      # the pipeline step runs at most this often
-callback_port = 8766            # sign-in in your own browser: the helper extension answers on 127.0.0.1 here (fixed in its manifest)
-signin_browser = "chrome"       # Sign in opens its tab in your installed Chrome ("default" = Windows' default browser)

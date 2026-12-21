@@ -251,7 +251,7 @@ def run_tradingview(
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc), force: bool = False,
 ) -> str:
     """New ideas from the TradingView authors you follow (a separate process, like the X scrape)."""
-    from trade_ideas.tradingview import tv_scraper
+    from trade_ideas.tradingview import tv_connection, tv_scraper
 
     cfg = settings.tradingview()
     if not cfg.get("enabled", True):
@@ -265,23 +265,10 @@ def run_tradingview(
         gap = timedelta(minutes=int(cfg["min_interval_minutes"]))
         if now() - started < gap - X_INTERVAL_SLACK:
             raise Skipped(f"last TradingView read was under {int(cfg['min_interval_minutes'])} min ago")
-    timeout_s = int(settings.pipeline()["step_timeout_minutes"]) * 60
-    try:
-        result = runner(
-            [sys.executable, "-u", "-m", "trade_ideas.tradingview.tv_scraper", "--log-file", str(tv_scraper.LOG_PATH)],
-            cwd=str(PROJECT_DIR), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=_NO_WINDOW, env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
-            timeout=timeout_s,
-        )
-    except subprocess.TimeoutExpired as error:
-        raise RuntimeError(f"TradingView read still running after {timeout_s // 60} min") from error
-    if result.returncode == tv_scraper.LOGIN_REQUIRED_EXIT:
-        raise RuntimeError("TradingView sign-in expired: sign in again on Settings › TradingView connection.")
-    latest = tv_scraper.last_run(path) or {}
-    if result.returncode != 0:
-        reason = latest.get("error") if latest.get("status") == "error" else None
-        raise RuntimeError(f"TradingView read failed (exit {result.returncode}): {reason or 'see logs/tradingview.log'}")
-    return f"{latest.get('ideas_new') or 0} new ideas ({latest.get('pages') or 0} pages)"
+    result = tv_connection.read_now(runner, path=path, timeout_s=int(settings.pipeline()["step_timeout_minutes"]) * 60)
+    if not result.ok:
+        raise RuntimeError(result.message)
+    return result.message
 
 
 # ------------------------------------------------------------------ reviews and Gemini

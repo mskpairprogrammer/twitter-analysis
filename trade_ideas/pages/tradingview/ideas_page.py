@@ -9,22 +9,14 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from trade_ideas.core import analytics, medallion, settings
-from trade_ideas.tradingview import tv_scraper
+from trade_ideas.core import medallion, settings
+from trade_ideas.tradingview import tv_connection, tv_scraper
 
-LOGIN_COMMAND = "python -m trade_ideas.tradingview.tv_scraper --login"
 BADGES = {"long": "🟢 Long", "short": "🔴 Short"}
 
 
 def _plain(text: str) -> str:
     return (text or "").replace("\\", "\\\\").replace("$", "\\$").replace("\n", "  \n")
-
-
-def _when(stamp: str | None) -> str:
-    if not stamp:
-        return ""
-    zone = analytics._zone(settings.display_timezone())
-    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(zone).strftime("%b %d %I:%M %p")
 
 
 def load(path: Path, days: int) -> pd.DataFrame:
@@ -50,9 +42,9 @@ def status_line(path: Path) -> None:
     if last is None:
         st.caption("Signed in; no read yet. The pipeline's TradingView step will run it.")
     elif last["status"] == "error":
-        st.warning(f"The last read failed ({_when(last['started_at'])}): {last['error']}")
+        st.warning(f"The last read failed ({tv_connection.when(last['started_at'])}): {last['error']}")
     else:
-        st.caption(f"Last read {_when(last['started_at'])}: {last['ideas_new']} new ideas over {last['pages']} pages.")
+        st.caption(f"Last read {tv_connection.when(last['started_at'])}: {last['ideas_new']} new ideas over {last['pages']} pages.")
 
 
 def idea_card(row: dict) -> None:
@@ -67,7 +59,7 @@ def idea_card(row: dict) -> None:
         counts = " · ".join(x for x in (
             f"💬 {int(row['comments'])}" if pd.notna(row.get("comments")) else "",
             f"🚀 {int(row['boosts'])}" if pd.notna(row.get("boosts")) else "") if x)
-        body.caption(f"by {row['author']} · {_when(row.get('published_at'))}"
+        body.caption(f"by {row['author']} · {tv_connection.when(row.get('published_at'))}"
                      + (f" · {row['symbol']}" if row.get("symbol") else "") + (f" · {counts}" if counts else ""))
         text = row.get("text") or ""
         body.markdown(_plain(text[:400] + ("…" if len(text) > 400 else "")))

@@ -2,7 +2,6 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -173,7 +172,7 @@ class PipelineStepTest(unittest.TestCase):
             return subprocess.CompletedProcess([], 0)
 
         with patch.object(settings, "tradingview", return_value=self.cfg()):
-            self.assertEqual(auto_pipeline.run_tradingview(self.path, runner=runner), "4 new ideas (2 pages)")
+            self.assertEqual(auto_pipeline.run_tradingview(self.path, runner=runner), "4 new ideas over 2 pages.")
             with self.assertRaisesRegex(auto_pipeline.Skipped, "under 120 min"):
                 auto_pipeline.run_tradingview(self.path, runner=runner)
 
