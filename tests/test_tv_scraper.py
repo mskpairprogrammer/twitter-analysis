@@ -47,6 +47,11 @@ class ParseTest(unittest.TestCase):
         self.assertEqual((idea.comments, idea.boosts), (1036, 53))
         self.assertEqual(idea.image_url, "https://s3.tradingview.com/q/Qks6UD9H_mid.png")
 
+    def test_a_video_length_is_not_the_publish_time(self):
+        html = card("VIDEO123", when="2026-12-19T10:00:00.000Z").replace(
+            '<time class="publicationDate', '<time datetime="5m 4s">5:04</time><time class="publicationDate')
+        self.assertEqual(tv.parse_cards(page(html))[0].published_at, "2026-12-19T10:00:00+00:00")
+
     def test_short_and_unlabelled_ideas(self):
         ideas = tv.parse_cards(page(card("AAAAAAAA", side="Short"), card("BBBBBBBB", side="")))
         self.assertEqual([i.direction for i in ideas], ["short", None])

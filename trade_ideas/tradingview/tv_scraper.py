@@ -37,6 +37,7 @@ LOCK_PATH = settings.ROOT / "logs" / "tradingview.lock"
 LOG_PATH = settings.ROOT / "logs" / "tradingview.log"
 LOGIN_REQUIRED_EXIT = 3          # auto_pipeline reads it, as for X
 STOP_AFTER_SEEN = 3
+ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T")
 IDEA_ID = re.compile(r"/chart/(?:[^/]+/)?([A-Za-z0-9]{8})-")
 
 _SCHEMA = """
@@ -149,8 +150,8 @@ class _CardParser(HTMLParser):
             card.setdefault("image_url", attrs["src"])
         elif tag == "a" and attrs.get("href", "").startswith("/u/") and not card.get("author"):
             card["author"] = attrs["href"].strip("/").split("/")[-1]
-        elif tag == "time" and attrs.get("datetime"):
-            card.setdefault("published_at", attrs["datetime"])
+        elif tag == "time" and ISO_TIME.match(attrs.get("datetime", "")):
+            card.setdefault("published_at", attrs["datetime"])  # a video's <time> holds its length ("5m 4s")
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "a":
