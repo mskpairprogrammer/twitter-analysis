@@ -111,5 +111,26 @@ class StyleAlertTests(unittest.TestCase):
         self.assertEqual(sent[0][0], "Matches your style: MU")
 
 
+    def test_style_alerts_wait_for_the_pre_open_and_first_hour_window(self):
+        from datetime import datetime, timezone
+        from unittest import mock
+
+        from trade_ideas.combined import alerts
+
+        style = {"enabled": True, "alert": True, "alert_from": "09:00", "alert_until": "10:30"}
+        called = []
+        with mock.patch.object(alerts.settings, "alerts", return_value={"enabled": True}), \
+                mock.patch.object(alerts.settings, "style", return_value=style):
+            late = alerts.send_style(Path("unused.db"), channels={}, matches=lambda p: called.append(p),
+                                     now=datetime(2026, 12, 21, 19, 0, tzinfo=timezone.utc))  # 14:00 New York
+        self.assertEqual(late, [])
+        self.assertEqual(called, [])  # not even looked up outside the window
+
+    def test_favorites_are_your_most_screenshotted_stocks_lately(self):
+        model = {"params": {"examples": [["MU", "2026-12-01", []], ["MU", "2026-11-01", []], ["NVDA", "2026-12-02", []],
+                                         ["QBTS", "2025-01-01", []]]}}
+        self.assertEqual(sm.favorites(Path("unused.db"), 5, model=model, today="2026-12-21"), ["MU", "NVDA"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -389,6 +389,9 @@ STYLE_DEFAULTS: dict[str, Any] = {
     "similar": 3,        # past ticker-days shown as evidence for a match
     "read_per_refresh": 30,   # new screenshots read per Refresh all / pipeline run (about 10 s each, local model)
     "retrain_hours": 20,      # the pipeline retrains the style model at most this often
+    "core_symbols": 5,   # your most-screenshotted stocks join the daily options / gamma snapshot
+    "alert_from": "09:00",   # style alerts only in this New York time window (pre-open and the first hour)
+    "alert_until": "10:30",
 }
 
 MORNINGSTAR_DEFAULTS: dict[str, Any] = {
@@ -418,6 +421,7 @@ TASTE_DEFAULTS: dict[str, Any] = {
     "tie_tier_pct": 0.5,
     "edge_min_calls": 30,
     "missed_scan": 600,
+    "style_boost": 0.05,          # added to a post's score when it names a stock that matches your trading style
     "rerank": True,
     "rerank_model": "",
     "rerank_pool": 50,

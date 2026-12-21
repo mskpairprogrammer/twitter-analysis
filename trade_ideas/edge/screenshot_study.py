@@ -261,7 +261,7 @@ def fills(path: Path) -> pd.DataFrame:
 
 
 TRADE_COLUMNS = ["symbol", "type", "strike", "exp", "direction", "opened", "entry", "closed", "exit",
-                 "ret_pct", "minutes", "result"]
+                 "ret_pct", "minutes", "result", "open_file", "close_file"]
 
 
 def trades(fills_frame: pd.DataFrame) -> pd.DataFrame:
@@ -289,7 +289,8 @@ def trades(fills_frame: pd.DataFrame) -> pd.DataFrame:
         if not other:
             rows.append({**base, "direction": "short" if fill["side"] == "BUY" else "long", "opened": None,
                          "entry": None, "closed": fill["time"], "exit": fill["price"], "ret_pct": None,
-                         "minutes": None, "result": "close only"})
+                         "minutes": None, "result": "close only", "open_file": None,
+                         "close_file": fill.get("file")})
             continue
         opened = other[0]
         queue.remove(opened)
@@ -299,12 +300,14 @@ def trades(fills_frame: pd.DataFrame) -> pd.DataFrame:
         minutes = round((pd.Timestamp(fill["time"]) - pd.Timestamp(opened["time"])).total_seconds() / 60, 1)
         rows.append({**base, "direction": direction, "opened": opened["time"], "entry": opened["price"],
                      "closed": fill["time"], "exit": fill["price"], "ret_pct": ret, "minutes": minutes,
-                     "result": "win" if ret > 0 else "loss" if ret < 0 else "flat"})
+                     "result": "win" if ret > 0 else "loss" if ret < 0 else "flat",
+                     "open_file": opened.get("file"), "close_file": fill.get("file")})
     for key, queue in book.items():
         for opened in queue:
             rows.append({"symbol": key[0], "type": key[1], "strike": key[2], "exp": key[3],
                          "direction": "long" if opened["side"] == "BUY" else "short", "opened": opened["time"],
                          "entry": opened["price"], "closed": None, "exit": None, "ret_pct": None, "minutes": None,
+                         "open_file": opened.get("file"), "close_file": None,
                          "result": "open"})
     frame = pd.DataFrame(rows, columns=TRADE_COLUMNS)
     order = frame["opened"].fillna(frame["closed"])
@@ -364,6 +367,76 @@ def status(path: Path) -> dict[str, Any]:
     }
 
 
+JOURNAL_REF = "shot:"
+
+
+def _expiry(text) -> str | None:
+    """'20 JUN 25' or '2025-06-20' as an ISO date."""
+    text = str(text or "").strip()
+    for fmt in ("%d %b %y", "%d %b %Y", "%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y"):
+        try:
+            return datetime.strptime(text.title() if "%b" in fmt else text, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def _utc(time_text) -> str:
+    moment = pd.Timestamp(time_text)
+    if moment.tzinfo is None:
+        moment = moment.tz_localize(settings.display_timezone())
+    return moment.tz_convert("UTC").isoformat(timespec="seconds")
+
+
+def journal(path: Path, folder: Path | None = None, frame: pd.DataFrame | None = None) -> dict[str, int]:
+    """Add every paired trade (an open and its close, both on screenshots) to the Trade journal as a closed
+    entry, with the order screens attached as its entry/exit pictures when `folder` is given.
+
+    Quantities are blanked out of the screenshots, so each entry has quantity 1: its return in % is right,
+    its dollar P&L is not. An entry carries the screenshot it came from as its broker reference, so importing
+    again never adds it twice."""
+    from trade_ideas.edge import flow_journal  # the journal imports a lot; only this command needs it
+
+    frame = trades(fills(path)) if frame is None else frame
+    paired = frame[frame["result"].isin(["win", "loss", "flat"])] if len(frame) else frame
+    existing = flow_journal.trades(path)
+    refs = set(existing["broker_ref"].dropna()) if len(existing) else set()
+    counts = {"added": 0, "skipped": 0, "unreadable": 0, "pictures": 0}
+    for trade in paired.to_dict("records"):
+        ref = f"{JOURNAL_REF}{trade['open_file']}|{trade['opened']}"
+        if ref in refs:
+            counts["skipped"] += 1
+            continue
+        instrument = {"STOCK": "stock", "CALL": "call", "PUT": "put"}.get(trade["type"], "stock")
+        expiry = _expiry(trade["exp"]) if instrument != "stock" else None
+        if instrument != "stock" and (not expiry or not trade["strike"]):
+            counts["unreadable"] += 1
+            continue
+        try:
+            trade_id = flow_journal.add_trade(
+                path, ticker=trade["symbol"], instrument=instrument, quantity=1,
+                action="buy" if trade["direction"] == "long" else "sell", opened_at=_utc(trade["opened"]),
+                entry_price=float(trade["entry"]), strike=trade["strike"] if instrument != "stock" else None,
+                expiry=expiry, setup="from screenshots",
+                notes=f"Imported from order screenshots; quantity unknown. Held {trade['minutes']:g} min.")
+        except ValueError:  # a symbol the journal doesn't take (a future, an index)
+            counts["unreadable"] += 1
+            continue
+        flow_journal.update_trade(path, trade_id, status="closed", closed_at=_utc(trade["closed"]),
+                                  exit_price=float(trade["exit"]))
+        flow_journal.set_broker_refs(path, trade_id, open_ref=ref,
+                                     close_ref=f"{JOURNAL_REF}{trade['close_file']}|{trade['closed']}")
+        refs.add(ref)
+        counts["added"] += 1
+        if folder is not None:
+            for kind, name in (("entry", trade["open_file"]), ("exit", trade["close_file"])):
+                picture = Path(folder) / str(name or "")
+                if name and picture.is_file():
+                    flow_journal.save_screenshot(path, trade_id, kind, picture.read_bytes(), picture.name)
+                    counts["pictures"] += 1
+    return counts
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -375,6 +448,8 @@ def main(argv: list[str] | None = None) -> int:
     out = sub.add_parser("fills", help="the orders read from broker screens")
     out.add_argument("--csv", type=Path, default=None)
     sub.add_parser("trades", help="opens paired with closes, and your record")
+    imp = sub.add_parser("journal", help="add the paired trades to the Trade journal")
+    imp.add_argument("--folder", type=Path, default=None, help="the screenshot folder, to attach the order screens")
     args = parser.parse_args(argv)
     path = settings.database_path()
     if args.command == "read":
@@ -385,6 +460,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Done: {counts['ok']} read, {counts['failed']} failed, {counts['left']} left for another run.")
     elif args.command == "status":
         print(status(path))
+    elif args.command == "journal":
+        if args.folder is not None and not args.folder.is_dir():
+            parser.error(f"not a folder: {args.folder}")
+        counts = journal(path, args.folder)
+        print(f"{counts['added']} trades added to the journal ({counts['pictures']} pictures), "
+              f"{counts['skipped']} already there, {counts['unreadable']} with an unreadable contract.")
     elif args.command == "trades":
         frame = trades(fills(path))
         print(frame.to_string(index=False) if len(frame) else "No trades read yet.")

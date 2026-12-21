@@ -261,6 +261,7 @@ edge_min_calls = 30             # priced calls needed before taste can be proven
 missed_scan = 600               # "you'd like these": newest posts per source scanned for each ranking
 # Stage-2 Gemini reranker, as on YouTube for you: scores the top Stage-1 posts in one LLM call to demote hype/promo.
 rerank = true                   # blend cached Gemini rerank scores into For you suggestions (and rerank in the pipeline)
+style_boost = 0.05              # lift posts naming a stock that matches your trading style ([style] min_score); 0 turns it off
 rerank_model = ""               # Gemini model; "" = the YouTube reranker's model ([youtube] rerank_model, then summary_model)
 rerank_pool = 50                # Stage-1 posts sent to the reranker per run
 
@@ -421,6 +422,42 @@ gex_days = 45                   # expirations within this many days count
 import_days = 7                 # each import looks back this far (repeats are recognised and skipped)
 vol_idea_symbols = 30           # also fetch chains for this many top consolidated ideas (IV, expected and earnings move; 0 = off)
 
+# Interactive Brokers (read-only): option chains through TWS or IB Gateway running on this PC, used for implied
+# volatility, expected move and gamma levels when Schwab isn't signed in. In TWS: File > Global Configuration >
+# API > Settings: Enable ActiveX and Socket Clients, Read-Only API, localhost only. Never places orders.
+[ibkr]
+enabled = true
+backend = "ib_async"            # "ib_async" (built); "ibapi" (IBKR's official TWS API) is a slot for a future switch
+host = "127.0.0.1"
+port = 7496                     # TWS live 7496, TWS paper 7497, IB Gateway live 4001 / paper 4002
+client_id = 23                  # any number no other API app on the same TWS uses
+market_data_type = 4            # 4 = live when subscribed (OPRA for options), else delayed / last known
+max_expiries = 4                # nearest expirations within [schwab] gex_days
+strike_pct = 12                 # strikes within this % of the price
+batch = 45                      # contracts quoted at once (IBKR allows ~100 simultaneous lines)
+wait_s = 3.0                    # seconds each batch streams before it is read
+timeout_s = 8.0
+
+# Levels you usually draw, computed from cached bars for the Setups "your levels" column (edge/levels.py).
+[levels]
+profile_sessions = 5            # volume profile over this many sessions of 5-minute bars
+bins = 40                       # price bins in the profile
+value_area = 0.70               # share of volume in the value area
+swing_days = 20                 # the swing the Fibonacci pocket is measured on (daily bars)
+pocket = [0.705, 0.886]         # retracement band
+near_pct = 0.5                  # "at" VWAP / POC when within this % of the price
+
+# Option trades in the shape of premium selling, for your core names and style matches (edge/option_ideas.py):
+# a short put for a bullish idea, a bear call spread for a bearish one. Ideas to check; the app never trades.
+[option_ideas]
+enabled = true
+dte_min = 14                    # expirations between these many days out ...
+dte_target = 30                 # ... nearest this
+dte_max = 50
+target_delta = 0.25             # the short strike's delta (~75% chance it expires worthless)
+width_pct = 2.5                 # spread width: next strike at least this % of the price above the short call
+max_symbols = 12                # chains fetched per run for ideas
+
 # Position sizing and exposure (Setups and Journal pages).
 [risk]
 account_size = 25000            # paper account size in $
@@ -470,6 +507,9 @@ alert = true                    # alert (pop-up / email) when an actionable setu
 similar = 3                     # your most similar past ticker-days shown as evidence
 read_per_refresh = 30           # new screenshots read per Refresh all / pipeline run (about 10 s each with the local model)
 retrain_hours = 20              # the pipeline retrains the style model at most this often
+core_symbols = 5                # your most-screenshotted stocks (last 6 months) join the daily options/gamma snapshot
+alert_from = "09:00"            # style alerts only between these New York times: just before the open and the
+alert_until = "10:30"           # first hour, when scalps happen ("00:00" / "23:59" = any time)
 
 # Morningstar ratings from a Schwab screener export (CSV), shown on Setups. Load the file on Setups; its path is
 # kept in the local database so the page re-reads it when you export again.

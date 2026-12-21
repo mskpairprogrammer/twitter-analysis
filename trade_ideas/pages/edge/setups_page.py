@@ -15,7 +15,9 @@ from trade_ideas.edge import evidence
 from trade_ideas.edge import fractal
 from trade_ideas.edge import hold_risk
 from trade_ideas.edge import ipo_base
+from trade_ideas.edge import levels
 from trade_ideas.edge import odds
+from trade_ideas.edge import option_ideas
 from trade_ideas.edge import regime
 from trade_ideas.core import market_data
 from trade_ideas.core import morningstar
@@ -184,6 +186,25 @@ def main() -> None:
                 help="0-100: how much this stock, as of today's open, looks like the stocks you took screenshots of "
                      "(trend, averages, volatility, volume, gap, 52-week range). It says nothing about the order-flow "
                      "trigger: open Bookmap for that. Blank without a trained style model or for a thinly traded stock."),
+            "your_levels": st.column_config.TextColumn(
+                "your levels", width="large",
+                help="Levels you usually draw, computed from cached bars: the latest session's VWAP, the 5-session "
+                     "volume profile (point of control and 70% value area) and the 0.705-0.886 Fibonacci pocket of "
+                     "the 20-day swing (from the high for a long, the low for a short). ✓ marks the ones the price is "
+                     "at. Order flow (CVD, resting size) still needs Bookmap."),
+            "option_idea": st.column_config.TextColumn(
+                "option idea", width="large",
+                help="Premium-selling version of the idea from the latest option chain (Schwab, or IBKR through TWS): "
+                     "a short put if bullish, a bear call spread if bearish, at about 0.25 delta and ~30 days "
+                     "([option_ideas]). An idea to check, not an order."),
+            "max_pain": st.column_config.NumberColumn(
+                "max pain", format="$%.2f",
+                help="The price at which that expiry's open options would pay holders the least. Context only."),
+            "short_interest": st.column_config.TextColumn(
+                "short interest", width="medium",
+                help="Latest exchange short-interest report (Nasdaq, twice a month): shares short, days to cover "
+                     "(short interest / average daily volume) and the change from the report before. High and "
+                     "rising is squeeze fuel, and a warning for a short idea. Refreshed by the pipeline."),
             "style_like": st.column_config.TextColumn(
                 "like your", help="Your past ticker-days (screenshots) most like this stock today."),
             "price": st.column_config.NumberColumn(format="$%.2f"),
@@ -396,6 +417,9 @@ def build(path, ideas: pd.DataFrame, *, exposure: dict | None = None, fractals: 
                             for s, p in zip(frame["symbol"], frame["price"])]
     frame["tradingview"] = [morningstar.tv_label(rated.get(s or "")) for s in frame["symbol"]]
     frame["chart"] = [tradingview.chart_url(s) for s in frame["symbol"]]
+    frame["option_idea"], frame["max_pain"] = _option_columns(path, frame)
+    frame["your_levels"] = _level_column(path, frame, bars)
+    frame["short_interest"] = _short_interest_column(path, frame)
     detail: dict = {}
     if fractals:
         shapes = _fractal_columns(path, frame, bars)
@@ -412,12 +436,12 @@ def build(path, ideas: pd.DataFrame, *, exposure: dict | None = None, fractals: 
 
 
 COMPACT = ["rank", "verdict", "why", "ticker", "chart", "direction", "style", "morningstar", "tradingview", "state",
-           "price", "entry", "stop", "target", "rr", "exp_r", "shares", "url"]
+           "price", "your_levels", "entry", "stop", "target", "rr", "exp_r", "shares", "url"]
 FULL = ["rank", "verdict", "why", "source", "ticker", "chart", "direction", "style", "morningstar", "tradingview",
         "state", "evidence",
-        "price", "entry", "target", "stop", "rr", "target_first", "exp_r", "shares", "lookalikes", "measured_move",
-        "mm_first", "ipo_path", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct", "iv_rv",
-        "iv_rank", "style_like", "flags", "score", "author", "url"]
+        "price", "your_levels", "entry", "target", "stop", "rr", "target_first", "exp_r", "shares", "lookalikes",
+        "measured_move", "mm_first", "ipo_path", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
+        "iv_rv", "iv_rank", "option_idea", "max_pain", "short_interest", "style_like", "flags", "score", "author", "url"]
 
 
 def table_columns(full: bool, warnings: list[str], *, decided: bool = False) -> list[str]:
@@ -505,6 +529,56 @@ def _style_columns(path, frame: pd.DataFrame, bars: pd.DataFrame) -> tuple[list,
     by = {r.symbol: r for r in scored.itertuples(index=False) if r.liquid and r.symbol not in style_model.NOT_STOCKS}
     return ([round(float(by[s].style_score) * 100) if s in by else None for s in frame["symbol"]],
             [by[s].like if s in by else "" for s in frame["symbol"]])
+
+
+def _short_interest_column(path, frame: pd.DataFrame) -> list[str]:
+    """The cached short-interest report for each idea (the pipeline fetches it; the page never waits)."""
+    try:
+        from trade_ideas.core import short_interest
+
+        cache = short_interest.load(path).set_index("symbol")
+    except Exception:  # noqa: BLE001
+        return [""] * len(frame)
+    return [short_interest.describe(cache.loc[s].to_dict()) if s in cache.index else "" for s in frame["symbol"]]
+
+
+def _level_column(path, frame: pd.DataFrame, bars: pd.DataFrame) -> list[str]:
+    """VWAP, volume profile and the fib pocket for each idea, from cached bars (no download)."""
+    try:
+        symbols = [s for s in frame["symbol"] if s]
+        since = (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=14)).strftime("%Y-%m-%dT%H:%M")
+        intraday = market_data.load_intraday(path, symbols, since=since)
+    except Exception:  # noqa: BLE001 - extra column never breaks the page
+        return [""] * len(frame)
+    cfg = levels.config()
+    out = []
+    for row in frame.itertuples(index=False):
+        if not row.symbol:
+            out.append("")
+            continue
+        try:
+            found = levels.compute(intraday[intraday["symbol"] == row.symbol], bars[bars["symbol"] == row.symbol],
+                                   setups.parse_side(row.direction), None if pd.isna(row.price) else float(row.price), cfg)
+            out.append(found["text"])
+        except Exception:  # noqa: BLE001
+            out.append("")
+    return out
+
+
+def _option_columns(path, frame: pd.DataFrame) -> tuple[list, list]:
+    """The saved option idea matching each idea's direction (short put if bullish, bear call spread if bearish),
+    and max pain for its expiry. Blank until the pipeline has fetched a chain for the ticker."""
+    try:
+        saved = option_ideas.latest(path, [s for s in frame["symbol"] if s])
+    except Exception:  # noqa: BLE001 - extra columns never break the page
+        saved = {}
+    texts, pains = [], []
+    for symbol, direction in zip(frame["symbol"], frame["direction"]):
+        side = {"long": "bullish", "short": "bearish"}.get(setups.parse_side(direction) or "")
+        found = saved.get((symbol, side)) if side else None
+        texts.append(found["text"] if found else "")
+        pains.append(found["max_pain"] if found else None)
+    return texts, pains
 
 
 def top_setups(path, n: int = 3) -> tuple[pd.DataFrame, str | None]:
