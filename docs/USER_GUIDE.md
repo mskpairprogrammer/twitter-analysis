@@ -61,8 +61,8 @@ and the data looks old, or after you change something.
 
 ### The background Market brief
 
-While the app is open, it checks once a minute whether a new Market brief is due (hourly in market hours, every
-4 hours otherwise) and writes it in the background. It waits 45 seconds after you open the app before the first
+While the app is open, it checks once a minute whether a new Market brief is due (every 2 hours in market hours, every
+8 hours otherwise) and writes it in the background. It waits 45 seconds after you open the app before the first
 check, and skips a check while a brief, Refresh all or a pipeline run is going. The brief page shows when it was
 last updated and when the next one is due. Turn this off with `app_schedule = false` under `[brief]` in
 `config.toml`.

@@ -304,7 +304,7 @@ The sidebar has the section switcher, the page links, **🔄 Refresh all**, the 
 **🔄 Refresh all** runs every refresh in the order each needs, in the background: Gemini consolidation, prices
 with earnings and catalyst dates, price history for the scorecards, the Stocktwits attention check, then a new
 Market brief and feed summary. Each page's own refresh button still works for a quick single refresh. While the
-app is open it also writes a due Market brief in the background (hourly in market hours, `[brief] app_schedule`),
+app is open it also writes a due Market brief in the background (every 2 hours in market hours, `[brief] app_schedule`),
 so the brief page shows when it was last updated instead of making you wait for it.
 
 | Section | Page | What it's for |

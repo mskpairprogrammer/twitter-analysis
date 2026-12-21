@@ -361,8 +361,8 @@ judge_profile_dismissed = 15    # recent dismissed videos shown to the judge to 
 [brief]
 enabled = true                  # the pipeline writes a fresh brief on the schedule below
 model = ""                      # Gemini model; "" = [llm] gemini_chat_default
-interval_market_minutes = 60    # how often while the US market is open
-interval_minutes = 240          # how often otherwise
+interval_market_minutes = 120   # how often while the US market is open (the brief is gemini-4-neon's biggest use)
+interval_minutes = 480          # how often otherwise
 app_schedule = true             # while the app is open, it also writes a due brief in the background (no pipeline needed)
 watchlist = ""                  # Stocktwits watchlist name; "" = your first watchlist
 watchlist_pages = 2             # 50 watchlist messages per page
