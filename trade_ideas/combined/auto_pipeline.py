@@ -67,12 +67,13 @@ LOG_PATH = PROJECT_DIR / "logs" / "pipeline.log"
 STATUS_PATH = PROJECT_DIR / "logs" / "pipeline_status.json"
 LOCK_PATH = PROJECT_DIR / "logs" / "pipeline.lock"
 SCRAPE_LOG = PROJECT_DIR / "logs" / "scrape.log"
-STEPS = ("ollama", "x_scrape", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini", "likes",
+STEPS = ("ollama", "x_scrape", "tradingview", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini", "likes",
          "taste_rerank", "youtube", "yt_rerank", "schwab", "brief", "digest",
          "alerts")
 STEP_LABELS = {
     "ollama": "Ollama",
     "x_scrape": "X scrape + classify",
+    "tradingview": "TradingView ideas",
     "st_sync": "Stocktwits sync",
     "st_classify": "Stocktwits classify",
     "x_review": "X review",
@@ -243,6 +244,44 @@ def run_x_scrape(
         reason = latest.get("error") if latest.get("status") == "error" else None
         raise RuntimeError(f"X scrape failed (exit {code}): {reason or 'see logs/scrape.log'}")
     return f"{latest.get('posts_captured') or 0} new posts, {latest.get('tips_found') or 0} tips"
+
+
+def run_tradingview(
+    path: Path, *, runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc), force: bool = False,
+) -> str:
+    """New ideas from the TradingView authors you follow (a separate process, like the X scrape)."""
+    from trade_ideas.tradingview import tv_scraper
+
+    cfg = settings.tradingview()
+    if not cfg.get("enabled", True):
+        raise Skipped("turned off ([tradingview] enabled)")
+    if not settings.resolve_path(cfg["browser_profile"]).is_dir():
+        raise Skipped("not signed in yet: run `python -m trade_ideas.tradingview.tv_scraper --login` once")
+    last = tv_scraper.last_run(path)
+    if not force and last and last["status"] == "ok":
+        started = datetime.fromisoformat(last["started_at"].replace("Z", "+00:00"))
+        started = started if started.tzinfo else started.replace(tzinfo=timezone.utc)
+        gap = timedelta(minutes=int(cfg["min_interval_minutes"]))
+        if now() - started < gap - X_INTERVAL_SLACK:
+            raise Skipped(f"last TradingView read was under {int(cfg['min_interval_minutes'])} min ago")
+    timeout_s = int(settings.pipeline()["step_timeout_minutes"]) * 60
+    try:
+        result = runner(
+            [sys.executable, "-u", "-m", "trade_ideas.tradingview.tv_scraper", "--log-file", str(tv_scraper.LOG_PATH)],
+            cwd=str(PROJECT_DIR), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=_NO_WINDOW, env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"TradingView read still running after {timeout_s // 60} min") from error
+    if result.returncode == tv_scraper.LOGIN_REQUIRED_EXIT:
+        raise RuntimeError("TradingView sign-in expired: run `python -m trade_ideas.tradingview.tv_scraper --login`.")
+    latest = tv_scraper.last_run(path) or {}
+    if result.returncode != 0:
+        reason = latest.get("error") if latest.get("status") == "error" else None
+        raise RuntimeError(f"TradingView read failed (exit {result.returncode}): {reason or 'see logs/tradingview.log'}")
+    return f"{latest.get('ideas_new') or 0} new ideas ({latest.get('pages') or 0} pages)"
 
 
 # ------------------------------------------------------------------ reviews and Gemini
@@ -738,6 +777,7 @@ def run_pipeline(
 
     attempt("ollama", lambda: ensure_ollama(start=bool(cfg["start_ollama"]), sleep=sleep))
     attempt("x_scrape", lambda: run_x_scrape(path, cfg, force=force_x))
+    attempt("tradingview", lambda: run_tradingview(path))
 
     stocktwits_steps = {"sync": "st_sync", "classify": "st_classify"}
     if {"st_sync", "st_classify"} <= set(skip):

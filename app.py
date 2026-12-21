@@ -20,6 +20,8 @@ SOURCES: dict[str, list[st.Page]] = {
     "Feeds": [
         st.Page("trade_ideas/pages/x/dashboard.py", title="Feed", icon="📈", url_path="x"),
         st.Page("trade_ideas/pages/stocktwits/pulse.py", title="Symbol pulse", icon="💓", url_path="stocktwits-pulse"),
+        st.Page("trade_ideas/pages/tradingview/ideas_page.py", title="TradingView ideas", icon="📐",
+                url_path="tradingview"),
     ],
     "Combined": [
         st.Page(

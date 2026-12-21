@@ -1,0 +1,410 @@
+"""Incrementally read TradingView ideas from the authors you follow (ideas/followed-authors), like the X scraper.
+
+TradingView labels each idea itself (symbol, Long / Short, title, chart picture), so no LLM is needed to find
+the ticker or the direction. New ideas are stored in the `tv_ideas` table; a run stops at the first few ideas it
+already has (or pages back further with --older).
+
+Sign in once, in a visible browser, with a profile kept next to the app (git-ignored):
+
+    python -m trade_ideas.tradingview.tv_scraper --login
+
+Then:
+
+    python -m trade_ideas.tradingview.tv_scraper [--max-pages N] [--older] [--no-headless]
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sqlite3
+import sys
+import time
+from contextlib import ExitStack, closing
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urljoin, urlsplit
+
+from trade_ideas.core import medallion
+from trade_ideas.core import settings
+
+BASE = "https://www.tradingview.com"
+SIGNIN_PATH = "/accounts/signin"
+LOCK_PATH = settings.ROOT / "logs" / "tradingview.lock"
+LOG_PATH = settings.ROOT / "logs" / "tradingview.log"
+LOGIN_REQUIRED_EXIT = 3          # auto_pipeline reads it, as for X
+STOP_AFTER_SEEN = 3
+IDEA_ID = re.compile(r"/chart/(?:[^/]+/)?([A-Za-z0-9]{8})-")
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS tv_ideas (
+    id            TEXT PRIMARY KEY,      -- TradingView's 8-character idea id (from the link)
+    author        TEXT NOT NULL,
+    url           TEXT NOT NULL,
+    title         TEXT,
+    text          TEXT,                  -- the full description when it could be read, else the card's snippet
+    symbol        TEXT,                  -- exchange:ticker as TradingView shows it, e.g. NASDAQ:NVDA
+    ticker        TEXT,                  -- the ticker part, e.g. NVDA
+    direction     TEXT,                  -- long / short / NULL (no strategy label: education, analysis)
+    image_url     TEXT,
+    published_at  TEXT,                  -- UTC ISO time from the card
+    comments      INTEGER,
+    boosts        INTEGER,
+    full_text     INTEGER NOT NULL DEFAULT 0,
+    scraped_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tv_ideas_published ON tv_ideas (published_at);
+CREATE TABLE IF NOT EXISTS tv_runs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at   TEXT NOT NULL,
+    finished_at  TEXT,
+    pages        INTEGER NOT NULL DEFAULT 0,
+    ideas_seen   INTEGER NOT NULL DEFAULT 0,
+    ideas_new    INTEGER NOT NULL DEFAULT 0,
+    status       TEXT NOT NULL DEFAULT 'running',
+    error        TEXT
+);
+"""
+
+
+class LoginRequired(RuntimeError):
+    """TradingView sent the browser to its sign-in page: run --login once."""
+
+
+@dataclass
+class Idea:
+    id: str
+    url: str
+    author: str = ""
+    title: str = ""
+    text: str = ""
+    symbol: str = ""
+    direction: str | None = None
+    image_url: str = ""
+    published_at: str | None = None
+    comments: int | None = None
+    boosts: int | None = None
+    full_text: bool = False
+
+    @property
+    def ticker(self) -> str:
+        return self.symbol.rpartition(":")[2].upper()
+
+
+def ensure_schema(db) -> None:
+    db.executescript(_SCHEMA)
+
+
+def _count(label: str | None) -> int | None:
+    found = re.search(r"[\d,]+", label or "")
+    return int(found.group().replace(",", "")) if found else None
+
+
+class _CardParser(HTMLParser):
+    """Idea cards (<article>) on a TradingView ideas list. Keyed on the stable data-qa-id attributes; class
+    names carry build hashes, so only their readable prefix is matched."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.cards: list[dict[str, Any]] = []
+        self._depth = 0          # <article> nesting
+        self._card: dict[str, Any] | None = None
+        self._capture: str | None = None   # "title" / "text" while inside that link
+
+    def handle_starttag(self, tag: str, attrs_list) -> None:
+        attrs = {k: v or "" for k, v in attrs_list}
+        if tag == "article":
+            self._depth += 1
+            if self._depth == 1:
+                self._card = {"title": "", "text": ""}
+            return
+        card = self._card
+        if card is None:
+            return
+        qa = attrs.get("data-qa-id", "")
+        classes = attrs.get("class", "")
+        if tag == "a" and qa == "ui-lib-card-link-title":
+            card["url"] = urljoin(BASE, attrs.get("href", ""))
+            self._capture = "title"
+        elif tag == "a" and qa == "ui-lib-card-link-paragraph":
+            self._capture = "text"
+        elif tag == "a" and qa == "ui-lib-card-preview-link-icon":
+            card.setdefault("symbol", attrs.get("title", ""))
+        elif tag == "a" and qa == "ui-lib-card-comment-button":
+            card["comments"] = _count(attrs.get("aria-label"))
+        elif qa == "ui-lib-card-like-button-count":
+            card["boosts"] = _count(attrs.get("aria-label"))
+        elif tag == "span" and "strategyLong" in classes:
+            card["direction"] = "long"
+        elif tag == "span" and "strategyShort" in classes:
+            card["direction"] = "short"
+        elif tag == "img" and "image-" in classes and attrs.get("src", "").startswith("http"):
+            card.setdefault("image_url", attrs["src"])
+        elif tag == "a" and attrs.get("href", "").startswith("/u/") and not card.get("author"):
+            card["author"] = attrs["href"].strip("/").split("/")[-1]
+        elif tag == "time" and attrs.get("datetime"):
+            card.setdefault("published_at", attrs["datetime"])
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a":
+            self._capture = None
+        elif tag == "article" and self._depth:
+            self._depth -= 1
+            if self._depth == 0 and self._card is not None:
+                self.cards.append(self._card)
+                self._card = None
+
+    def handle_data(self, data: str) -> None:
+        if self._card is not None and self._capture:
+            self._card[self._capture] += data
+
+
+def _utc(stamp: str | None) -> str | None:
+    if not stamp:
+        return None
+    return stamp.replace(".000Z", "Z").replace("Z", "+00:00")
+
+
+def parse_cards(html: str) -> list[Idea]:
+    """Every idea card on a list page, in page order (newest first on followed-authors)."""
+    parser = _CardParser()
+    parser.feed(html)
+    ideas: list[Idea] = []
+    for card in parser.cards:
+        url = card.get("url") or ""
+        found = IDEA_ID.search(urlsplit(url).path)
+        if not found:
+            continue  # not an idea (a script, an ad, a stream)
+        ideas.append(Idea(
+            id=found.group(1), url=url, author=card.get("author", ""), title=card["title"].strip(),
+            text=card["text"].strip(), symbol=card.get("symbol", ""), direction=card.get("direction"),
+            image_url=card.get("image_url", ""), published_at=_utc(card.get("published_at")),
+            comments=card.get("comments"), boosts=card.get("boosts"),
+        ))
+    return ideas
+
+
+def known(db, ids: list[str]) -> set[str]:
+    if not ids:
+        return set()
+    marks = ",".join("?" * len(ids))
+    return {row[0] for row in db.execute(f"SELECT id FROM tv_ideas WHERE id IN ({marks})", ids)}
+
+
+def save(db, idea: Idea) -> None:
+    db.execute(
+        "INSERT OR IGNORE INTO tv_ideas (id, author, url, title, text, symbol, ticker, direction, image_url, "
+        "published_at, comments, boosts, full_text, scraped_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (idea.id, idea.author, idea.url, idea.title, idea.text, idea.symbol or None, idea.ticker or None,
+         idea.direction, idea.image_url or None, idea.published_at, idea.comments, idea.boosts,
+         int(idea.full_text), medallion.utc_now()))
+    db.commit()
+
+
+def page_url(feed_url: str, number: int) -> str:
+    """Page `number` of a list: /ideas/followed-authors/page-2/."""
+    base = feed_url.rstrip("/") + "/"
+    return base if number <= 1 else f"{base}page-{number}/"
+
+
+@dataclass
+class RunStats:
+    pages: int = 0
+    seen: int = 0
+    new: int = 0
+    added: list[str] = field(default_factory=list)
+
+
+def collect(
+    load_page: Callable[[str], str], feed_url: str, db, *, max_pages: int, stop_at_seen: bool = True,
+    full_text: Callable[[Idea], str | None] | None = None, log: Callable[[str], None] = print,
+) -> RunStats:
+    """Walk the list pages, store new ideas, stop at `STOP_AFTER_SEEN` stored ones in a row (unless
+    `stop_at_seen` is off) or at an empty page. `load_page` returns a page's HTML; `full_text` reads one
+    idea's whole description (None keeps the card's snippet)."""
+    stats = RunStats()
+    in_a_row = 0
+    for number in range(1, max(1, max_pages) + 1):
+        ideas = parse_cards(load_page(page_url(feed_url, number)))
+        stats.pages += 1
+        if not ideas:
+            log(f"Page {number}: no ideas; stopping.")
+            break
+        stored = known(db, [i.id for i in ideas])
+        for idea in ideas:
+            stats.seen += 1
+            if idea.id in stored or idea.id in stats.added:
+                in_a_row += 1
+                if stop_at_seen and in_a_row >= STOP_AFTER_SEEN:
+                    log(f"Stopping after {STOP_AFTER_SEEN} ideas already stored.")
+                    return stats
+                continue
+            in_a_row = 0
+            if full_text is not None:
+                try:
+                    text = full_text(idea)
+                except Exception as error:  # noqa: BLE001 - the snippet is still worth keeping
+                    log(f"Couldn't read the full text of {idea.url}: {error}")
+                    text = None
+                if text and len(text) >= len(idea.text):
+                    idea.text, idea.full_text = text.strip(), True
+            save(db, idea)
+            stats.new += 1
+            stats.added.append(idea.id)
+            label = f"{idea.direction or 'idea'} {idea.ticker}".strip()
+            log(f"New {label} by {idea.author}: {idea.title} ({idea.url})")
+    return stats
+
+
+# ------------------------------------------------------------------ browser
+
+
+def _on_signin(url: str) -> bool:
+    return urlsplit(url).path.startswith(SIGNIN_PATH)
+
+
+def _signed_in(context) -> bool:
+    return any(c.get("name") == "sessionid" and "tradingview.com" in c.get("domain", "")
+               for c in context.cookies())
+
+
+def wait_for_login(context, page, timeout_s: int = 900) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            if _signed_in(context) and not _on_signin(page.url):
+                return True
+            page.wait_for_timeout(2000)
+        except Exception:  # noqa: BLE001 - the window was closed
+            return False
+    return False
+
+
+def _browser_page_loader(page) -> Callable[[str], str]:
+    def load(url: str) -> str:
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        if _on_signin(page.url):
+            raise LoginRequired("TradingView asked to sign in: run `python -m trade_ideas.tradingview.tv_scraper "
+                                "--login` once.")
+        try:
+            page.wait_for_selector("article", timeout=15000)
+        except Exception:  # noqa: BLE001 - an empty page (no ideas yet / past the last page)
+            pass
+        page.wait_for_timeout(800)
+        return page.content()
+    return load
+
+
+def _full_text_reader(context) -> Callable[[Idea], str | None]:
+    reader = context.new_page()
+
+    def read(idea: Idea) -> str | None:
+        reader.goto(idea.url, wait_until="domcontentloaded", timeout=45000)
+        box = reader.locator("div[class^='description-'], div[class*=' description-']").first
+        box.wait_for(timeout=15000)
+        return box.inner_text()
+    return read
+
+
+def _start_run(db) -> int:
+    cursor = db.execute("INSERT INTO tv_runs (started_at) VALUES (?)", (medallion.utc_now(),))
+    db.commit()
+    return int(cursor.lastrowid)
+
+
+def _finish_run(db, run_id: int, stats: RunStats, status: str, error: str | None = None) -> None:
+    db.execute("UPDATE tv_runs SET finished_at=?, pages=?, ideas_seen=?, ideas_new=?, status=?, error=? WHERE id=?",
+               (medallion.utc_now(), stats.pages, stats.seen, stats.new, status, error, run_id))
+    db.commit()
+
+
+def last_run(path: Path) -> dict[str, Any] | None:
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        row = db.execute("SELECT started_at, finished_at, pages, ideas_seen, ideas_new, status, error "
+                         "FROM tv_runs ORDER BY id DESC LIMIT 1").fetchone()
+    names = ("started_at", "finished_at", "pages", "ideas_seen", "ideas_new", "status", "error")
+    return dict(zip(names, row)) if row else None
+
+
+def main(argv: list[str] | None = None) -> int:
+    from playwright.sync_api import sync_playwright
+
+    from trade_ideas.x import x_trade_scraper as xs  # same browser hardening and log handling as X
+
+    cfg = settings.tradingview()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--login", action="store_true", help="sign in to TradingView in a visible browser")
+    parser.add_argument("--max-pages", type=int, default=int(cfg["max_pages"]))
+    parser.add_argument("--older", action="store_true", help="keep paging past ideas already stored")
+    parser.add_argument("--headless", action=argparse.BooleanOptionalAction, default=bool(cfg["headless"]))
+    parser.add_argument("--full-text", action=argparse.BooleanOptionalAction, default=bool(cfg["full_text"]),
+                        help="open each new idea once to read its whole description")
+    parser.add_argument("--log-file", help="append all output to this file (scheduled runs)")
+    args = parser.parse_args(argv)
+    feed_url = str(cfg["url"])
+    if urlsplit(feed_url).hostname not in ("www.tradingview.com", "tradingview.com"):
+        parser.error("[tradingview] url must be on tradingview.com")
+    with ExitStack() as stack:
+        if args.log_file:
+            log_path = Path(args.log_file)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            xs._rotate_log(log_path)
+            handle = stack.enter_context(log_path.open("a", encoding="utf-8", errors="replace", buffering=1))
+            saved = sys.stdout, sys.stderr
+            sys.stdout = sys.stderr = handle
+            stack.callback(lambda: (setattr(sys, "stdout", saved[0]), setattr(sys, "stderr", saved[1])))
+            print(f"\n=== run started {time.strftime('%Y-%m-%d %H:%M:%S')} ===")
+        path = settings.database_path()
+        try:
+            with xs.profile_lock(LOCK_PATH), sync_playwright() as playwright:
+                headless = False if args.login else args.headless
+                context = playwright.chromium.launch_persistent_context(
+                    str(settings.resolve_path(cfg["browser_profile"])),
+                    channel=settings.get("scraper.channel") or None, headless=headless, no_viewport=not headless,
+                    ignore_default_args=["--enable-automation"],
+                    args=["--disable-blink-features=AutomationControlled", "--start-maximized"],
+                )
+                try:
+                    page = context.pages[0] if context.pages else context.new_page()
+                    if headless:
+                        xs.mask_headless_user_agent(context, page)
+                    if args.login:
+                        page.goto(f"{BASE}{SIGNIN_PATH}/?next={urlsplit(feed_url).path}", wait_until="domcontentloaded")
+                        print("Sign in to TradingView in the browser window; the session is saved when it's detected.")
+                        if not wait_for_login(context, page):
+                            print("Sign-in not detected; the browser was closed or timed out.", file=sys.stderr)
+                            return 1
+                        print("Signed in; session saved.")
+                        return 0
+                    with closing(medallion.connect(path)) as db:
+                        ensure_schema(db)
+                        run_id = _start_run(db)
+                        stats = RunStats()
+                        try:
+                            stats = collect(_browser_page_loader(page), feed_url, db, max_pages=args.max_pages,
+                                            stop_at_seen=not args.older,
+                                            full_text=_full_text_reader(context) if args.full_text else None)
+                        except BaseException as error:
+                            _finish_run(db, run_id, stats, "error", str(error) or type(error).__name__)
+                            raise
+                        _finish_run(db, run_id, stats, "ok")
+                        print(f"Done: {stats.new} new ideas over {stats.pages} pages ({stats.seen} seen).")
+                finally:
+                    context.close()
+        except LoginRequired as error:
+            print(f"Error: {error}", file=sys.stderr)
+            return LOGIN_REQUIRED_EXIT
+        except (sqlite3.Error, OSError, RuntimeError) as error:
+            print(f"Error: {error}", file=sys.stderr)
+            return 1
+        except Exception as error:  # noqa: BLE001 - Playwright errors
+            print(f"Error: {type(error).__name__}: {error}", file=sys.stderr)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

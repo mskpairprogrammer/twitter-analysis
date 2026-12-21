@@ -521,3 +521,15 @@ weekend_times = ["11:00"]
 max_posts = 300
 max_scrolls = 60
 headless = true
+
+# TradingView ideas from the authors you follow (trade_ideas/tradingview/tv_scraper.py). Sign in once with
+#   python -m trade_ideas.tradingview.tv_scraper --login
+# The pipeline's "tradingview" step then reads new ideas; it is skipped until that sign-in has been done.
+[tradingview]
+enabled = true
+url = "https://www.tradingview.com/ideas/followed-authors/"
+browser_profile = "tradingview_browser_profile"   # git-ignored, holds the signed-in session
+max_pages = 3                   # list pages per run (a run also stops at ideas it already has)
+full_text = true                # open each new idea once to read its whole description
+headless = true
+min_interval_minutes = 120      # the pipeline step runs at most this often
