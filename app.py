@@ -106,7 +106,9 @@ def render_switcher(current: st.Page):
             st.session_state.pop("_source_shown", None)
             st.rerun()
         if choice != source:
-            st.switch_page(remembered.get(choice) or SOURCES[choice][0])
+            # query_params={} (not the default None): Streamlit refuses to clear the address when a tab bar on the
+            # page you leave is bound to it (Feed's ?feed_view=), but replacing it with nothing is allowed.
+            st.switch_page(remembered.get(choice) or SOURCES[choice][0], query_params={})
         hidden = usage.hidden_pages(settings.database_path())  # pages you dropped on the App usage page
         for page in SOURCES[source]:
             if page.url_path not in hidden or page.url_path == current.url_path:

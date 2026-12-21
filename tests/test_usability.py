@@ -306,6 +306,18 @@ class NavigationTests(unittest.TestCase):
                          ["Stocktwits", "TradingView ideas (Chrome)", "TradingView buttons (MCP)"])
         self.assertIn("Sign in to TradingView", [b.label for b in at.button])
 
+    def test_leaving_the_feed_for_another_group_keeps_working(self):
+        # The Feed's view tabs are bound to ?feed_view=; switching group used to clear the address and crash.
+        at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=90)
+        at.run()
+        at.switch_page("trade_ideas/pages/x/dashboard.py")
+        at.query_params["feed_view"] = "TradingView"
+        at.run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        for group in ("Combined", "Edge", "Settings", "Feeds"):
+            at.segmented_control(key="source_toggle").set_value(group).run()
+            self.assertEqual(len(at.exception), 0, (group, at.exception))
+
     def test_a_view_can_be_opened_from_the_address(self):
         at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=90)
         at.query_params["scorecard_view"] = "Track record"
@@ -346,7 +358,7 @@ def seed_setups(path: Path) -> None:
 
 class PlanAndVerdictPageTests(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.TemporaryDirectory()
+        self.dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # Windows: a page may still hold t.db open
         self.path = Path(self.dir.name) / "t.db"
         seed_setups(self.path)
         self.env = patch.dict(os.environ, {"DB_PATH": str(self.path)})
