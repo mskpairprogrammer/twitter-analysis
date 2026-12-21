@@ -67,8 +67,8 @@ LOG_PATH = PROJECT_DIR / "logs" / "pipeline.log"
 STATUS_PATH = PROJECT_DIR / "logs" / "pipeline_status.json"
 LOCK_PATH = PROJECT_DIR / "logs" / "pipeline.lock"
 SCRAPE_LOG = PROJECT_DIR / "logs" / "scrape.log"
-STEPS = ("ollama", "x_scrape", "tradingview", "st_sync", "st_classify", "x_review", "st_review", "prices", "gemini",
-         "likes", "taste_rerank", "youtube", "yt_rerank", "schwab", "brief", "digest", "style",
+STEPS = ("ollama", "x_scrape", "tradingview", "st_sync", "st_classify", "x_review", "st_review", "tv_review",
+         "prices", "gemini", "likes", "taste_rerank", "youtube", "yt_rerank", "schwab", "brief", "digest", "style",
          "alerts")
 STEP_LABELS = {
     "ollama": "Ollama",
@@ -78,6 +78,7 @@ STEP_LABELS = {
     "st_classify": "Stocktwits classify",
     "x_review": "X review",
     "st_review": "Stocktwits review",
+    "tv_review": "TradingView review",
     "prices": "Prices + earnings",
     "gemini": "Gemini ranking",
     "likes": "Likes + For you model",
@@ -258,7 +259,7 @@ def run_tradingview(
     if not cfg.get("enabled", True):
         raise Skipped("turned off ([tradingview] enabled)")
     if not tv_scraper.session(path)["signed_in"]:
-        raise Skipped("not signed in yet: Settings › TradingView connection › Sign in")
+        raise Skipped("not signed in yet: Settings › Connections › TradingView ideas › Sign in")
     last = tv_scraper.last_run(path)
     if not force and last and last["status"] == "ok":
         started = datetime.fromisoformat(last["started_at"].replace("Z", "+00:00"))
@@ -296,6 +297,22 @@ def run_review(
     return detail, fresh
 
 
+def run_tv_review(path: Path, cfg: dict[str, Any], first: str, *,
+                  log: Callable[[str], None] = lambda _m: None) -> tuple[str, int]:
+    """Review new TradingView ideas from `first` on with the local reviewer; returns (detail, ideas newly scored)."""
+    from trade_ideas.tradingview import tv_rankings
+
+    if tv_rankings.counts(path)["ideas"] == 0:
+        raise Skipped("no TradingView ideas yet (read them on the TradingView step or Feed > TradingView)")
+    done = tv_rankings.review(path, limit=int(cfg["tv_review_limit"]), since=first, log=log)
+    detail = f"{done['reviewed']} new reviewed"
+    if done["failed"]:
+        detail += f", {done['failed']} failed"
+    if done["left"]:
+        detail += f", {done['left']} left for the next run"
+    return detail, done["reviewed"]
+
+
 def run_gemini(path: Path, cfg: dict[str, Any], first: str, last: str, *, fresh: int, force: bool = False) -> str:
     missing = extractors.missing_key("gemini")
     if missing:
@@ -312,12 +329,15 @@ def run_gemini(path: Path, cfg: dict[str, Any], first: str, last: str, *, fresh:
                 path,
                 x_limit=int(cfg["gemini_x_limit"]), st_limit=int(cfg["gemini_st_limit"]),
                 combined_limit=int(cfg["gemini_combined_limit"]),
+                tv_limit=int(cfg["gemini_tv_limit"]),
                 x_start=first, x_end=last, st_start=first, st_end=last,
             )
     except ValueError as error:  # no reviewed ideas in the window
         raise Skipped(str(error)) from error
     current = combined_rankings.latest(path)
-    return f"{first} → {last}: ranked from {current.x_count} X + {current.st_count} Stocktwits ideas"
+    detail = f"{first} → {last}: ranked from {current.x_count} X + {current.st_count} Stocktwits"
+    detail += f" + {current.tv_count} TradingView ideas" if current.tv_count else " ideas"
+    return detail
 
 
 def run_prices(path: Path, first: str, last: str) -> str:
@@ -331,6 +351,11 @@ def run_prices(path: Path, first: str, last: str) -> str:
         for idea in stocktwits_rankings.top_ideas(path, source=source, limit=pool, start_date=first, end_date=last):
             if (symbol := setups.normalize_symbol(idea.get("ticker"))):
                 symbols.add(symbol)
+    from trade_ideas.tradingview import tv_rankings
+
+    for idea in tv_rankings.top_ideas(path, limit=pool, start_date=first, end_date=last):
+        if (symbol := setups.normalize_symbol(idea.get("ticker"))):
+            symbols.add(symbol)
     journal = edge_store.journal(path)
     symbols |= set(journal["ticker"].dropna()) if not journal.empty else set()
     tracked = set(idea_tracker.tracked_symbols(path))
@@ -693,7 +718,7 @@ def run_digest(path: Path, *, now: datetime | None = None, make: Callable[..., d
     if made.get("reused"):
         return "no new posts since the last summary (no Gemini call)"
     groups = (made.get("digest") or {}).get("groups", [])
-    posts = int(made.get("x_posts") or 0) + int(made.get("st_posts") or 0)
+    posts = int(made.get("x_posts") or 0) + int(made.get("st_posts") or 0) + int(made.get("tv_posts") or 0)
     return (f"{posts} posts, {len(groups)} groups: " + ", ".join("/".join(g["tickers"]) for g in groups))[:300]
 
 
@@ -814,6 +839,14 @@ def run_pipeline(
 
     attempt("x_review", lambda: review("x"))
     attempt("st_review", lambda: review("stocktwits"))
+
+    def tv_review() -> str:
+        nonlocal fresh
+        detail, new = run_tv_review(path, cfg, first)
+        fresh += new
+        return detail
+
+    attempt("tv_review", tv_review)
     attempt("prices", lambda: run_prices(path, first, last))
     attempt("gemini", lambda: run_gemini(path, cfg, first, last, fresh=fresh, force=force_gemini))
     attempt("likes", lambda: run_likes(path, cfg))

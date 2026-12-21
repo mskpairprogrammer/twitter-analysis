@@ -83,6 +83,22 @@ auto_task_name = "StocktwitsAutoSync" # Windows scheduled task name
 auto_interval_minutes = 30            # how often the scheduled pipeline runs
 auto_review_days = 7                  # the automatic review covers the most recent N days (incl. today)
 
+# TradingView MCP (trade_ideas/core/tradingview_mcp.py): buttons on Market brief, Setups and Journal that send
+# Today's plan to a watchlist, set price alerts at entries / stops / targets, and read one ticker's rating or news.
+# Every call is a button press (never Refresh all, the schedule or alert emails) and counts toward your TradingView
+# plan's daily limit. Sign in and turn the buttons on in Settings > Connections > TradingView buttons (MCP); they're off until then.
+[tradingview_mcp]
+url = "https://mcp.tradingview.com/mcp"
+token_file = "tradingview_oauth.json"  # OAuth tokens (sensitive, git-ignored; DPAPI-encrypted on Windows)
+callback_port = 8766                   # loopback port for the sign-in redirect (Stocktwits uses 8765)
+watchlist_name = "Trading app plan"    # watchlist the plan is sent to (made the first time)
+daily_limit = 50                       # your plan's MCP calls a day: Premium 50, Ultimate 500 (or 500 with the AI add-on)
+alert_resolution = "1"                 # chart timeframe an alert is checked on: "1" = every minute, "1D" = daily close
+alert_days = 30                        # alerts expire after this many days (a swing hold is days to weeks)
+alert_push = true                      # TradingView app notification when an alert fires
+alert_email = false                    # email when an alert fires
+news_limit = 5                         # headlines shown per ticker on Setups
+
 # Edge tools: live price validation, author backtests, confluence and the trade journal.
 # Daily bars come from Yahoo Finance's public chart endpoint and are cached in the database.
 # One unattended run of everything: X scrape -> Stocktwits sync + classify -> X and Stocktwits
@@ -100,6 +116,8 @@ start_ollama = true               # start `ollama serve` when the local Ollama s
 gemini_x_limit = 30               # ideas sent to Gemini from X / Stocktwits, and the combined list size
 gemini_st_limit = 30
 gemini_combined_limit = 30
+gemini_tv_limit = 30              # TradingView ideas sent to Gemini (0 leaves TradingView out of the ranking)
+tv_review_limit = 50              # TradingView ideas the local reviewer reads per run (the rest wait for the next run)
 step_timeout_minutes = 50         # give up waiting on one step (scrape, classify, a review) after this long
 
 [edge]
@@ -446,6 +464,25 @@ value_area = 0.70               # share of volume in the value area
 swing_days = 20                 # the swing the Fibonacci pocket is measured on (daily bars)
 pocket = [0.705, 0.886]         # retracement band
 near_pct = 0.5                  # "at" VWAP / POC when within this % of the price
+
+# Pullback check (edge/pullback.py): a daily-bar version of the Robbins Cup order-flow pullback, shown on Setups,
+# tested in Signal lab, used to fill the Trade journal checklist; loss_streak drives Market brief's pause line.
+[pullback]
+trend_ma = 50                   # trend your way: close above this average...
+slope_ma = 20                   # ...and this average higher than
+slope_days = 10                 # this many sessions ago
+swing_days = 20                 # the swing the 0.705-0.886 pocket is measured on
+pocket = [0.705, 0.886]         # a close beyond the deep level cancels the idea
+profile_days = 20               # value area of this many bars up to the swing high; below it is "discount"
+min_pullback_bars = 3           # the swing high must be at least this many bars back
+confirm_days = 3                # look for the sellers' failed push in this many newest bars
+wick_share = 0.4                # its lower wick at least this share of the bar's range
+vol_mult = 1.2                  # its volume at least this many times the 20-bar average
+stop_atr = 0.1                  # stop this many ATRs beyond the failed low
+min_rr = 1.5                    # reward to the swing high at least this many R
+hold_days = 15                  # the every-stock replay exits at the close after this many sessions
+loss_streak = 3                 # Market brief says "Pause new entries" after this many closed losses in a row
+streak_days = 30                # counting trades closed in this many days
 
 # Option trades in the shape of premium selling, for your core names and style matches (edge/option_ideas.py):
 # a short put for a bullish idea, a bear call spread for a bearish one. Ideas to check; the app never trades.

@@ -272,7 +272,7 @@ The tool never types a password and never solves a CAPTCHA.
 | Service | How | What's stored |
 |---|---|---|
 | **X** | `python -m trade_ideas.x.x_trade_scraper --login` once, with Google, in the scraper's own Chrome profile. Expired logins are renewed from that session | A Google sign-in cookie in `x_browser_profile/` |
-| **TradingView** | Settings › TradingView connection: **Sign in to TradingView** opens Chrome in its own window on the reader's profile (like Stocktwits' saved browser); sign in there. Or `python -m trade_ideas.tradingview.tv_scraper --login`. **Check sign-in**, **Read new ideas now** and **Sign out** are there too. The pipeline's TradingView step is skipped until then | A sign-in cookie in `tradingview_browser_profile/` |
+| **TradingView** | Settings › Connections › TradingView ideas (Chrome): **Sign in to TradingView** opens Chrome in its own window on the reader's profile (like Stocktwits' saved browser); sign in there. Or `python -m trade_ideas.tradingview.tv_scraper --login`. **Check sign-in**, **Read new ideas now** and **Sign out** are there too. The pipeline's TradingView step is skipped until then | A sign-in cookie in `tradingview_browser_profile/` |
 | **Stocktwits** | Stocktwits › Connection: **Connect to Stocktwits** (approve in your browser) or **Sign in with saved browser** (renews by itself). If sign-in fails, sync falls back to reading the website | `stocktwits_oauth.json`, and optionally a Google cookie in `stocktwits_browser_profile/` |
 | **YouTube** | YouTube for you › accounts: sign in with each Google account. Read-only | Tokens in `youtube_tokens/` |
 | **Schwab** | Edge › Journal › Real trades › 🔗 Schwab: open the Schwab sign-in, approve, paste back the address you land on. Lasts 7 days. Read-only: it never places orders | `schwab_tokens.json` |
@@ -328,7 +328,7 @@ so the brief page shows when it was last updated instead of making you wait for 
 | | Confluence | Tickers where several people, or all three sources, agree or disagree |
 | | Journal | Two tabs: **Paper trades** (exposure, decisions in hindsight, your edge versus the app's top picks) and **Real trades** (order-flow context, checklist, notes, results; Schwab import and gamma levels) |
 | ⚙️ **Settings** | X admin | Scrape now, schedule, reset data |
-| | Stocktwits connection | Your account and sign-in |
+| | Connections | Your account and sign-in |
 | | Automation | Setup checklist, last run, schedule, alerts |
 | | App usage | Which pages and controls you use |
 | | Chat history | Saved Gemini and assistant chats, each with its own link |

@@ -72,6 +72,9 @@ def render(path) -> None:
             st.warning(warning)
 
     attention_section(path, watch.items)
+    from trade_ideas.ui import tradingview_ui
+
+    tradingview_ui.journal_panel(path, edge_store.journal(path))  # re-read: the check above may have filled takes
 
     if evaluated.empty:
         st.info("Nothing journaled yet. Add a setup from the Setups page, or use the form below.")

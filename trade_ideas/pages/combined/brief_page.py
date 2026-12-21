@@ -391,10 +391,12 @@ def _md(text: str) -> str:
 
 def point_line(point: dict) -> str:
     """"**@a, @b** (X): what they said" with each handle linked to its profile."""
+    sites = {"X": "https://x.com/{}", "Stocktwits": "https://stocktwits.com/{}",
+             "TradingView": "https://www.tradingview.com/u/{}/"}
+
     def link(handle: str) -> str:
-        name = handle.lstrip("@")
-        site = "https://stocktwits.com/" if point.get("source") == "Stocktwits" else "https://x.com/"
-        return f"[{_md(handle)}]({site}{name})" if point.get("source") in ("X", "Stocktwits") else _md(handle)
+        site = sites.get(point.get("source") or "")
+        return f"[{_md(handle)}]({site.format(handle.lstrip('@'))})" if site else _md(handle)
     return f"{', '.join(link(a) for a in point['authors'])} ({point['source']}): {_md(point['text'])}"
 
 
@@ -403,19 +405,19 @@ def digest_section(path: Path) -> None:
     if not settings.digest()["enabled"]:
         return
     row = feed_digest.latest(path)
-    count = int(row["x_posts"] or 0) + int(row["st_posts"] or 0) if row else 0
+    count = int(row["x_posts"] or 0) + int(row["st_posts"] or 0) + int(row.get("tv_posts") or 0) if row else 0
     with st.expander(f"🗣️ What your feeds are saying ({count} posts from the accounts you follow)", expanded=False):
         _digest_body(path)
 
 
 def _digest_body(path: Path) -> None:
     head, slot = st.columns([4, 1], vertical_alignment="bottom")
-    head.caption("A summary of what the accounts you follow on X and Stocktwits posted.")
+    head.caption("A summary of what the accounts you follow on X, Stocktwits and TradingView posted.")
     if slot.button("🔄 Refresh summary", key="digest_refresh", width="stretch",
-                   help="Summarize the X and Stocktwits posts already saved from the accounts you follow (one Gemini "
-                        "call; none when no new posts came in).", disabled=bg_ui.running(path, "feed_digest")):
+                   help="Summarize the X, Stocktwits and TradingView posts already saved from the accounts you follow "
+                        "(one Gemini call; none when no new posts came in).", disabled=bg_ui.running(path, "feed_digest")):
         bg_ui.start(path, "feed_digest")
-    bg_ui.show(path, "feed_digest", "Summarizing your X and Stocktwits feeds…")
+    bg_ui.show(path, "feed_digest", "Summarizing your X, Stocktwits and TradingView feeds…")
     row = feed_digest.latest(path)
     failed = feed_digest.latest(path, ok_only=False)
     if failed and failed["status"] == "error" and (row is None or failed["id"] > row["id"]):
@@ -424,8 +426,9 @@ def _digest_body(path: Path) -> None:
         st.info("No feed summary yet. Click **🔄 Refresh summary**, or wait for the pipeline to write one.")
         return
     body = row["digest"] or {}
-    posts = int(row["x_posts"] or 0) + int(row["st_posts"] or 0)
-    st.caption(f"Posts from {window_text(row)}: {row['x_posts'] or 0} on X, {row['st_posts'] or 0} on Stocktwits · "
+    posts = int(row["x_posts"] or 0) + int(row["st_posts"] or 0) + int(row.get("tv_posts") or 0)
+    st.caption(f"Posts from {window_text(row)}: {row['x_posts'] or 0} on X, {row['st_posts'] or 0} on Stocktwits, "
+               f"{row.get('tv_posts') or 0} on TradingView · "
                f"written {_when(row['at'])}" + (f" by {row['model']}" if row["model"] else "")
                + (f" · checked for new posts {_when(row['checked_at'])}" if row["checked_at"] != row["at"] else ""))
     if not posts or not body.get("groups"):
@@ -575,8 +578,9 @@ def size_text(shares, stop, source) -> str:
     return text
 
 
-def plan_section(path: Path) -> None:
-    """🎯 Today's plan: the top 3 setups (take before careful, then state and rank) with entry, stop and size."""
+def plan_section(path: Path) -> list[dict]:
+    """🎯 Today's plan: the top 3 setups (take before careful, then state and rank) with entry, stop and size.
+    Returns the plan's levels (ticker, side, entry, stop, target) for the TradingView buttons under it."""
     from trade_ideas.edge import setups
     from trade_ideas.pages.edge import _common
 
@@ -586,10 +590,11 @@ def plan_section(path: Path) -> None:
         best, empty = _top_setups(str(path), _common.bars_version(path), ranking, journal)
     except Exception as error:  # noqa: BLE001 - the plan must never break the start page
         st.caption(f"Today's plan unavailable ({error}).")
-        return
+        return []
     if empty:
         st.info(f"{empty} Click **🔄 Refresh all** in the sidebar to rank the latest ideas and load their prices.")
-        return
+        return []
+    levels: list[dict] = []
     columns = st.columns(len(best))
     for column, row in zip(columns, best.to_dict("records")):
         plan = setups.evaluate(row["direction"], row["entry"], row["target"], row["stop"], row["price"])
@@ -599,6 +604,8 @@ def plan_section(path: Path) -> None:
             st.markdown(f"**#{int(row['rank'])} {name}** · {side} · {row['state']}")
             entry = plan.entry_px if plan.entry_px is not None else row["entry"]
             stop = plan.stop_px if plan.stop_px is not None else row["stop"]
+            levels.append({"ticker": name, "side": side, "entry": entry, "stop": stop,
+                           "target": plan.target_px if plan.target_px is not None else row["target"], "filled": False})
             st.markdown(f"Entry **{_level(entry)}** · Stop **{_level(stop)}**  \n"
                         + size_text(row.get("shares"), row.get("size_stop"), row.get("size_stop_source")))
             st.markdown(f"**{_md(row['verdict'])}**")
@@ -612,6 +619,19 @@ def plan_section(path: Path) -> None:
         st.page_link("trade_ideas/pages/edge/setups_page.py", label="Open Setups to decide: take or pass", icon="🎯")
     except Exception:  # noqa: BLE001 - outside the app shell (a page run on its own) there is no page to link
         pass
+    return levels
+
+
+def tradingview_section(path: Path, plan: list[dict]) -> None:
+    """📤 Send to TradingView (only when the buttons are on in Settings): watchlist and alerts, each on a press."""
+    from trade_ideas.edge import edge_store
+    from trade_ideas.ui import tradingview_ui
+
+    try:
+        trades = edge_store.journal(path)
+        tradingview_ui.plan_panel(path, plan, trades)
+    except Exception as error:  # noqa: BLE001 - the start page must never break on these buttons
+        st.caption(f"TradingView buttons unavailable ({error}).")
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -620,6 +640,32 @@ def _watch(db_path: str, version: tuple, journal: tuple):
     from trade_ideas.edge import journal_watch
 
     return journal_watch.check(Path(db_path))
+
+
+def pause_section(path: Path) -> None:
+    """One line when your newest closed trades (paper and real journals) all lost: pause new entries."""
+    from trade_ideas.edge import edge_store
+    from trade_ideas.edge import flow_journal
+    from trade_ideas.edge import pullback
+    from trade_ideas.pages.edge import _common
+
+    try:
+        trades = edge_store.journal(path)
+        paper = None
+        if not trades.empty:
+            paper = _watch(str(path), _common.bars_version(path),
+                           tuple(zip(trades["id"], trades["status"], trades["stop"].fillna(0),
+                                     trades["target"].fillna(0)))).evaluated
+        real = flow_journal.evaluate(flow_journal.trades(path))
+        streak = pullback.losing_streak(pullback.closed_results(paper, real))
+    except Exception:  # noqa: BLE001 - the start page must never break on the journal
+        return
+    if streak:
+        cfg = pullback.config()
+        st.error(f"**Pause new entries.** Your last {streak['losses']} closed trades lost (since {streak['since']}). "
+                 "Losses in a row are when rules get bent: review them on the Journal and trade smaller until one "
+                 f"works. ([pullback] loss_streak = {int(cfg['loss_streak'])}, counting trades closed in the last "
+                 f"{int(cfg['streak_days'])} days.)", icon="⏸️")
 
 
 def trades_section(path: Path) -> None:
@@ -674,8 +720,10 @@ def main() -> None:
     # 1. Today: your trades, then today's plan. 2. The market. 3. Ideas and what's trending. 4. The rest, folded.
     st.subheader("📋 Today")
     with st.container(border=True):
+        pause_section(path)
         trades_section(path)
-        plan_section(path)
+        plan = plan_section(path)
+        tradingview_section(path, plan)
     muted = market_section(path, (brief or {}).get("brief", {}).get("backdrop") if brief else None)
     if brief is not None:
         ideas_section(brief, muted)

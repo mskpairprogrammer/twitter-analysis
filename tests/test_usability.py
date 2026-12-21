@@ -218,14 +218,13 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(len(at.exception), 0, at.exception)
         return at
 
-    def test_eighteen_pages_in_four_groups_with_settings_together(self):
+    def test_sixteen_pages_in_four_groups_with_settings_together(self):
         catalog = self.app().session_state["_page_catalog"]
         sections = list(dict.fromkeys(p["section"] for p in catalog))
         self.assertEqual(sections, ["Feeds", "Combined", "Edge", "Settings"])
-        self.assertEqual(len(catalog), 18)  # 16, plus TradingView ideas and TradingView connection
+        self.assertEqual(len(catalog), 16)  # TradingView ideas is a Feed view and a Connections tab
         self.assertEqual([p["title"] for p in catalog if p["section"] == "Settings"],
-                         ["X admin", "Stocktwits connection", "TradingView connection", "Automation", "App usage",
-                          "Chat history"])
+                         ["X admin", "Connections", "Automation", "App usage", "Chat history"])
         import app
 
         paths = {p["page"] for p in catalog}
@@ -254,11 +253,58 @@ class NavigationTests(unittest.TestCase):
         sent = []
         with patch.object(app, "page_by_path", side_effect=lambda path: path), \
                 patch.object(app.st, "switch_page", side_effect=lambda page, query_params=None: sent.append((page, query_params))):
-            for old in ("edge-journal", "edge-track-record", "stocktwits", "edge-setups"):
+            for old in ("edge-journal", "edge-track-record", "stocktwits", "edge-setups", "tradingview",
+                        "tradingview-connection"):
                 app.redirect_moved(types.SimpleNamespace(url_path=old))
         self.assertEqual(sent, [("edge-trade-journal", {"journal_view": "Paper trades"}),
                                 ("edge-authors", {"scorecard_view": "Track record"}),
-                                ("x", {"feed_view": "Stocktwits"})])
+                                ("x", {"feed_view": "Stocktwits"}),
+                                ("x", {"feed_view": "TradingView"}),
+                                ("stocktwits-connection", {"connections_view": "TradingView ideas (Chrome)"})])
+
+    def test_tradingview_feed_signed_in_shows_kpis_tabs_and_cards(self):
+        from contextlib import closing
+
+        from trade_ideas.tradingview import tv_scraper
+
+        path = Path(os.environ["DB_PATH"])
+        with closing(medallion.connect(path)) as db:
+            tv_scraper.ensure_schema(db)
+            stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            db.execute("INSERT INTO tv_ideas (id, author, url, title, text, ticker, symbol, direction, published_at, "
+                       "full_text, scraped_at) VALUES ('ab12cd34', 'pro', 'https://www.tradingview.com/chart/NVDA/ab12cd34/',"
+                       " 'NVDA pullback', 'Buying the dip into support', 'NVDA', 'NASDAQ:NVDA', 'long', ?, 1, ?)",
+                       (stamp, stamp))
+            db.commit()
+        signed_in = {"profile": True, "signed_in": True, "expired": False, "login_at": None, "checked_at": None}
+        with patch.object(tv_scraper, "session", return_value=signed_in):
+            at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=90)
+            at.run()
+            at.switch_page("trade_ideas/pages/x/dashboard.py")
+            at.query_params["feed_view"] = "TradingView"
+            at.run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        self.assertIn("🔄 Read new", [b.label for b in at.button])
+        self.assertEqual([t.label for t in at.tabs][3:7], ["💡 Ideas", "📊 By ticker", "🥉 All ideas", "⚙️ Runs"])
+        self.assertIn("Bullish", [m.label for m in at.metric])
+        self.assertTrue(any("NVDA pullback" in m.value for m in at.markdown))
+
+    def test_tradingview_is_a_feed_view_and_two_labelled_connection_tabs(self):
+        at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=90)
+        at.run()
+        at.switch_page("trade_ideas/pages/x/dashboard.py")
+        at.query_params["feed_view"] = "TradingView"
+        at.run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        self.assertEqual([t.label for t in at.tabs][:3], ["X", "Stocktwits", "TradingView"])
+        self.assertTrue(any("Not signed in to TradingView yet" in i.value for i in at.info))
+        at.switch_page("trade_ideas/pages/stocktwits/connection.py")
+        at.query_params["connections_view"] = "TradingView ideas (Chrome)"
+        at.run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        self.assertEqual([t.label for t in at.tabs][:3],
+                         ["Stocktwits", "TradingView ideas (Chrome)", "TradingView buttons (MCP)"])
+        self.assertIn("Sign in to TradingView", [b.label for b in at.button])
 
     def test_a_view_can_be_opened_from_the_address(self):
         at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=90)

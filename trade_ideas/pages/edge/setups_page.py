@@ -17,6 +17,7 @@ from trade_ideas.edge import hold_risk
 from trade_ideas.edge import ipo_base
 from trade_ideas.edge import levels
 from trade_ideas.edge import odds
+from trade_ideas.edge import pullback
 from trade_ideas.edge import option_ideas
 from trade_ideas.edge import regime
 from trade_ideas.core import market_data
@@ -130,6 +131,10 @@ def main() -> None:
         help="Ideas whose stock has at least this Morningstar rating in your latest Schwab screener export "
              "([morningstar] min_rating). Load the export under ⭐ Morningstar ratings above.",
     )
+    only_pullback = right.checkbox(
+        "Only pullback check passes", value=False, key="setups_only_pullback",
+        help="Ideas whose stock passes all four steps of the pullback check (see the pullback check column).",
+    )
     hide_decided = left.checkbox(
         "Hide setups I already took or passed", value=True, key="setups_hide_decided",
         help=f"Setups you decided on in the last {int(CFG.get('decided_days', 3))} days ([edge] decided_days). "
@@ -157,6 +162,8 @@ def main() -> None:
         view = view[view["flag_count"] == 0]
     if only_style:
         view = view[view["style"].fillna(-1) >= min_style]
+    if only_pullback:
+        view = view[[c.verdict == "pass" for c in view["_pullback"]]]
     view = view.assign(_call=[verdict.ORDER[v.call] for v in view["_verdict"]],
                        _state=view["state"].map(lambda v: setups.STATE_ORDER.get(v, 99)))
     view = view.sort_values(["_call", "_state"], kind="stable").drop(columns=["_call", "_state"])
@@ -207,6 +214,12 @@ def main() -> None:
                      "rising is squeeze fuel, and a warning for a short idea. Refreshed by the pipeline."),
             "style_like": st.column_config.TextColumn(
                 "like your", help="Your past ticker-days (screenshots) most like this stock today."),
+            "pullback": st.column_config.TextColumn(
+                "pullback check",
+                help="A daily-bar version of the Robbins Cup order-flow pullback: trend your way, price inside the "
+                     "0.705-0.886 retracement and below the value the move built, sellers failing twice at the low, "
+                     "and at least 1.5R to the swing high. Pass, partial (trending and in the pocket) or fail. Signal "
+                     "lab tests how past calls that passed did."),
             "price": st.column_config.NumberColumn(format="$%.2f"),
             "rr": st.column_config.NumberColumn("R:R", format="%.2f"),
             "target_first": st.column_config.NumberColumn(
@@ -299,7 +312,11 @@ def main() -> None:
         return
     pick = st.selectbox("Setup", labels, key="setups_track_pick")
     row = trackable.iloc[labels.index(pick)]
-    parsed = setups.evaluate(row["direction"], row["entry"], row["target"], row["stop"], row["price"])
+    use_pullback = _pullback_panel(row["_pullback"])
+    check = row["_pullback"]
+    parsed = setups.evaluate(row["direction"], check.entry if use_pullback else row["entry"],
+                             check.target if use_pullback else row["target"],
+                             check.stop if use_pullback else row["stop"], row["price"])
     if parsed.side is None or parsed.entry_px is None:
         st.warning("This idea has no parseable entry level, so it can't be journaled automatically.")
         return
@@ -327,6 +344,9 @@ def main() -> None:
         st.caption(size.note)
     _verdict_panel(row["_verdict"])
     _fractal_panel(detail.get(row["symbol"]) or {}, parsed.side)
+    from trade_ideas.ui import tradingview_ui
+
+    tradingview_ui.lookup_panel(path, row["symbol"])
     reason = st.text_input("Why? (kept with the decision, so you can review your own calls later)",
                            key="setups_reason")
     take_col, pass_col, _ = st.columns([1, 1, 3])
@@ -419,6 +439,8 @@ def build(path, ideas: pd.DataFrame, *, exposure: dict | None = None, fractals: 
     frame["chart"] = [tradingview.chart_url(s) for s in frame["symbol"]]
     frame["option_idea"], frame["max_pain"] = _option_columns(path, frame)
     frame["your_levels"] = _level_column(path, frame, bars)
+    frame["_pullback"] = pullback_checks(frame, bars)
+    frame["pullback"] = [c.text for c in frame["_pullback"]]
     frame["short_interest"] = _short_interest_column(path, frame)
     detail: dict = {}
     if fractals:
@@ -436,10 +458,10 @@ def build(path, ideas: pd.DataFrame, *, exposure: dict | None = None, fractals: 
 
 
 COMPACT = ["rank", "verdict", "why", "ticker", "chart", "direction", "style", "morningstar", "tradingview", "state",
-           "price", "your_levels", "entry", "stop", "target", "rr", "exp_r", "shares", "url"]
+           "price", "pullback", "entry", "stop", "target", "rr", "exp_r", "shares", "url"]
 FULL = ["rank", "verdict", "why", "source", "ticker", "chart", "direction", "style", "morningstar", "tradingview",
         "state", "evidence",
-        "price", "your_levels", "entry", "target", "stop", "rr", "target_first", "exp_r", "shares", "lookalikes",
+        "price", "pullback", "your_levels", "entry", "target", "stop", "rr", "target_first", "exp_r", "shares", "lookalikes",
         "measured_move", "mm_first", "ipo_path", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
         "iv_rv", "iv_rank", "option_idea", "max_pain", "short_interest", "style_like", "flags", "score", "author", "url"]
 
@@ -563,6 +585,53 @@ def _level_column(path, frame: pd.DataFrame, bars: pd.DataFrame) -> list[str]:
         except Exception:  # noqa: BLE001
             out.append("")
     return out
+
+
+def pullback_checks(frame: pd.DataFrame, bars: pd.DataFrame) -> list[pullback.Check]:
+    """The pullback check (edge/pullback.py) for each idea, from its cached daily bars and the live price."""
+    cfg = pullback.config()
+    by_symbol = {str(s): g for s, g in bars.groupby("symbol")} if not bars.empty else {}
+    out = []
+    for row in frame.itertuples(index=False):
+        side = setups.parse_side(row.direction)
+        daily = by_symbol.get(str(row.symbol or ""))
+        price = None if row.price is None or pd.isna(row.price) else float(row.price)
+        try:
+            out.append(pullback.check(daily, side, price, cfg) if daily is not None and side else pullback.Check("n/a", ""))
+        except Exception:  # noqa: BLE001 - an extra column never breaks the page
+            out.append(pullback.Check("n/a", side or ""))
+    return out
+
+
+def _pullback_panel(check: pullback.Check) -> bool:
+    """The take/pass panel's pullback check: the four steps, and whether to use its stop and target."""
+    if check.verdict == "n/a":
+        return False
+    with st.expander(f"Pullback check: {check.text}", expanded=check.verdict == "pass"):
+        steps = [
+            ("Trend your way", check.trend),
+            (f"In the 0.705-0.886 pocket{f' ({check.pocket[0]:g}-{check.pocket[1]:g})' if check.pocket else ''}",
+             check.in_pocket),
+            (f"At a discount (below the value {check.value[0]:g}-{check.value[1]:g})" if check.value and check.side == "long"
+             else f"At a premium for a short (above the value {check.value[0]:g}-{check.value[1]:g})" if check.value
+             else "At a discount", check.location == "discount"),
+            (f"Sellers failed twice ({check.confirmation})" if check.side == "long"
+             else f"Buyers failed twice ({check.confirmation})", check.confirmation == "double failure"),
+            (f"Reward at least {float(pullback.config()['min_rr']):g}R"
+             + (f" ({check.rr:.1f}R)" if check.rr is not None else ""),
+             check.rr is not None and check.rr >= float(pullback.config()["min_rr"])),
+        ]
+        for name, ok in steps:
+            st.markdown(f"{'✅' if ok else '❌'} {name}")
+        if check.stop is None or check.target is None:
+            st.caption("No pullback plan: the swing or the ATR isn't there yet.")
+            return False
+        st.caption(f"Pullback plan: entry {check.entry:g}, stop {check.stop:g} (below the low where sellers failed, "
+                   f"or the pocket's far edge), target {check.target:g} (the swing extreme). Daily bars stand in for "
+                   "order flow, so treat it as a plan to check on the chart. The gamma regime isn't scored: there's no "
+                   "gamma history to test it on.")
+        return st.checkbox("Use the pullback stop and target for the size and the journal", value=False,
+                           key="setups_use_pullback")
 
 
 def _option_columns(path, frame: pd.DataFrame) -> tuple[list, list]:

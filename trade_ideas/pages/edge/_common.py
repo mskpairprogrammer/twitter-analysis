@@ -13,7 +13,8 @@ from trade_ideas.core import market_data
 from trade_ideas.core import medallion
 from trade_ideas.edge import setups
 
-AUTHOR_LINK = st.column_config.LinkColumn("author", display_text=r"https://(?:x|stocktwits)\.com/(.+)")
+AUTHOR_LINK = st.column_config.LinkColumn(
+    "author", display_text=r"https://(?:x\.com|stocktwits\.com|www\.tradingview\.com/u)/([^/]+)")
 POST_LINK = st.column_config.LinkColumn("post", display_text="open")
 
 
@@ -47,6 +48,8 @@ def author_url(source: object, author: object) -> str | None:
         from urllib.parse import quote_plus
 
         return f"https://www.youtube.com/results?search_query={quote_plus(chr(34) + handle + chr(34))}"
+    if source == "tradingview":
+        return f"https://www.tradingview.com/u/{handle}/"
     return f"https://{'x' if source == 'x' else 'stocktwits'}.com/{handle}"
 
 

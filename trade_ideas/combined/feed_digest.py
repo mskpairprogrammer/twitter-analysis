@@ -1,11 +1,12 @@
-"""Feed summary: what the accounts you follow on X and Stocktwits are saying, grouped by ticker.
+"""Feed summary: what the accounts you follow on X, Stocktwits and TradingView are saying, grouped by ticker.
 
 Shown on the Market brief page (the app's front page) under "What your feeds are saying". Built in two steps
 and saved, so loading the page never waits on Gemini:
 
 1. **Gather** (no AI, no network): the posts already stored by the X scrape (`bronze_tweets`, with the
    ticker / sentiment / level the classifier found in `silver_tips`) and the Stocktwits following-feed sync
-   (`st_messages`, with its classifier's guesses in `st_message_analysis`) from the last `window_hours`.
+   (`st_messages`, with its classifier's guesses in `st_message_analysis`) and the TradingView ideas read from
+   the authors you follow (`tv_ideas`, with their own Long / Short label) from the last `window_hours`.
    When that window holds fewer than `min_posts` posts (overnight, weekends) it widens up to
    `max_window_hours`. Posts that name a ticker go first; at most `max_posts`, newest first.
 2. **Write**: ONE Gemini call turns those posts into a one-line mood and up to `max_groups` ticker groups,
@@ -39,7 +40,7 @@ from trade_ideas.core import settings
 
 GEMINI_TRIES = 3  # attempts when Gemini is busy, times out or is rate-limited
 GEMINI_RETRY_PAUSE_S = 10
-PROMPT_VERSION = "1"  # part of the cache key: bump when PROMPT or the post format changes
+PROMPT_VERSION = "2"  # part of the cache key: bump when PROMPT or the post format changes
 _LOCK = threading.Lock()
 _sleep = time.sleep  # tests replace it
 _CASHTAG = re.compile(r"\$([A-Za-z][A-Za-z0-9.]{0,9})\b")
@@ -55,14 +56,16 @@ CREATE TABLE IF NOT EXISTS feed_digests (
     window_end   TEXT,
     x_posts      INTEGER,
     st_posts     INTEGER,
+    tv_posts     INTEGER,
     inputs_hash  TEXT,
     digest       TEXT,                    -- JSON: Digest (after the author check)
     error        TEXT
 );
 """
 
-PROMPT = """You summarize what the accounts one swing trader follows on X and Stocktwits posted over a time
-window. The input is JSON: `window` (start and end) and `posts`. Each post has `src` (X or Stocktwits),
+PROMPT = """You summarize what the accounts one swing trader follows on X, Stocktwits and TradingView posted over
+a time window. The input is JSON: `window` (start and end) and `posts`. Each post has `src` (X, Stocktwits or
+TradingView; a TradingView post is a published idea, its text the title and description),
 `by` (the account handle), `at` (post time), `tickers` (when known), `tag` (bullish / bearish when the post or
 a classifier gave one), `level` (an entry or level a classifier pulled out, when any) and `text`.
 
@@ -73,7 +76,7 @@ Write:
   * `tickers`: the tickers, as written in the posts, without the $.
   * `lean`: bullish | bearish | mixed | neutral, from what the posts say.
   * `points`: 1 to 4 points. Each point has `authors` (the handles exactly as given in `by`, with the @),
-    `source` (X, Stocktwits or both) and `text`: what they said, in under 30 words: their view, levels,
+    `source` (X, Stocktwits, TradingView, or several when the authors are on more than one) and `text`: what they said, in under 30 words: their view, levels,
     targets, stops, buys or sells, and catalysts like earnings.
 Use only what the posts say: no prices, news or levels that aren't in them. Report views as the posters'
 ("@a is bullish above 600", "@b bought calls"), never as fact or advice. Skip jokes, ads and posts with no
@@ -82,7 +85,7 @@ market content. Plain language, no hype, no disclaimers."""
 
 class Point(BaseModel):
     authors: list[str] = Field(default_factory=list)
-    source: Literal["X", "Stocktwits", "both"]
+    source: Literal["X", "Stocktwits", "TradingView", "both", "several"]
     text: str
 
 
@@ -102,6 +105,9 @@ Ask = Callable[[str, dict[str, Any], int], Digest]
 
 def ensure_schema(db) -> None:
     db.executescript(_SCHEMA)
+    columns = {row[1] for row in db.execute("PRAGMA table_info(feed_digests)")}
+    if "tv_posts" not in columns:  # saved before TradingView was a source
+        db.execute("ALTER TABLE feed_digests ADD COLUMN tv_posts INTEGER")
     db.commit()
 
 
@@ -186,8 +192,29 @@ def _st_posts(db, since_day: str) -> list[dict[str, Any]]:
     return out
 
 
+def _tv_posts(db, since_day: str) -> list[dict[str, Any]]:
+    from trade_ideas.tradingview import tv_scraper
+
+    tv_scraper.ensure_schema(db)
+    rows = db.execute(
+        "SELECT id, author, title, text, url, published_at, scraped_at, ticker, direction FROM tv_ideas "
+        "WHERE COALESCE(published_at, scraped_at) >= ?", (since_day,)).fetchall()
+    out = []
+    for idea_id, author, title, text, url, published_at, scraped_at, ticker, direction in rows:
+        moment = _moment(published_at) or _moment(scraped_at)
+        if moment is None or not _handle(author):
+            continue
+        words = " — ".join(x for x in (title, text) if x)
+        out.append({"key": f"tv:{idea_id}", "src": "TradingView", "by": _handle(author), "moment": moment,
+                    "url": url, "tickers": _tickers(ticker, text=words),
+                    "tag": {"long": "bullish", "short": "bearish"}.get(str(direction or "")), "level": None,
+                    "text": words})
+    return out
+
+
 def gather(path: Path, *, now: datetime | None = None, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """The posts a summary is written from: {"window": {start, end, hours}, "posts": [...], "x_posts", "st_posts"}.
+    """The posts a summary is written from: {"window": {start, end, hours}, "posts": [...], "x_posts", "st_posts",
+    "tv_posts"}.
 
     Posts are newest first; ones that name a ticker come before ones that don't. Each keeps `key` (source:id)
     for the cache hash and `url` for the page; neither is sent to Gemini."""
@@ -197,7 +224,7 @@ def gather(path: Path, *, now: datetime | None = None, cfg: dict[str, Any] | Non
     since_day = (end - timedelta(hours=widest, days=1)).astimezone(medallion.market_tz()).date().isoformat()
     with closing(medallion.connect(path)) as db:
         medallion.init_schema(db)
-        everything = _x_posts(db, since_day) + _st_posts(db, since_day)
+        everything = _x_posts(db, since_day) + _st_posts(db, since_day) + _tv_posts(db, since_day)
     everything = [p for p in everything if p["moment"] <= end]
     hours = int(cfg["window_hours"])
     chosen: list[dict[str, Any]] = []
@@ -215,6 +242,7 @@ def gather(path: Path, *, now: datetime | None = None, cfg: dict[str, Any] | Non
         "posts": chosen,
         "x_posts": sum(p["src"] == "X" for p in chosen),
         "st_posts": sum(p["src"] == "Stocktwits" for p in chosen),
+        "tv_posts": sum(p["src"] == "TradingView" for p in chosen),
     }
 
 
@@ -334,9 +362,10 @@ def make(path: Path, *, trigger: str = "manual", now: datetime | None = None,
             ensure_schema(db)
             db.execute(
                 "INSERT INTO feed_digests(at, checked_at, status, trigger, model, window_start, window_end, x_posts, "
-                "st_posts, inputs_hash, digest, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "st_posts, tv_posts, inputs_hash, digest, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (stamp, stamp, status, trigger, model if body and body["groups"] else None, window.get("start"),
-                 window.get("end"), (gathered or {}).get("x_posts"), (gathered or {}).get("st_posts"), key,
+                 window.get("end"), (gathered or {}).get("x_posts"), (gathered or {}).get("st_posts"),
+                 (gathered or {}).get("tv_posts"), key,
                  json.dumps(body) if body is not None else None, error))
             db.commit()
         if error:
@@ -347,7 +376,7 @@ def make(path: Path, *, trigger: str = "manual", now: datetime | None = None,
 
 
 _COLUMNS = ("id", "at", "checked_at", "status", "trigger", "model", "window_start", "window_end", "x_posts",
-            "st_posts", "inputs_hash", "digest", "error")
+            "st_posts", "tv_posts", "inputs_hash", "digest", "error")
 
 
 def _row(row: tuple) -> dict[str, Any]:
@@ -380,7 +409,7 @@ def minutes_until_due(path: Path, *, market_open: bool, now: datetime | None = N
 
 def job(path: Path, args: dict[str, Any], log: Callable[[str], None]) -> tuple[str, str]:
     """The page's 🔄 button as a background job (see trade_ideas.core.bg_jobs)."""
-    log("Reading your stored X and Stocktwits posts, then summarizing them…")
+    log("Reading your stored X, Stocktwits and TradingView posts, then summarizing them…")
     try:
         made = make(path, trigger="manual")
     except Exception as error:  # noqa: BLE001 - shown on the page

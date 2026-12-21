@@ -1,5 +1,7 @@
 .env
 stocktwits_oauth.json
+tradingview_oauth.json
+.tradingview_oauth.json.tmp
 schwab_tokens.json
 schwab_tokens.json.tmp
 youtube_client_secret.json

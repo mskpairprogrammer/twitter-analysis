@@ -547,6 +547,34 @@ def summary(evaluated: pd.DataFrame) -> dict[str, Any]:
     }
 
 
+# The checklist steps the winners view counts: (label, column, the value that means the step was met).
+STEPS = (("Gamma regime positive", "gamma_regime", "positive"), ("Gamma regime negative", "gamma_regime", "negative"),
+         ("Entry at a discount", "location", "discount"), ("Inside the 0.705-0.886 pocket", "fib_pocket", "yes"),
+         ("Double failure at the zone", "confirmation", "double failure"),
+         ("Single failure at the zone", "confirmation", "single failure"))
+
+
+def steps_by_result(evaluated: pd.DataFrame) -> pd.DataFrame:
+    """Per checklist step, over closed trades where it was filled in: how often winners and losers had it, and
+    the win rate with and without it."""
+    columns = ["step", "trades", "in_winners", "in_losers", "win_rate_with", "win_rate_without"]
+    if evaluated.empty or "pnl" not in evaluated:
+        return pd.DataFrame(columns=columns)
+    done = evaluated[evaluated["pnl"].notna() & (evaluated["pnl"] != 0)]
+    rows = []
+    for label, column, value in STEPS:
+        filled = done[done[column].notna()] if column in done else done.iloc[0:0]
+        if filled.empty:
+            continue
+        met, won = filled[column] == value, filled["pnl"] > 0
+        rows.append({"step": label, "trades": len(filled),
+                     "in_winners": float(met[won].mean()) if won.any() else None,
+                     "in_losers": float(met[~won].mean()) if (~won).any() else None,
+                     "win_rate_with": float(won[met].mean()) if met.any() else None,
+                     "win_rate_without": float(won[~met].mean()) if (~met).any() else None})
+    return pd.DataFrame(rows, columns=columns)
+
+
 def outcome_table(evaluated: pd.DataFrame) -> pd.DataFrame:
     """Pattern hit rate by taken/passed and by label: is your filter (and your label) adding anything?"""
     columns = ["group", "settled", "target_first", "broke_first", "hit_rate", "avg_rr", "avg_mfe_r", "avg_run_r",

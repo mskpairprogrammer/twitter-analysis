@@ -12,6 +12,7 @@ from trade_ideas.edge import evidence
 from trade_ideas.edge import fractal
 from trade_ideas.core import market_data
 from trade_ideas.edge import price_signals
+from trade_ideas.edge import pullback
 from trade_ideas.edge import regime
 from trade_ideas.edge import scorecard
 from trade_ideas.edge import strategy
@@ -43,7 +44,7 @@ def _featured_outcomes(db_path: str, version: tuple, horizons: tuple[int, ...]) 
     except Exception:  # noqa: BLE001 - the fractal calls are optional; calls are then tagged unknown
         shapes = None
     featured = scorecard.add_features(outcomes, universe, scores, regime.table(bars), vols, price_signals.table(bars),
-                                      attention.price_table(bars), fractal_context=shapes)
+                                      attention.price_table(bars), fractal_context=shapes, pullback_bars=bars)
     # The author's record as it stood at each call (only calls already closed), for the scorecard.
     return strategy.add_author_record(featured, strategy.trading_calendar(bars, BENCHMARK))
 
@@ -86,6 +87,7 @@ def main() -> None:
     with signals:
         signals_tab(featured, horizons)
         hurst_section(_hurst_now(str(path), version), featured)
+        pullback_section(str(path), version, featured)
     with backtest:
         strategy_tab(featured, _strategy_bars(str(path), version), horizons)
 
@@ -119,6 +121,7 @@ def signals_tab(featured: pd.DataFrame, horizons: tuple[int, ...]) -> None:
 
     basis_label = table.attrs.get("basis", basis_choice)
     scorecard_section(featured, horizons, basis_choice, feature_filter, int(horizon))
+    oos_section(featured, basis_choice, feature_filter, int(horizon))
     st.subheader("Each bucket at this hold")
     m1, m2, m3 = st.columns(3)
     m1.metric("Calls scored", f"{int(table.attrs.get('scored', 0)):,}")
@@ -189,6 +192,40 @@ def signals_tab(featured: pd.DataFrame, horizons: tuple[int, ...]) -> None:
         },
     )
 
+
+
+def oos_section(featured: pd.DataFrame, basis_choice: str, feature_filter: list[str], horizon: int) -> None:
+    """Each signal in sample next to out of sample: the overfit check from out-of-sample testing."""
+    fraction, min_calls = float(CFG["oos_fraction"]), int(CFG["oos_min_calls"])
+    table = scorecard.oos_table(featured, horizon, basis_choice, fraction, min_calls)
+    st.subheader("In sample vs out of sample")
+    if table.empty:
+        st.info("Not enough scored calls to split into older and newer yet.")
+        return
+    a = table.attrs
+    st.caption(
+        f"**In sample**: calls from {a['first_day']} to the day before {a['cutoff']} ({a['is_calls']:,} calls). "
+        f"**Out of sample**: calls from {a['cutoff']} to {a['last_day']} ({a['oos_calls']:,} calls), the newest "
+        f"{fraction:.0%} of call days ([edge] oos_fraction). Each call is one trade on the scorecard's honest timing, "
+        f"held {horizon} trading days ({a['basis']}). Compare the three numbers in each half: a signal that only "
+        "worked on older calls was probably fitted to them. **Gone out of sample**: the newer calls lost money. "
+        f"**Dropped a lot**: the average trade fell by more than half, or the profit factor by more than 0.5. Buckets "
+        f"need {min_calls} calls in each half ([edge] oos_min_calls)."
+    )
+    view = table[table["feature"].isin(feature_filter)]
+    warned = view[view["reads"].str.startswith("⚠️")]
+    if len(warned):
+        st.warning("Possible overfit: " + "; ".join(f"{r.feature} = {r.bucket} ({r.reads[3:]})"
+                                                    for r in warned.itertuples(index=False)) + ".")
+    pct = (lambda title: st.column_config.NumberColumn(title, format="%+.2f%%"))
+    st.dataframe(view, hide_index=True, width="stretch", column_config={
+        "is_n": st.column_config.NumberColumn("in-sample calls"), "is_avg_pct": pct("in-sample avg trade"),
+        "is_pf": st.column_config.NumberColumn("in-sample profit factor", format="%.2f"),
+        "is_win": st.column_config.NumberColumn("in-sample win rate", format="percent"),
+        "oos_n": st.column_config.NumberColumn("out-of-sample calls"), "oos_avg_pct": pct("out-of-sample avg trade"),
+        "oos_pf": st.column_config.NumberColumn("out-of-sample profit factor", format="%.2f"),
+        "oos_win": st.column_config.NumberColumn("out-of-sample win rate", format="percent"),
+        "reads": "reads"})
 
 
 def scorecard_section(featured: pd.DataFrame, horizons: tuple[int, ...], basis_choice: str,
@@ -537,6 +574,72 @@ def hurst_section(now: pd.DataFrame, featured: pd.DataFrame) -> None:
     st.dataframe(view[["ticker", "calls", "hurst", "tendency", "meaning"]], hide_index=True, width="stretch",
                  column_config={"hurst": st.column_config.NumberColumn("Hurst", format="%.2f"),
                                 "calls": st.column_config.NumberColumn("calls in your feed")})
+
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _pullback_trades(db_path: str, version: tuple) -> pd.DataFrame:
+    """The pullback check traded on every cached stock (edge/pullback.py), rebuilt when the price cache changes."""
+    del version
+    bars = market_data.load_bars(Path(db_path))
+    skip = {BENCHMARK, *regime.symbols()}  # the index, the VIX and the 10-year yield aren't stocks to trade
+    return pullback.backtest(bars, exclude=skip)
+
+
+def pullback_section(db_path: str, version: tuple, featured: pd.DataFrame) -> None:
+    """🎯 Pullback check: how past calls that passed did, and the rule traded on every cached stock."""
+    c = pullback.config()
+    st.subheader("🎯 Pullback check (Robbins Cup pullback on daily bars)")
+    st.caption(
+        "The video's four steps with daily bars standing in for order flow: the stock trends your way, the price is "
+        f"inside the 0.705-0.886 retracement and below the value the move built, sellers fail twice at the low (a "
+        f"long lower wick on {float(c['vol_mult']):g}x volume, then a bar that holds it and closes up), and the swing "
+        f"high is at least {float(c['min_rr']):g}R away. The gamma regime isn't tested: there's no gamma history."
+    )
+    horizon = int(CFG["scorecard_horizon"])
+    table = scorecard.signal_table(featured, horizon)
+    title = scorecard.FEATURES["pullback"]
+    history = table[(table["feature"] == title) & (table["bucket"] != "unknown")] if not table.empty else table
+    if history.empty:
+        st.caption("How calls did by verdict: no past calls with enough daily history before them yet.")
+    else:
+        st.caption(f"How past calls did, {horizon} days after ({table.attrs.get('basis', 'excess')}): "
+                   + " · ".join(f"**{r.bucket}** {r.avg_return_pct:+.2f}% avg, {r.hit_rate:.0%} hit ({r.n} calls)"
+                                for r in history.itertuples(index=False)) + ".")
+    if not st.checkbox("Also trade it on every stock with cached prices (not just posted calls)",
+                       key="siglab_pullback_wide",
+                       help="Every close where the check passes becomes a trade at the next open: stop below the "
+                            "failure (at the open if a bar gaps past it), target the swing high from the bar after "
+                            f"the fill, or out at the close after {int(c['hold_days'])} sessions. A bar that touches "
+                            "both counts as a stop. No costs."):
+        return
+    with st.spinner("Replaying the pullback check on every cached stock…"):
+        trades = _pullback_trades(db_path, version)
+    if trades.empty:
+        st.info("No passes in the cached prices. Passes are rare by design; more tickers or a longer "
+                "[edge] bars_range gives the test more to work with.")
+        return
+    stats = pullback.summary(trades)
+    whole = stats["all"]
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Trades", f"{whole['trades']:,}", help=f"Across {trades['symbol'].nunique():,} stocks.")
+    m2.metric("Win rate", f"{whole['win_rate']:.0f}%", help="The video claims 60-65% (on intraday futures).")
+    m3.metric("Average R", f"{whole['avg_r']:+.2f}R", help=f"{whole['avg_return_pct']:+.2f}% a trade, held "
+                                                            f"{whole['avg_bars']:g} sessions on average.")
+    m4.metric("Profit factor", "n/a" if whole["profit_factor"] is None else f"{whole['profit_factor']:.2f}",
+              help="Winning R over losing R. The video claims about 1.8.")
+    rows = [{"trades": name, **stats[key]} for name, key in (("older half", "older"), ("newer half", "newer"))]
+    rows += [{"trades": side + "s", **stats["by_side"][side]} for side in ("long", "short")]
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
+                 column_config={"trades": "", "win_rate": st.column_config.NumberColumn("win %", format="%.0f%%"),
+                                "avg_r": st.column_config.NumberColumn("avg R", format="%+.2f"),
+                                "profit_factor": st.column_config.NumberColumn("profit factor", format="%.2f"),
+                                "avg_return_pct": st.column_config.NumberColumn("avg return", format="%+.2f%%"),
+                                "avg_bars": st.column_config.NumberColumn("sessions held", format="%.1f")})
+    if whole["trades"] < 30:
+        st.caption(f"Only {whole['trades']} trades: too few to trust either way.")
+    with st.expander("Every trade"):
+        st.dataframe(trades.sort_values("entry_date", ascending=False), hide_index=True, width="stretch")
 
 
 main()

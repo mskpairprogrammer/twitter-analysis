@@ -270,6 +270,8 @@ PIPELINE_DEFAULTS: dict[str, Any] = {
     "gemini_x_limit": 10,
     "gemini_st_limit": 10,
     "gemini_combined_limit": 10,
+    "gemini_tv_limit": 10,
+    "tv_review_limit": 50,
     "step_timeout_minutes": 50,
 }
 
@@ -495,6 +497,26 @@ def style() -> dict[str, Any]:
 def morningstar() -> dict[str, Any]:
     """Morningstar ratings read from a Schwab screener export, shown on Setups."""
     return _with_defaults("morningstar", MORNINGSTAR_DEFAULTS)
+
+
+TRADINGVIEW_MCP_DEFAULTS: dict[str, Any] = {
+    "url": "https://mcp.tradingview.com/mcp",
+    "token_file": "tradingview_oauth.json",
+    "callback_port": 8766,
+    "watchlist_name": "Trading app plan",
+    "daily_limit": 50,
+    "alert_resolution": "1",
+    "alert_days": 30,
+    "alert_push": True,
+    "alert_email": False,
+    "news_limit": 5,
+}
+
+
+def tradingview_mcp() -> dict[str, Any]:
+    """TradingView MCP buttons (watchlist, alerts, rating and news): `[tradingview_mcp]` in config.toml. The
+    followed-authors ideas reader has its own `[tradingview]` section (`tradingview()`)."""
+    return _with_defaults("tradingview_mcp", TRADINGVIEW_MCP_DEFAULTS)
 
 
 def alerts() -> dict[str, Any]:

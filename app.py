@@ -20,8 +20,6 @@ SOURCES: dict[str, list[st.Page]] = {
     "Feeds": [
         st.Page("trade_ideas/pages/x/dashboard.py", title="Feed", icon="📈", url_path="x"),
         st.Page("trade_ideas/pages/stocktwits/pulse.py", title="Symbol pulse", icon="💓", url_path="stocktwits-pulse"),
-        st.Page("trade_ideas/pages/tradingview/ideas_page.py", title="TradingView ideas", icon="📐",
-                url_path="tradingview"),
     ],
     "Combined": [
         st.Page(
@@ -40,10 +38,8 @@ SOURCES: dict[str, list[st.Page]] = {
     ],
     "Settings": [
         st.Page("trade_ideas/pages/x/Admin.py", title="X admin", icon="⚙️", url_path="x-admin"),
-        st.Page("trade_ideas/pages/stocktwits/connection.py", title="Stocktwits connection", icon="🔌",
+        st.Page("trade_ideas/pages/stocktwits/connection.py", title="Connections", icon="🔌",
                 url_path="stocktwits-connection"),
-        st.Page("trade_ideas/pages/tradingview/connection.py", title="TradingView connection", icon="📐",
-                url_path="tradingview-connection"),
         st.Page("trade_ideas/pages/combined/automation_page.py", title="Automation", icon="⏱️", url_path="automation"),
         st.Page("trade_ideas/pages/combined/usage_page.py", title="App usage", icon="📊", url_path="usage"),
         st.Page("trade_ideas/pages/combined/chat_history_page.py", title="Chat history", icon="🗂️", url_path="chat-history"),
@@ -61,6 +57,8 @@ MOVED: dict[str, tuple[str, str, str]] = {
     "stocktwits": ("x", "feed_view", "Stocktwits"),
     "edge-journal": ("edge-trade-journal", "journal_view", "Paper trades"),
     "edge-track-record": ("edge-authors", "scorecard_view", "Track record"),
+    "tradingview": ("x", "feed_view", "TradingView"),
+    "tradingview-connection": ("stocktwits-connection", "connections_view", "TradingView ideas (Chrome)"),
 }
 
 

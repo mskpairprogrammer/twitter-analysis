@@ -126,10 +126,12 @@ def authors(path: Path) -> None:
         help=f"Minimum calls with {horizon}-day price outcomes required to rate an author (highest at {horizon}d is {max_scored}).",
     )
     source = c3.selectbox(
-        "Source", ["All", "x", "stocktwits", "youtube"], key="authors_source",
-        format_func={"All": "All", "x": "X", "stocktwits": "Stocktwits", "youtube": "YouTube"}.get,
+        "Source", ["All", "x", "stocktwits", "youtube", "tradingview"], key="authors_source",
+        format_func={"All": "All", "x": "X", "stocktwits": "Stocktwits", "youtube": "YouTube",
+                     "tradingview": "TradingView"}.get,
         help="YouTube calls count under the person who gave the view when the video's summary names them "
-             "(a guest on any channel), otherwise under the channel.",
+             "(a guest on any channel), otherwise under the channel. TradingView calls are ideas the author "
+             "labelled Long or Short.",
     )
     basis_choice = c4.selectbox(
         "Return basis",
