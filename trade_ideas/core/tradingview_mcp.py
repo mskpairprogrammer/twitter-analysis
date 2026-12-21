@@ -10,7 +10,7 @@ counts toward your plan's daily limit (50 a day on Premium, 500 on Ultimate, per
 
 Sign-in is OAuth 2.1 with your TradingView account (the same flow the app uses for Stocktwits: the app registers
 itself, a browser tab asks you to approve, tokens refresh by themselves). Tokens are saved to the git-ignored
-``[tradingview] token_file``; on Windows the whole file is encrypted with DPAPI, like the secrets in .env.
+``[tradingview_mcp] token_file``; on Windows the whole file is encrypted with DPAPI, like the secrets in .env.
 
     python -m trade_ideas.core.tradingview_mcp login | status | logout
 """
@@ -102,7 +102,7 @@ class DisabledError(TradingViewError):
 
 
 def config() -> dict[str, Any]:
-    return settings.tradingview()
+    return settings.tradingview_mcp()
 
 
 def token_path() -> Path:
@@ -272,7 +272,7 @@ class _Loopback:
             self.server = http.server.HTTPServer(("127.0.0.1", port), Handler)
         except OSError as exc:
             raise TradingViewError(f"Port {port} is busy, so the sign-in redirect can't be received. "
-                                   "Change [tradingview] callback_port in config.toml.") from exc
+                                   "Change [tradingview_mcp] callback_port in config.toml.") from exc
 
     def close(self) -> None:
         self.server.server_close()

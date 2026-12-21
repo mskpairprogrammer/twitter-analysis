@@ -218,13 +218,14 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(len(at.exception), 0, at.exception)
         return at
 
-    def test_sixteen_pages_in_four_groups_with_settings_together(self):
+    def test_eighteen_pages_in_four_groups_with_settings_together(self):
         catalog = self.app().session_state["_page_catalog"]
         sections = list(dict.fromkeys(p["section"] for p in catalog))
         self.assertEqual(sections, ["Feeds", "Combined", "Edge", "Settings"])
-        self.assertEqual(len(catalog), 16)
+        self.assertEqual(len(catalog), 18)  # 16, plus TradingView ideas and TradingView connection
         self.assertEqual([p["title"] for p in catalog if p["section"] == "Settings"],
-                         ["X admin", "Connections", "Automation", "App usage", "Chat history"])
+                         ["X admin", "Connections", "TradingView connection", "Automation", "App usage",
+                          "Chat history"])
         import app
 
         paths = {p["page"] for p in catalog}

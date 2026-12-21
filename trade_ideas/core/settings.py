@@ -497,7 +497,7 @@ def morningstar() -> dict[str, Any]:
     return _with_defaults("morningstar", MORNINGSTAR_DEFAULTS)
 
 
-TRADINGVIEW_DEFAULTS: dict[str, Any] = {
+TRADINGVIEW_MCP_DEFAULTS: dict[str, Any] = {
     "url": "https://mcp.tradingview.com/mcp",
     "token_file": "tradingview_oauth.json",
     "callback_port": 8766,
@@ -511,9 +511,10 @@ TRADINGVIEW_DEFAULTS: dict[str, Any] = {
 }
 
 
-def tradingview() -> dict[str, Any]:
-    """TradingView MCP buttons (watchlist, alerts, rating and news): `[tradingview]` in config.toml."""
-    return _with_defaults("tradingview", TRADINGVIEW_DEFAULTS)
+def tradingview_mcp() -> dict[str, Any]:
+    """TradingView MCP buttons (watchlist, alerts, rating and news): `[tradingview_mcp]` in config.toml. The
+    followed-authors ideas reader has its own `[tradingview]` section (`tradingview()`)."""
+    return _with_defaults("tradingview_mcp", TRADINGVIEW_MCP_DEFAULTS)
 
 
 def alerts() -> dict[str, Any]:
@@ -591,6 +592,21 @@ def app_window() -> dict[str, Any]:
 def youtube() -> dict[str, Any]:
     """YouTube likes, subscriptions and the "YouTube for you" model."""
     return _with_defaults("youtube", YOUTUBE_DEFAULTS)
+
+
+TRADINGVIEW_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "url": "https://www.tradingview.com/ideas/followed-authors/",
+    "browser_profile": "tradingview_browser_profile",
+    "max_pages": 3,
+    "full_text": True,
+    "headless": True,
+    "min_interval_minutes": 120,
+}
+
+
+def tradingview() -> dict[str, Any]:
+    return _with_defaults("tradingview", TRADINGVIEW_DEFAULTS)
 
 
 def taste() -> dict[str, Any]:

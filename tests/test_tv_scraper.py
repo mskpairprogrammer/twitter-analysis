@@ -1,0 +1,245 @@
+import subprocess
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from trade_ideas.combined import auto_pipeline
+from trade_ideas.core import medallion, settings
+from trade_ideas.tradingview import tv_scraper as tv
+
+
+def card(idea_id, *, author="chartguy", symbol="NASDAQ:NVDA", side="Long", title="NVDA breakout",
+         text="Buying the retest of 140.", when="2026-12-20T21:09:48.000Z"):
+    strategy = (f'<span class="previewRowItem-x root-C2 apply-common-tooltip" title="{side}">'
+                f'<span role="img" class="ideaStrategyIcon-C2 strategy{side}-C2"></span></span>') if side else ""
+    url = f"https://www.tradingview.com/chart/NVDA/{idea_id}-{title.replace(' ', '-')}/"
+    return (
+        f'<article data-page="1" class="card-exterior-p ideaCard-l"><div class="text-block-i">'
+        f'<a href="{url}" data-qa-id="ui-lib-card-link-title" class="title-i">{title}</a>'
+        f'<a href="{url}" data-qa-id="ui-lib-card-link-paragraph"><span><span>{text}</span></span></a></div>'
+        f'<div class="preview-k"><a class="logoIcon-P" href="/symbols/NVDA/" title="{symbol}" '
+        f'data-qa-id="ui-lib-card-preview-link-icon"><img class="logo-V" src="https://s3/logo.svg"></a>{strategy}'
+        f'<a href="{url}" data-qa-id="ui-lib-card-link-image"><picture><img alt="" '
+        f'src="https://s3.tradingview.com/q/{idea_id}_mid.png" class="image-ky9"></picture></a></div>'
+        f'<address data-qa-id="ui-lib-card-link-author"><a href="/u/{author}/"><span>by {author}</span></a></address>'
+        f'<time class="publicationDate-s" datetime="{when}">9 hours ago</time>'
+        f'<a data-qa-id="ui-lib-card-comment-button" href="{url}#c" aria-label="1,036 comments">36</a>'
+        f'<button data-qa-id="ui-lib-card-like-button"><span data-qa-id="ui-lib-card-like-button-count" '
+        f'aria-label="53 boosts"></span></button></article>'
+    )
+
+
+def page(*cards):
+    return "<html><body><main>" + "".join(cards) + "</main></body></html>"
+
+
+class ParseTest(unittest.TestCase):
+    def test_reads_every_field_of_a_card(self):
+        idea, = tv.parse_cards(page(card("Qks6UD9H", text="Gold &amp; silver at 3657 &gt; support")))
+        self.assertEqual(idea.id, "Qks6UD9H")
+        self.assertEqual((idea.author, idea.symbol, idea.ticker, idea.direction), ("chartguy", "NASDAQ:NVDA", "NVDA", "long"))
+        self.assertEqual(idea.title, "NVDA breakout")
+        self.assertEqual(idea.text, "Gold & silver at 3657 > support")
+        self.assertEqual(idea.published_at, "2026-12-20T21:09:48+00:00")
+        self.assertEqual((idea.comments, idea.boosts), (1036, 53))
+        self.assertEqual(idea.image_url, "https://s3.tradingview.com/q/Qks6UD9H_mid.png")
+
+    def test_a_video_length_is_not_the_publish_time(self):
+        html = card("VIDEO123", when="2026-12-19T10:00:00.000Z").replace(
+            '<time class="publicationDate', '<time datetime="5m 4s">5:04</time><time class="publicationDate')
+        self.assertEqual(tv.parse_cards(page(html))[0].published_at, "2026-12-19T10:00:00+00:00")
+
+    def test_short_and_unlabelled_ideas(self):
+        ideas = tv.parse_cards(page(card("AAAAAAAA", side="Short"), card("BBBBBBBB", side="")))
+        self.assertEqual([i.direction for i in ideas], ["short", None])
+
+    def test_cards_without_an_idea_link_are_ignored(self):
+        other = '<article><a data-qa-id="ui-lib-card-link-title" href="/script/abc/">A script</a></article>'
+        self.assertEqual(tv.parse_cards(page(other)), [])
+
+    def test_page_urls(self):
+        url = "https://www.tradingview.com/ideas/followed-authors/"
+        self.assertEqual(tv.page_url(url, 1), url)
+        self.assertEqual(tv.page_url(url, 3), url + "page-3/")
+
+
+class CollectTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = medallion.connect(Path(self.tmp.name) / "t.db")
+        tv.ensure_schema(self.db)
+        self.url = "https://www.tradingview.com/ideas/followed-authors/"
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_stores_new_ideas_and_stops_at_ones_already_stored(self):
+        pages = {self.url: page(*(card(f"NEW{i:05d}") for i in range(3))),
+                 self.url + "page-2/": page(*(card(f"OLD{i:05d}") for i in range(5)))}
+        asked = []
+
+        def load(url):
+            asked.append(url)
+            return pages.get(url, page())
+
+        for i in range(5):
+            tv.save(self.db, tv.parse_cards(page(card(f"OLD{i:05d}")))[0])
+        stats = tv.collect(load, self.url, self.db, max_pages=5, full_text=lambda idea: idea.text + " and more.",
+                           log=lambda _m: None)
+        self.assertEqual(stats.new, 3)
+        self.assertEqual(asked, [self.url, self.url + "page-2/"])  # stopped inside page 2
+        row = self.db.execute("SELECT text, full_text FROM tv_ideas WHERE id='NEW00000'").fetchone()
+        self.assertEqual(row, ("Buying the retest of 140. and more.", 1))
+
+    def test_older_keeps_paging_and_an_empty_page_ends_the_run(self):
+        pages = {self.url: page(card("AAAAAAAA")), self.url + "page-2/": page(card("BBBBBBBB"))}
+        tv.save(self.db, tv.parse_cards(page(card("AAAAAAAA")))[0])
+        stats = tv.collect(lambda u: pages.get(u, page()), self.url, self.db, max_pages=9, stop_at_seen=False,
+                           log=lambda _m: None)
+        self.assertEqual((stats.new, stats.pages), (1, 3))
+
+    def test_a_failed_full_text_keeps_the_snippet(self):
+        def broken(_idea):
+            raise TimeoutError("slow")
+
+        tv.collect(lambda u: page(card("AAAAAAAA")), self.url, self.db, max_pages=1, full_text=broken,
+                   log=lambda _m: None)
+        self.assertEqual(self.db.execute("SELECT text, full_text FROM tv_ideas").fetchone(),
+                         ("Buying the retest of 140.", 0))
+
+
+class _Page:
+    def __init__(self, url):
+        self.url = url
+
+    def is_closed(self):
+        return False
+
+
+class _Context:
+    def __init__(self, steps):
+        self.steps = steps  # [(urls, cookie names)] per poll
+
+    @property
+    def pages(self):
+        return [_Page(u) for u in self.steps[0][0]]
+
+    def cookies(self):
+        names = self.steps.pop(0)[1] if len(self.steps) > 1 else self.steps[0][1]
+        return [{"name": n, "domain": ".tradingview.com"} for n in names]
+
+
+class WaitForLoginTest(unittest.TestCase):
+    def test_waits_for_the_cookie_and_for_the_sign_in_tab_to_move_on(self):
+        signin = "https://www.tradingview.com/accounts/signin/?next=/ideas/followed-authors/"
+        feed = "https://www.tradingview.com/ideas/followed-authors/"
+        context = _Context([([signin], []), ([signin], ["sessionid"]), ([feed], ["sessionid"])])
+        self.assertTrue(tv.wait_for_login(context, timeout_s=60, sleep=lambda _s: None))
+
+    def test_closing_the_window_gives_up(self):
+        self.assertFalse(tv.wait_for_login(_Context([([], [])]), timeout_s=60, sleep=lambda _s: None))
+
+
+class PipelineStepTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "t.db"
+        self.profile = Path(self.tmp.name) / "profile"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def cfg(self, **overrides):
+        return {**settings.TRADINGVIEW_DEFAULTS, "browser_profile": str(self.profile), **overrides}
+
+    def test_skipped_until_signed_in(self):
+        with patch.object(settings, "tradingview", return_value=self.cfg()):
+            with self.assertRaisesRegex(auto_pipeline.Skipped, "Sign in"):
+                auto_pipeline.run_tradingview(self.path, runner=lambda *a, **k: None)
+
+    def test_runs_reports_and_respects_the_interval(self):
+        self.profile.mkdir()
+        tv.set_session(self.path, login_at="2026-12-20T10:00:00+00:00")
+
+        def runner(*_a, **_k):
+            with closing(medallion.connect(self.path)) as db:
+                tv.ensure_schema(db)
+                run = tv._start_run(db)
+                tv._finish_run(db, run, tv.RunStats(pages=2, seen=10, new=4), "ok")
+            return subprocess.CompletedProcess([], 0)
+
+        with patch.object(settings, "tradingview", return_value=self.cfg()):
+            self.assertEqual(auto_pipeline.run_tradingview(self.path, runner=runner), "4 new ideas over 2 pages.")
+            with self.assertRaisesRegex(auto_pipeline.Skipped, "under 120 min"):
+                auto_pipeline.run_tradingview(self.path, runner=runner)
+
+    def test_login_expired_is_an_error_with_the_fix(self):
+        self.profile.mkdir()
+        tv.set_session(self.path, login_at="2026-12-20T10:00:00+00:00")
+        with patch.object(settings, "tradingview", return_value=self.cfg()):
+            with self.assertRaisesRegex(RuntimeError, "sign in again"):
+                auto_pipeline.run_tradingview(
+                    self.path, runner=lambda *a, **k: subprocess.CompletedProcess([], tv.LOGIN_REQUIRED_EXIT))
+
+
+
+class ConnectionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "t.db"
+        self.profile = Path(self.tmp.name) / "profile"
+        cfg = {**settings.TRADINGVIEW_DEFAULTS, "browser_profile": str(self.profile)}
+        self.patches = [patch.object(settings, "tradingview", return_value=cfg),
+                        patch.object(settings, "database_path", return_value=self.path),
+                        patch.object(tv, "LOCK_PATH", Path(self.tmp.name) / "tv.lock")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    @staticmethod
+    def runner(code, out=""):
+        return lambda *a, **k: subprocess.CompletedProcess(a[0], code, stdout=out, stderr="")
+
+    def test_sign_in_and_check_report_plainly(self):
+        from trade_ideas.tradingview import tv_connection as conn
+        self.assertTrue(conn.sign_in(self.runner(0)).ok)
+        failed = conn.sign_in(self.runner(1, "Sign-in not detected; the browser was closed or timed out."))
+        self.assertEqual((failed.ok, failed.message), (False, "Sign-in not detected; the browser was closed or timed out."))
+        self.assertIn("expired", conn.check(self.runner(tv.LOGIN_REQUIRED_EXIT)).message)
+
+        def slow(*_a, **_k):
+            raise subprocess.TimeoutExpired("x", 1)
+        self.assertIn("no answer", conn.check(slow).message)
+
+    def test_session_status_follows_login_check_and_expired_reads(self):
+        self.assertFalse(tv.session(self.path)["profile"])
+        self.profile.mkdir()
+        self.assertFalse(tv.session(self.path)["signed_in"])  # a profile alone (a failed check) isn't a sign-in
+        tv.set_session(self.path, login_at="2026-12-20T10:00:00+00:00")
+        self.assertEqual(tv.session(self.path)["expired"], False)
+        with closing(medallion.connect(self.path)) as db:
+            run = tv._start_run(db)
+            tv._finish_run(db, run, tv.RunStats(), "error", "TradingView asked to sign in: run ...")
+        self.assertTrue(tv.session(self.path)["expired"])
+        tv.set_session(self.path, login_at="2099-01-01T00:00:00+00:00")  # signed in again after that read
+        self.assertFalse(tv.session(self.path)["expired"])
+
+    def test_sign_out_deletes_the_profile(self):
+        from trade_ideas.tradingview import tv_connection as conn
+        self.profile.mkdir()
+        (self.profile / "Cookies").write_text("x")
+        tv.set_session(self.path, login_at="2026-12-20T10:00:00+00:00")
+        self.assertTrue(conn.sign_out().ok)
+        self.assertFalse(self.profile.exists())
+        self.assertIsNone(tv.session(self.path)["login_at"])
+
+
+if __name__ == "__main__":
+    unittest.main()

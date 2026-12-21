@@ -11,6 +11,7 @@ stocktwits_browser_profile/
 .venv/
 __pycache__/
 x_browser_profile/
+tradingview_browser_profile/
 seen_tweets.db*
 dashboard_prefs.json
 logs/

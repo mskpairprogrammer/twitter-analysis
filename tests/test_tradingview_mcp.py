@@ -339,7 +339,8 @@ class OnlyOnAPress(unittest.TestCase):
         users = []
         for file in (ROOT / "trade_ideas").rglob("*.py"):
             text = file.read_text(encoding="utf-8")
-            if re.search(r"tradingview_mcp", text):
+            # The module itself, not the [tradingview_mcp] settings section or settings.tradingview_mcp().
+            if re.search(r"import tradingview_mcp|core\.tradingview_mcp|tradingview_mcp\.py", text):
                 users.append(file.relative_to(ROOT).as_posix())
         self.assertEqual(sorted(users), ["trade_ideas/core/tradingview_mcp.py", "trade_ideas/ui/tradingview_ui.py"])
         for unattended in ("combined/refresh_all.py", "combined/auto_pipeline.py", "combined/alerts.py",
