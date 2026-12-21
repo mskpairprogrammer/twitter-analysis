@@ -116,5 +116,51 @@ class TradeTests(unittest.TestCase):
         self.assertEqual(out["win_rate"], 100.0)
 
 
+
+class JournalImportTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "t.db"
+        self.folder = Path(self.tmp.name) / "shots"
+        self.folder.mkdir()
+        Image.new("RGB", (10, 10)).save(self.folder / "open.png")
+        Image.new("RGB", (10, 10)).save(self.folder / "close.png")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _frame(self):
+        import pandas as pd
+        rows = [
+            {"symbol": "QBTS", "type": "PUT", "strike": 15.0, "exp": "20 JUN 25", "direction": "short",
+             "opened": "2025-06-02 09:40:00", "entry": 1.2, "closed": "2025-06-05 10:00:00", "exit": 0.4,
+             "ret_pct": 66.67, "minutes": 4340.0, "result": "win", "open_file": "open.png", "close_file": "close.png"},
+            {"symbol": "TSLA", "type": "STOCK", "strike": None, "exp": "", "direction": "long",
+             "opened": "2025-06-03 08:35:00", "entry": 300.0, "closed": None, "exit": None, "ret_pct": None,
+             "minutes": None, "result": "open", "open_file": "open.png", "close_file": None},
+        ]
+        return pd.DataFrame(rows, columns=study.TRADE_COLUMNS)
+
+    def test_paired_trades_become_closed_entries_once(self):
+        from trade_ideas.edge import flow_journal
+        with unittest.mock.patch.object(flow_journal, "screenshot_dir", return_value=Path(self.tmp.name) / "j"):
+            first = study.journal(self.db, self.folder, frame=self._frame())
+            again = study.journal(self.db, self.folder, frame=self._frame())
+        self.assertEqual((first["added"], first["pictures"]), (1, 2))
+        self.assertEqual((again["added"], again["skipped"]), (0, 1))
+        rows = flow_journal.trades(self.db)
+        self.assertEqual(len(rows), 1)
+        row = rows.iloc[0]
+        self.assertEqual((row["instrument"], row["action"], row["status"]), ("put", "sell", "closed"))
+        self.assertEqual(row["expiry"], "2025-06-20")
+        self.assertEqual(row["exit_price"], 0.4)
+        self.assertTrue(str(row["broker_ref"]).startswith(study.JOURNAL_REF))
+
+    def test_expiry_formats(self):
+        self.assertEqual(study._expiry("20 JUN 25"), "2025-06-20")
+        self.assertEqual(study._expiry("2025-06-20"), "2025-06-20")
+        self.assertIsNone(study._expiry("soon"))
+
+
 if __name__ == "__main__":
     unittest.main()
