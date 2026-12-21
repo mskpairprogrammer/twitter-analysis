@@ -308,6 +308,34 @@ class TrainingTests(TempDb):
         taste.set_hidden_tickers(self.path, [])
         self.assertEqual(taste.hidden_tickers(self.path), [])
 
+    def test_style_matches_get_a_small_lift_and_a_badge(self):
+        import pandas as pd
+        from unittest.mock import patch
+        from trade_ideas.edge import style_model
+
+        self.taste_world()
+        taste.train(self.path)
+        self.add_st(3001, "chartguy", "$AAA weekly chart breakout", 0.5, symbols=["AAA"])
+        self.add_st(3006, "other4", "$BBB breakout above resistance", 0.05, symbols=["BBB"])
+        self.add_st(3007, "other5", "market breadth is thinning", 0.05)
+        plain = {p["post_id"]: p for p in taste.suggestions(self.path, days=1, now=NOW)}
+        scored = pd.DataFrame([
+            {"symbol": "BBB", "date": "2026-12-18", "style_score": 0.9, "liquid": True, "like": ""},
+            {"symbol": "AAA", "date": "2026-12-18", "style_score": 0.2, "liquid": True, "like": ""},
+        ])
+        with patch.object(style_model, "score", return_value=scored):
+            lifted = {p["post_id"]: p for p in taste.suggestions(self.path, days=1, now=NOW)}
+        self.assertEqual(lifted["3006"]["style_match"], ("BBB", 90))
+        self.assertAlmostEqual(lifted["3006"]["score"], min(1.0, plain["3006"]["score"] + 0.05), places=6)
+        self.assertNotIn("style_match", lifted["3001"])  # below [style] min_score
+        if "3007" in plain:  # a no-ticker post keeps its score
+            self.assertAlmostEqual(lifted["3007"]["score"], plain["3007"]["score"], places=6)
+        self.overrides = {"style_boost": 0}
+        with patch.object(style_model, "score", return_value=scored) as called:
+            off = {p["post_id"]: p for p in taste.suggestions(self.path, days=1, now=NOW)}
+        called.assert_not_called()
+        self.assertNotIn("style_match", off["3006"])
+
     def test_for_you_page_hides_a_ticker_and_remembers_it(self):
         import os
         from streamlit.testing.v1 import AppTest

@@ -309,6 +309,19 @@ def latest(path: Path) -> dict[str, Any] | None:
             "metrics": json.loads(row[4])}
 
 
+def favorites(path: Path, n: int = 5, *, days: int = 180, model: dict[str, Any] | None = None,
+              today: str | None = None) -> list[str]:
+    """Your `n` most-screenshotted stocks over the last `days` (from the saved model's examples, so nothing
+    about them lives in the repo's config)."""
+    model = model or latest(path)
+    if not model or n <= 0:
+        return []
+    examples = model["params"].get("examples") or []
+    since = (pd.Timestamp(today or pd.Timestamp.today().date()) - pd.Timedelta(days=days)).strftime("%Y-%m-%d")
+    counts = pd.Series([e[0] for e in examples if str(e[1]) >= since], dtype=str).value_counts()
+    return list(counts.index[:n])
+
+
 def describe(params: dict[str, Any], top: int = 6) -> list[str]:
     """The strongest weights in plain words: what your stocks tend to look like before you look."""
     pairs = sorted(zip(params["features"], params["w"]), key=lambda p: -abs(p[1]))[:top]
