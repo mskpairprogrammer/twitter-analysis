@@ -1,0 +1,79 @@
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from trade_ideas.core import medallion
+from trade_ideas.edge import style_model as sm
+
+
+def bars(symbol, closes, volume=1e6, start="2025-01-01"):
+    days = pd.bdate_range(start, periods=len(closes))
+    closes = np.asarray(closes, dtype=float)
+    return pd.DataFrame({"symbol": symbol, "bar_date": days.strftime("%Y-%m-%d"), "open": closes,
+                         "high": closes * 1.01, "low": closes * 0.99, "close": closes, "volume": volume})
+
+
+class FeatureTests(unittest.TestCase):
+    def test_features_use_only_the_prior_close_and_the_open(self):
+        closes = np.linspace(10, 20, 120)
+        frame = bars("ABC", closes)
+        frame.loc[frame.index[-1], "close"] = 1000.0  # the day's own close must not leak in
+        frame.loc[frame.index[-1], "open"] = closes[-2] * 1.05
+        last = sm.features(frame).iloc[-1]
+        self.assertAlmostEqual(last.gap, 0.05, places=6)
+        self.assertAlmostEqual(last.ret1, closes[-2] / closes[-3] - 1, places=6)
+        self.assertLess(last.sma20, 0.2)
+
+    def test_index_and_etf_tickers_never_count_as_stocks(self):
+        self.assertEqual(sm._clean("SPX"), "")
+        self.assertEqual(sm._clean("$qbts"), "QBTS")
+        self.assertEqual(sm._clean("SNAP INC"), "")
+
+
+class TrainTests(unittest.TestCase):
+    def test_learns_a_style_and_scores_new_symbols_with_it(self):
+        rng = np.random.default_rng(1)
+        rows = []
+        for i in range(40):  # "your" stocks: falling hard, heavy volume
+            rows.append(bars(f"Y{i:02d}", 50 * np.cumprod(1 + rng.normal(-0.01, 0.02, 160)), volume=5e7))
+        for i in range(120):  # the rest: drifting up
+            rows.append(bars(f"N{i:03d}", 50 * np.cumprod(1 + rng.normal(0.004, 0.02, 160)), volume=5e7))
+        feats = sm.features(pd.concat(rows, ignore_index=True))
+        days = sorted(feats.date.unique())[70:150]
+        data = []
+        for n, day in enumerate(days):
+            today = feats[feats.date == day]
+            data.append(today[today.symbol == f"Y{n % 40:02d}"].assign(label=1))
+            data.append(today[today.symbol.str.startswith("N")].sample(10, random_state=n).assign(label=0))
+        result = sm.train(Path("unused.db"), data=pd.concat(data, ignore_index=True), save=False)
+        self.assertGreater(result["metrics"]["auc"], 0.8)
+        model = {"params": result["params"]}
+        scored = sm.score(Path("unused.db"), [], model=model, bars=pd.concat(
+            [bars("FALL", 50 * np.cumprod(np.full(160, 0.99)), volume=5e7),
+             bars("RISE", 50 * np.cumprod(np.full(160, 1.004)), volume=5e7)], ignore_index=True))
+        self.assertEqual(scored.iloc[0].symbol, "FALL")
+        self.assertTrue(any("past" in line for line in sm.describe(result["params"])))
+
+    def test_history_is_saved_apart_from_the_price_cache_and_not_refetched_while_fresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "app.db"
+            calls = []
+
+            def fetch(symbol, range_, timeout):
+                calls.append((symbol, range_))
+                return bars(symbol, np.linspace(10, 11, 5)).drop(columns="symbol"), 11.0
+
+            self.assertEqual(sm.download(path, ["ABC"], fetch=fetch, now=2e9)["fetched"], 1)
+            self.assertEqual(sm.download(path, ["ABC"], fetch=fetch, now=2e9 + 3600)["skipped"], 1)
+            self.assertEqual(calls, [("ABC", sm.HISTORY_RANGE)])
+            self.assertEqual(len(sm.load(path, ["ABC"])), 5)
+            with closing(medallion.connect(path)) as db:
+                self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='price_bars'").fetchone())
+
+
+if __name__ == "__main__":
+    unittest.main()
