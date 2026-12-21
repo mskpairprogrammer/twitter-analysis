@@ -11,6 +11,8 @@ The steps run in the order each needs the one before:
 4. **stocktwits**: watchers and message volume for the tickers Signal lab's attention tab would check
    (Signal lab > Check Stocktwits). It reads the bars from step 3.
 5. **brief**: a new Market brief and feed summary from all of the above (Market brief > Refresh now).
+6. **style**: new screenshots read with the local vision model and your style model retrained, when a screenshot
+   folder is set (Journal > Real trades > Your screenshots). Skipped otherwise.
 
 A step that fails or has nothing to do is reported and the next one still runs. Started from the sidebar on every
 page (``trade_ideas.ui.refresh_ui``) as the ``refresh_all`` job of ``trade_ideas.core.bg_jobs``.
@@ -31,6 +33,7 @@ STEPS: tuple[tuple[str, str], ...] = (
     ("history", "Downloading price history for the scorecards"),
     ("stocktwits", "Checking attention on Stocktwits"),
     ("brief", "Writing the Market brief and feed summary"),
+    ("style", "Reading new screenshots and retraining your style model"),
 )
 MAX_ROUNDS = 5  # market_data.refresh defers symbols past its per-call cap: keep going a few rounds
 
@@ -166,8 +169,21 @@ def brief(path: Path, log: Log) -> str:
     return "; ".join(parts)
 
 
+def style(path: Path, log: Log) -> str:
+    from trade_ideas.edge import style_model
+
+    if not settings.style()["enabled"]:
+        raise Skipped("the style model is off ([style] enabled)")
+    if style_model.saved_folder(path) is None:
+        raise Skipped("no screenshot folder set (Journal › Real trades › Your screenshots)")
+    if not style_model.due(path):
+        raise Skipped("no new screenshots, and the model is recent")
+    return style_model.refresh(path, log=log)
+
+
 RUNNERS: dict[str, Callable[[Path, Log], str]] = {
     "consolidate": consolidate, "prices": prices, "history": history, "stocktwits": stocktwits, "brief": brief,
+    "style": style,
 }
 
 

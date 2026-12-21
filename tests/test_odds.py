@@ -142,7 +142,9 @@ class PageTests(unittest.TestCase):
         with patch.dict(os.environ, {"DB_PATH": str(path)}), patch.object(safety, "hype_tickers", return_value={}), \
                 patch.object(odds, "history", return_value=past(rows)):
             at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "trade_ideas/pages/edge/setups_page.py"),
-                                   default_timeout=60).run()
+                                   default_timeout=60)
+            at.session_state["setups_all_columns"] = True  # the odds columns are in the full table
+            at.run()
         self.assertEqual(len(at.exception), 0, at.exception)
         table = at.dataframe[0].value
         self.assertAlmostEqual(table["target_first"].iloc[0], round(31 / 42 * 100))

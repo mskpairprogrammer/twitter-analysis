@@ -51,6 +51,8 @@ One click brings everything up to date, in this order:
 3. Price history for the scorecards
 4. The Stocktwits attention check
 5. A new Market brief and feed summary
+6. Your screenshots and style model: new screenshots read and the model retrained, when a screenshot folder is
+   set (see [Journal](#-journal)). Skipped otherwise
 
 It runs in the background, so you can keep using the app. If one step fails, the others still run and the
 sidebar says which failed. The individual refresh buttons on each page (**Refresh prices**, **Refresh price
@@ -165,25 +167,27 @@ honestly, not to time them.
 
 1. **Market brief** (opens first).
    - Check the **Updated** line under the title. If it's hours old, click **🔄 Refresh all** in the sidebar.
-   - **🎯 Today's plan**: the top 3 setups with entry, stop and share count. This is your short list.
-   - The **Market** box (Calm, Choppy or Stressed). A **🔇 Longs muted** or **🔇 Shorts muted** warning means
-     your sources' calls on that side have lost money in this kind of market. Be pickier on that side today.
-   - Read the backdrop and the idea cards. Ask the Assistant about anything unclear.
+   - **📋 Today**: first **💼 Your trades** (any open trade that reached its entry, stop or target, earnings
+     coming while you hold, and your money at risk), then **🎯 Today's plan**, the top 3 setups you haven't
+     decided on yet, with entry, stop and share count. This is your short list.
+   - **🌡️ Market** (Calm, Choppy or Stressed) with the backdrop. A **🔇 Longs muted** or **🔇 Shorts muted**
+     warning means your sources' calls on that side have lost money in this kind of market. Be pickier there.
+   - Skim the idea cards. Ask the Assistant about anything unclear.
 2. **Edge › Setups**.
    - Work down the list: it's sorted ✅ take, then ⚠️ careful, then ⛔ pass.
    - For each idea you like, pick it under **Decide: take or pass**, read the checklist, the verdict and its
      **Why** list, the odds and the share count.
    - Type a short reason, then click **✅ Take (journal it)** or **⛔ Pass**. Both are saved, so you can later see
-     whether your judgement was right.
+     whether your judgement was right, and the setup leaves the list (and Today's plan) for a few days.
 3. Place any orders yourself in your broker. The app never places orders.
 
 ### After the close (5 minutes)
 
 1. **Edge › Journal › Paper trades**.
    - **🔔 Needs attention** lists trades that reached their entry, stop or target, and shorts running into
-     strength.
-   - Use **Update an entry** to mark a trade **open** when you're in it (with **Shares held**), or **closed**
-     with the exit price.
+     strength. A stopped or finished trade has a **Close at …** button. You also get these as alerts.
+   - A setup you took before its entry turns **open** by itself once price fills it. Use **Update an entry** to
+     change **Shares held**, move the **Stop** or **Target** (a trailing stop), or close at your own price.
    - Check **$ at risk to stops** against the cap before adding more.
 2. If you trade real money, log it on **Real trades**, or click **⬇️ Import trades** if Schwab is connected.
 
@@ -232,19 +236,15 @@ posts about it from the people you follow, and the most-engaged public posts.
 
 ### 🗞️ Market brief (home page)
 
-From top to bottom:
+Four parts, top to bottom:
 
-| Section | What it is |
+| Part | What it is |
 |---|---|
-| **🔄 Refresh now** (top right) | Writes a new brief now (a few minutes; Stocktwits limits how fast it can be read) and shows it as soon as it is written. Usually not needed: the app and the pipeline write it when due |
-| **Brief** picker | Earlier briefs, newest first |
-| **🎯 Today's plan** | The top 3 setups from Setups: take before careful, then the ones at their entry, then rank. Each shows entry, stop, share count and its verdict with the warnings behind it. When the post gives no stop, the share count is risked to a 1.5× ATR stop and the card names that level. **Open Setups to decide** goes there |
-| **Market state** | Calm, Choppy or Stressed from SPY's trend, the VIX and the 10-year yield, and any muted side. **How your calls did in each market state** shows the numbers behind muting |
-| **📜 Market look-alikes** | Earlier stretches when SPY's last 20 sessions had the same shape, and what SPY did 5, 10 and 20 sessions later. **📚 Load all SPY history** downloads decades of history so the search can reach further back |
-| **Backdrop and idea cards** | Gemini's summary of the market, then one card per idea: stance (🟢 long, 🔴 short, 📅 event, ⛔ avoid, 👀 watch), confidence dots, signal, caution and plan, with the numbers behind it in small print |
-| **🔥 What's trending and why** | Groups of trending names that moved together, and what Stocktwits posters say about each. These are posters' claims, not checked facts |
-| **🗣️ What your feeds are saying** | A summary of what the accounts you follow on X and Stocktwits are saying. **🔄 Refresh summary** writes a new one |
-| **Tables at the bottom** | Every trending name, what your watchlist is talking about, and every candidate with its numbers |
+| **🔄 Refresh now** and the **Brief** picker (top) | Writes a new brief now (a few minutes; Stocktwits limits how fast it can be read) and shows it as soon as it is written. Usually not needed: the app and the pipeline write it when due. The picker holds earlier briefs |
+| **📋 Today** | **💼 Your trades**: what needs you on your journal trades (entry reached, stop or target hit, earnings while you hold, a short into strength) and your money at risk against the cap, each with a 📈 TradingView chart link. **🎯 Today's plan**: the top 3 setups from Setups you haven't taken or passed: take before careful, then the ones at their entry, then rank. Each shows entry, stop, share count and its verdict. When the post gives no stop, the share count is risked to a 1.5× ATR stop and the card names that level |
+| **🌡️ Market** | Calm, Choppy or Stressed from SPY's trend, the VIX and the 10-year yield, any muted side, and Gemini's backdrop. **More on the market** folds away how your calls did in each state and the **📜 Look-alikes** (earlier stretches when SPY's last sessions had the same shape, and what followed; **📚 Load all SPY history** reaches back decades) |
+| **💡 Ideas from Stocktwits** and **🔥 What's trending and why** | One card per idea (stance, confidence, signal, caution, plan, why it's trending, and the numbers in small print). Then groups of trending names that moved together, and the other trending names with what posters say (names that already have a card aren't repeated). **All trending names** folds the full list. These are posters' claims, not checked facts |
+| **Folded at the bottom** | **🗣️ What your feeds are saying** (a summary of what the accounts you follow posted; **🔄 Refresh summary** writes a new one) and **🧾 Data behind this brief** (your watchlist's talk and every candidate's numbers) |
 
 A **mood** figure (for example "mood 72 ↑15 in 5d") is the Stocktwits crowd's mood score and how it changed.
 **📈 Mood and price agree** marks a momentum setup; **⚖️ Mood and price disagree** marks a contrarian one.
@@ -308,9 +308,20 @@ prices.
 **Filters**
 
 - **Setup state**: hides Invalidated, Target hit and Bad levels by default.
-- **Only R:R ≥ 1.5**, **Hide flagged ideas**.
+- **Hide setups I already took or passed** (on by default): setups you decided on in the last 3 days
+  (`decided_days` under `[edge]`). Untick to see them, marked in a **decided** column.
+- **Show all columns**: the table starts with the columns you need to decide (verdict, ticker, 📈 TradingView
+  chart, my style, ratings, state, price, levels, R:R, exp. R, size). Tick this for the odds, fractal, options and
+  plan-detail columns.
 - **Show each warning as a column**: by default the warnings are folded into the verdict; tick this to see
   safety, short risk, catalysts and moves-with as separate columns.
+- **Only R:R ≥ 1.5**, **Hide flagged ideas**, **Only my style**, **Only Morningstar ≥ 4★**.
+
+**⭐ Screener ratings**: upload a screener export, or give its path so the page reads it again whenever you
+export a new one (several paths separated by `;`). From Schwab's screener, add the Morningstar rating column (moat
+and fair value too, if you like); from TradingView's, show the Technical Rating and Analyst Rating columns. They
+fill the **Morningstar** and **TradingView** columns. The path is kept in the local database, never in
+config.toml.
 
 **The table** is sorted take → careful → pass, then by state. The columns are explained in
 [Reading the numbers](#8-reading-the-numbers).
@@ -323,7 +334,9 @@ prices.
 4. Read the verdict box. Open **Why** to see each warning in full.
 5. Look at **Fractals: what similar price paths did** if it's there (measured move, IPO template, past
    look-alikes).
-6. Type a reason, then **✅ Take (journal it)** or **⛔ Pass**. A take goes to the Journal as a paper trade.
+6. Type a reason, then **✅ Take (journal it)** or **⛔ Pass**. A take goes to the Journal as a paper trade:
+   **open** when price is at or past the entry, or **watching** when the setup is still Waiting, until price fills
+   the entry (then it turns open by itself, and only then counts as money at risk).
 
 ### 🏆 Author scorecard
 
@@ -386,17 +399,29 @@ Two tabs.
 - **🔄 Refresh prices** updates P&L %, R and alerts.
 - The exposure row: **Open + watching**, **Long / short**, **$ at risk to stops** (with the room left under the
   cap), **Separate bets** (correlated tickers count as one) and **Beta-weighted net**.
-- **🔔 Needs attention**: entries hit, stops hit, targets hit, shorts into strength.
+- **🔔 Needs attention**: entries hit, stops hit, targets hit, shorts into strength. A trade whose stop or target
+  was hit has a **Close at …** button that closes it at that level.
 - **Update an entry**: set **Status** (watching, open, closed), **Exit price** when closing, **Shares held** (0 =
-  size it from the stop) and notes, then **Save**. **Delete** removes it.
+  size it from the stop), move the **Stop** or **Target** (the new level counts from today; R stays measured
+  against the first stop) and notes, then **Save**. **Delete** removes it.
+- The table's **chart** column opens each ticker in TradingView.
 - **➕ Add a trade manually**: ticker, side, entry, optional target and stop.
 - **🧭 Your take/pass decisions in hindsight**: were your takes and passes right?
 - **🆚 Your edge versus the app's**: your trades against the app's top 3 over the same period, scored the same way.
 
 The top 3 ranked picks with full levels are added here automatically as *watching* (`auto_journal_top` under
-`[edge]`; 0 turns it off). Only trades marked **open** count as money at risk.
+`[edge]`; 0 turns it off). They close by themselves when their plan ends (target, stop, timed out after
+`plan_hold_bars`, or never filled within `plan_fill_bars`), so they don't wait for you and never alert. Only
+trades marked **open** count as money at risk.
 
 **Real trades**: your actual trades, and setups you passed on, with the order-flow context at entry.
+
+**📸 Your screenshots and trading style** (at the bottom of Real trades): set your screenshot folder once (kept in
+the local database, never in config.toml). **📸 Read new screenshots** reads up to 30 new ones with the local
+vision model (`read_per_refresh` under `[style]`, about 10 seconds each) and retrains the style model; **🧠 Retrain
+only** skips the reading. Refresh all and the pipeline do the same by themselves (the pipeline at most every 20
+hours, `retrain_hours`, unless new screenshots are waiting). The section shows what the model learned and the
+record of trades paired from your order screens.
 
 - **➕ Add a trade or a passed setup**: ticker, instrument, side, size, entry, setup name, support and its resting
   size, resistance, CVD and its trend, book imbalance, and the gamma levels (left blank, they're filled from
@@ -556,6 +581,11 @@ false` under `[alerts]`.
   before the entry. Open Setups and check it before acting.
 - **All 3 sources agree: …**: X, Stocktwits and YouTube all lean the same way on a market over the last 3 days.
   Repeats only if it flips or after 3 days.
+
+**Trade alerts** (subject **Your trades: …**, after each pipeline run): one of your journal trades reached its
+entry, hit its stop or target, has earnings coming while you hold it, or is a short running into strength. Each
+trade alerts once for each of these. Auto-added picks you never took don't alert. Off with `trades = false` under
+`[alerts]`.
 
 **Problem alerts** (`[health]` in `config.toml`): after each pipeline run, the app checks whether a step started
 failing, or whether X likes, YouTube uploads or X posts stopped arriving.

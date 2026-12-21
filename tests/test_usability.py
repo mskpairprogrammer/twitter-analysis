@@ -88,12 +88,13 @@ class RefreshAllTests(unittest.TestCase):
             return run
 
         runners = {"consolidate": step("consolidate", "skip"), "prices": step("prices", "error"),
-                   "history": step("history"), "stocktwits": step("stocktwits"), "brief": step("brief")}
+                   "history": step("history"), "stocktwits": step("stocktwits"), "brief": step("brief"),
+                   "style": step("style", "skip")}
         lines: list[str] = []
         rows = refresh_all.run(Path("x.db"), lines.append, runners=runners)
-        self.assertEqual(ran, ["consolidate", "prices", "history", "stocktwits", "brief"])
-        self.assertEqual([r["status"] for r in rows], ["skipped", "error", "ok", "ok", "ok"])
-        self.assertIn("Step 1 of 5: Consolidating ideas with Gemini…", lines)
+        self.assertEqual(ran, ["consolidate", "prices", "history", "stocktwits", "brief", "style"])
+        self.assertEqual([r["status"] for r in rows], ["skipped", "error", "ok", "ok", "ok", "skipped"])
+        self.assertIn("Step 1 of 6: Consolidating ideas with Gemini…", lines)
         kind, message = refresh_all.summary(rows)
         self.assertEqual(kind, "warning")
         self.assertIn("1 step failed", message)
@@ -329,7 +330,8 @@ class PlanAndVerdictPageTests(unittest.TestCase):
     def test_market_brief_opens_with_todays_top_setups(self):
         at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60).run()
         self.assertEqual(len(at.exception), 0, at.exception)
-        self.assertIn("🎯 Today's plan", [h.value for h in at.subheader])
+        self.assertIn("📋 Today", [h.value for h in at.subheader])
+        self.assertIn("**🎯 Today's plan**", [m.value for m in at.markdown])
         cards = [m.value for m in at.markdown if m.value.startswith("**#")]
         self.assertEqual(cards[:2], ["**#3 ANT** · long · Waiting", "**#2 CAT** · long · At entry"])
         sizes = [m.value for m in at.markdown if m.value.startswith("Entry **")]

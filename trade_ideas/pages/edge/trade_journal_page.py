@@ -3,6 +3,8 @@ with context, screenshots and your labels, as two views of one page."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -151,6 +153,76 @@ def real_trades(path) -> None:
         st.info("No trades yet. Add your first one below.")
 
     _add_section(path, tz_name)
+    _screenshots_section(path)
+
+
+def _screenshots_section(path) -> None:
+    """📸 Your screenshots and trading style: the folder the app reads, what it learned, and buttons to update it."""
+    from trade_ideas.core import local_prefs
+    from trade_ideas.edge import screenshot_study
+    from trade_ideas.edge import style_model
+    from trade_ideas.ui import bg_ui
+
+    folder = style_model.saved_folder(path)
+    model = style_model.latest(path)
+    title = ("📸 Your screenshots and trading style"
+             + (f" (model from {model['trained_at'][:10]})" if model
+                else " (no model yet)" if folder else " (not set up yet)"))
+    with st.expander(title, expanded=False):
+        st.caption("The app reads your trading screenshots with the local vision model (nothing leaves this PC), "
+                   "pairs the broker order screens into trades, and learns what the stocks you look at have in "
+                   "common. That style model scores ideas on Setups (the my style column) and sends style alerts. "
+                   "Refresh all and the scheduled pipeline read new screenshots and retrain by themselves once a "
+                   "folder is set.")
+        where = st.text_input("Screenshot folder", value=str(folder or ""), key="tj_shots_folder",
+                              placeholder=r"C:\Users\you\Pictures\trading",
+                              help="Kept in the local database on this PC, never in config.toml (the repository "
+                                   "is public).")
+        f1, f2, f3, _ = st.columns([1, 1, 1, 2])
+        if f1.button("Save folder", key="tj_shots_save", width="stretch"):
+            chosen = where.strip().strip('"')
+            if chosen and not Path(chosen).is_dir():
+                st.error(f"That folder isn't there: {chosen}")
+            else:
+                local_prefs.put(path, local_prefs.SCREENSHOT_FOLDER, chosen)
+                st.rerun()
+        running = bg_ui.running(path, "style_refresh")
+        if f2.button("📸 Read new screenshots", key="tj_shots_read", width="stretch", disabled=running or not folder,
+                     help=f"Reads up to {int(settings.style()['read_per_refresh'])} screenshots not read yet "
+                          "(about 10 seconds each), then retrains the style model."):
+            bg_ui.start(path, "style_refresh")
+        if f3.button("🧠 Retrain only", key="tj_shots_train", width="stretch", disabled=running or not folder,
+                     help="Retrains the style model on the screenshots already read, without reading new ones."):
+            bg_ui.start(path, "style_refresh", {"limit": 0})
+        bg_ui.show(path, "style_refresh", "Reading screenshots and retraining your style model…")
+        if not folder:
+            return
+        try:
+            done = screenshot_study.status(path)
+            waiting = len(screenshot_study.pending(path, folder)) if folder.is_dir() else 0
+        except Exception as error:  # noqa: BLE001 - the section must never break the page
+            st.caption(f"Screenshot status unavailable ({error}).")
+            return
+        st.caption(f"{done['read']} screenshots read ({done['orders']} order screens, {done['charts']} charts)"
+                   + (f", {done['failed']} failed" if done["failed"] else "") + f", {waiting} not read yet.")
+        if model:
+            metrics = model["metrics"]
+            st.markdown(f"**Your style model** ({model['positives']} ticker-days you looked at; held-back AUC "
+                        f"{metrics.get('auc', 0):.2f}, top pick right {metrics.get('top_pick_hit_rate', 0):.0%} of "
+                        f"days vs {metrics.get('chance', 0):.0%} by chance). Before you looked, your stocks were:")
+            st.markdown("\n".join(f"- {line}" for line in style_model.describe(model["params"])))
+        try:
+            record = screenshot_study.record(screenshot_study.trades(screenshot_study.fills(path)))
+        except Exception:  # noqa: BLE001 - the record is extra
+            record = {}
+        if record.get("paired"):
+            st.markdown(f"**Trades paired from your order screens:** {record['paired']} closed, "
+                        f"{record['win_rate']:.0f}% winners, average {record['avg_ret_pct']:+.2f}%.")
+            st.caption(record["note"])
+            tabs = st.tabs(["By symbol", "By side", "By time of day", "By hold"])
+            for tab, key in zip(tabs, ("by_symbol", "by_direction", "by_time", "by_hold")):
+                with tab:
+                    st.dataframe(record[key], width="stretch")
 
 
 def _schwab_section(path) -> None:

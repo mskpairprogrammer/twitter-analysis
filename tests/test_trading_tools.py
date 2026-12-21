@@ -586,6 +586,7 @@ class PageTests(TempDb):
     def test_setups_take_logs_the_decision_and_journals_it(self):
         self.seed_ranking()
         at = self.app("trade_ideas/pages/edge/setups_page.py")
+        at.session_state["setups_all_columns"] = True
         with patch.object(safety, "hype_tickers", return_value={}):
             at.run()
             self.assertEqual(len(at.exception), 0, at.exception)

@@ -134,6 +134,7 @@ max_feature_boost_pct = 1.0     # most the Signal-lab effects together can add t
 fresh_capture_hours = 0         # e.g. 6: score authors only on calls the app saw within this many hours of the post (0 = all calls)
 candidate_pool = 200            # reviewed ideas per source considered before picking the ones sent to Gemini
 auto_journal_top = 3            # top-ranked picks with full levels added to the Journal automatically (0 = off)
+decided_days = 3                # Setups and Today's plan hide setups you took or passed in the last this many days
 # Option-implied volatility (from the Schwab chain the gamma snapshot fetches; see trade_ideas/edge/vol.py)
 expected_move_days = 10         # Setups flags a target beyond the options' expected move over this many trading days
 iv_target_days = 30             # implied volatility is read from the expiration nearest this many calendar days
@@ -455,16 +456,25 @@ require_follow_author = true    # only authors whose measured record beats the a
 confluence = true               # also alert when X, Stocktwits and YouTube all lean the same way on a market
 confluence_days = 3             # ... over this many days (the Confluence page's window); repeats only if it flips or after this long
 taste_min = 0                   # e.g. 85: also alert on a taste match >= 85% with positive evidence, once taste is proven (0: off)
+trades = true                   # also alert when a journal trade reaches its entry, stop or target, or has earnings coming
 # Optional: email (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ALERT_EMAIL_TO in .env)
 # Optional: phone push via ntfy.sh (ALERT_NTFY_TOPIC in .env). The alert text then leaves this PC.
 
-# Your trading style, learned from your own screenshots (trade_ideas/edge/style_model.py; train it with
-# python -m trade_ideas.edge.style_model train --folder "<your screenshot folder>"). Setups shows a style column.
+# Your trading style, learned from your own screenshots (trade_ideas/edge/style_model.py). Set the screenshot
+# folder on Journal > Real trades > Your screenshots (saved in the local database, never here: this file is public);
+# Refresh all and the pipeline then read new screenshots and retrain. Setups shows a style column.
 [style]
 enabled = true
 min_score = 70                  # "matches your style" from this score (0-100) up
 alert = true                    # alert (pop-up / email) when an actionable setup matches your style, once a day per ticker
 similar = 3                     # your most similar past ticker-days shown as evidence
+read_per_refresh = 30           # new screenshots read per Refresh all / pipeline run (about 10 s each with the local model)
+retrain_hours = 20              # the pipeline retrains the style model at most this often
+
+# Morningstar ratings from a Schwab screener export (CSV), shown on Setups. Load the file on Setups; its path is
+# kept in the local database so the page re-reads it when you export again.
+[morningstar]
+min_rating = 4                  # Setups' "Only Morningstar >= N stars" filter
 
 # Defaults for the Admin page's "Run now" form.
 [adhoc]

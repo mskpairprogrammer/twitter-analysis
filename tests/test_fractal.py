@@ -363,7 +363,9 @@ class SetupsPageTests(unittest.TestCase):
         dashboard.load.clear()
         with patch.dict(os.environ, {"DB_PATH": str(path)}), patch.object(safety, "hype_tickers", return_value={}):
             at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "trade_ideas/pages/edge/setups_page.py"),
-                                   default_timeout=60).run()
+                                   default_timeout=60)
+            at.session_state["setups_all_columns"] = True  # the fractal columns are in the full table
+            at.run()
         self.assertEqual(len(at.exception), 0, at.exception)
         table = at.dataframe[0].value
         for column in ("lookalikes", "measured_move", "mm_first", "ipo_path"):

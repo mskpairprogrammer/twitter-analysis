@@ -305,7 +305,11 @@ def checklist(row: Any, *, regime: dict[str, float | None] | None = None, flags:
 
 def log_decision(path: Path, *, decision: str, ticker: str, side: str, entry: float, target: float | None,
                  stop: float | None, shares: int | None, checks: list[tuple[str, bool | None]], reason: str = "",
-                 source: str | None = None, author: str | None = None, url: str | None = None) -> int:
+                 source: str | None = None, author: str | None = None, url: str | None = None,
+                 state: str | None = None) -> int:
+    """Save a take or pass. A take goes to the Journal: as **open** when price has reached the entry, or as
+    **watching** ("taken (waiting for entry)") when the setup is still Waiting, so an order that hasn't filled
+    isn't counted as money at risk. ``edge_store.settle`` opens it once a bar fills the entry."""
     if decision not in ("take", "pass"):
         raise ValueError("decision must be take or pass")
     symbol = setups.normalize_symbol(ticker)
@@ -322,9 +326,11 @@ def log_decision(path: Path, *, decision: str, ticker: str, side: str, entry: fl
         db.commit()
     if decision == "take":
         # Taking a trade puts money at risk: it is journaled as open, with its shares, so the portfolio cap counts it.
+        waiting = state == "Waiting"
+        head = edge_store.TAKEN_WAITING if waiting else "taken"
         edge_store.add_trade(path, ticker=symbol, side=side, entry=entry, target=target, stop=stop, source=source,
-                             author=author, url=url, status="open", shares=shares or None,
-                             notes=f"taken: {shares or 0} shares" + (f" - {reason}" if reason else ""))
+                             author=author, url=url, status="watching" if waiting else "open", shares=shares or None,
+                             notes=f"{head}: {shares or 0} shares" + (f" - {reason}" if reason else ""))
     return int(cursor.lastrowid)
 
 
@@ -332,6 +338,28 @@ def decisions(path: Path) -> pd.DataFrame:
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
         return pd.read_sql_query("SELECT * FROM trade_decisions ORDER BY id DESC", db)
+
+
+def decided(path: Path, *, days: int | None = None, now: str | None = None) -> dict[tuple[str, str], str]:
+    """{(ticker, side): "✅ took Dec 20" | "⛔ passed Dec 20"} for setups you decided on in the last `days` days
+    (``[edge] decided_days``), newest decision first. Setups and Today's plan use it to hide what you've done."""
+    from datetime import datetime, timedelta, timezone
+
+    days = int(settings.edge().get("decided_days", 3) if days is None else days)
+    if days <= 0:
+        return {}
+    moment = datetime.fromisoformat(now.replace("Z", "+00:00")) if now else datetime.now(timezone.utc)
+    since = (moment - timedelta(days=days)).isoformat(timespec="seconds")
+    out: dict[tuple[str, str], str] = {}
+    for row in decisions(path).itertuples(index=False):
+        if str(row.created_at) < since:
+            continue
+        key = (str(row.ticker), str(row.side))
+        if key in out:
+            continue
+        when = datetime.fromisoformat(str(row.created_at).replace("Z", "+00:00")).astimezone(medallion.market_tz())
+        out[key] = f"{'✅ took' if row.decision == 'take' else '⛔ passed'} {when:%b %d}".replace(" 0", " ")
+    return out
 
 
 def review_decisions(frame: pd.DataFrame, bars: pd.DataFrame, calendar: Any = None) -> pd.DataFrame:

@@ -101,6 +101,7 @@ LABELS = {
     "youtube_speakers": "🗣️ Speakers in older YouTube videos",
     "youtube_summary": "📝 Summarizing a video",
     "refresh_all": "🔄 Refreshing everything",
+    "style_refresh": "📸 Reading screenshots and retraining your style",
 }
 QUIET_WARN_S = 15 * 60  # no new step for this long: still alive (heartbeat), but say it's a long step
 

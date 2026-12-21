@@ -18,6 +18,7 @@ from trade_ideas.core import analytics
 from trade_ideas.core import market_data
 from trade_ideas.core import medallion
 from trade_ideas.core import settings
+from trade_ideas.core import tradingview
 from trade_ideas.edge import fractal
 from trade_ideas.edge import regime
 
@@ -87,16 +88,20 @@ def _regime_view(db_path: str, version: tuple, today: str) -> dict:
     return market_brief.regime_view(Path(db_path), today)
 
 
-def regime_section(path: Path) -> dict[str, str]:
-    """🌡️ Market regime: today's state, how longs and shorts did in each state, and any muted side.
+def market_section(path: Path, backdrop: str | None = None) -> dict[str, str]:
+    """🌡️ Market: today's state, any muted side and the brief's backdrop in one box; how your calls did in each
+    state and the index's look-alikes folded into one expander below it.
 
     Returns ``{side: reason}`` for the muted sides, so the idea cards can say so."""
     from trade_ideas.pages.edge import _common
 
+    st.subheader("🌡️ Market")
     try:
         view = _regime_view(str(path), _common.bars_version(path), datetime.now(medallion.market_tz()).date().isoformat())
     except Exception as error:  # noqa: BLE001 - the regime is context and must never break the page
         st.caption(f"Market regime unavailable ({error}).")
+        if backdrop:
+            st.markdown(f"> {backdrop}")
         return {}
     current, stats, muted = view["regime"], view["stats"], view["muted"]
     with st.container(border=True):
@@ -107,11 +112,18 @@ def regime_section(path: Path) -> dict[str, str]:
         right.caption(current.summary())
         for side, reason in muted.items():
             right.warning(f"🔇 **{side.title()}s muted** in this {current.state} market: {reason}.")
-        if not muted and current.state in regime.STATES:
-            right.caption(f"No side is muted: neither longs nor shorts have lost money clearly enough in {current.state} "
-                          "markets so far.")
-        scored = stats[stats["n"] > 0] if not stats.empty else stats
-        with st.expander(f"How your calls did in each market state ({view['horizon']}-day {view['basis'] or 'returns'})"):
+        if backdrop:
+            st.markdown(f"> {backdrop}")
+    scored = stats[stats["n"] > 0] if not stats.empty else stats
+    with st.expander("More on the market: how your calls did in each state, and look-alikes of the index"):
+        by_state, alike = st.tabs([f"How your calls did ({view['horizon']}-day {view['basis'] or 'returns'})",
+                                   "📜 Look-alikes"])
+        with alike:
+            market_lookalike_section(path)
+        with by_state:
+            if not muted and current.state in regime.STATES:
+                st.caption(f"No side is muted: neither longs nor shorts have lost money clearly enough in "
+                           f"{current.state} markets so far.")
             if scored.empty:
                 st.caption("No scored calls tagged with a market state yet: the index, VIX and 10-year yield need price "
                            "history from before your calls (🔄 Refresh all in the sidebar loads it).")
@@ -161,44 +173,43 @@ def market_lookalike_section(path: Path) -> None:
     except Exception as error:  # noqa: BLE001 - context must never break the page
         st.caption(f"Market look-alikes unavailable ({error}).")
         return
-    title = f"📜 Market look-alikes: when {symbol}'s last {window} sessions looked like this"
-    with st.expander(title):
-        st.caption(
-            f"{symbol}'s last {window} closes as a shape (the pattern of ups and downs, at any size) against every "
-            f"earlier {window}-session stretch of its own history, best {int(c['market_matches'])} shown, none "
-            "overlapping. What followed each one is what happened then, not a forecast: a handful of matches is a "
-            "spread of stories, and each comes from a different market."
-        )
-        left, right = st.columns([3, 1], vertical_alignment="center")
-        years = sessions / 252
-        left.caption(f"History searched: {sessions:,} sessions (about {years:.0f} years, since {first})."
-                     if sessions else f"No {symbol} history saved yet.")
-        if right.button(f"📚 Load all {symbol} history", key="brief_long_history_btn", width="stretch",
-                        help=f"Downloads {symbol}'s whole daily history once (refreshed at most weekly) so the "
-                             "search can reach back decades. The usual one-year cache isn't changed."):
-            result = market_data.refresh_long(path, symbol, max_age_days=float(c["long_history_days"]))
-            if result["error"]:
-                st.session_state[FLASH] = ("warning", f"Couldn't load {symbol}'s history: {result['error']}")
-            st.session_state["brief_long_history"] = st.session_state.get("brief_long_history", 0) + 1
-            st.rerun()
-        if matches.empty:
-            st.caption(f"Not enough history for a match yet: it needs at least {2 * window + max(c['market_horizons'])} "
-                       "sessions. Load the full history above.")
-            return
-        horizons = [int(h) for h in c["market_horizons"]]
-        parts = []
-        for h in horizons:
-            values = matches[f"ret_{h}d"].dropna().astype(float)
-            if len(values):
-                parts.append(f"{h} sessions later: median {values.median():+.1f}%, {int((values > 0).sum())}/{len(values)} up")
-        st.markdown("**After the closest matches:** " + "; ".join(parts) + ".")
-        st.dataframe(matches, hide_index=True, width="stretch", column_config={
-            "start_date": "stretch began", "end_date": "stretch ended",
-            "similarity": st.column_config.NumberColumn("similarity", format="%.2f",
-                                                        help="Correlation of the two normalized price paths."),
-            **{f"ret_{h}d": st.column_config.NumberColumn(f"{symbol} {h} sessions later", format="%+.1f%%")
-               for h in horizons},
-        })
+    st.markdown(f"**When {symbol}'s last {window} sessions looked like this**")
+    st.caption(
+        f"{symbol}'s last {window} closes as a shape (the pattern of ups and downs, at any size) against every "
+        f"earlier {window}-session stretch of its own history, best {int(c['market_matches'])} shown, none "
+        "overlapping. What followed each one is what happened then, not a forecast: a handful of matches is a "
+        "spread of stories, and each comes from a different market."
+    )
+    left, right = st.columns([3, 1], vertical_alignment="center")
+    years = sessions / 252
+    left.caption(f"History searched: {sessions:,} sessions (about {years:.0f} years, since {first})."
+                 if sessions else f"No {symbol} history saved yet.")
+    if right.button(f"📚 Load all {symbol} history", key="brief_long_history_btn", width="stretch",
+                    help=f"Downloads {symbol}'s whole daily history once (refreshed at most weekly) so the "
+                         "search can reach back decades. The usual one-year cache isn't changed."):
+        result = market_data.refresh_long(path, symbol, max_age_days=float(c["long_history_days"]))
+        if result["error"]:
+            st.session_state[FLASH] = ("warning", f"Couldn't load {symbol}'s history: {result['error']}")
+        st.session_state["brief_long_history"] = st.session_state.get("brief_long_history", 0) + 1
+        st.rerun()
+    if matches.empty:
+        st.caption(f"Not enough history for a match yet: it needs at least {2 * window + max(c['market_horizons'])} "
+                   "sessions. Load the full history above.")
+        return
+    horizons = [int(h) for h in c["market_horizons"]]
+    parts = []
+    for h in horizons:
+        values = matches[f"ret_{h}d"].dropna().astype(float)
+        if len(values):
+            parts.append(f"{h} sessions later: median {values.median():+.1f}%, {int((values > 0).sum())}/{len(values)} up")
+    st.markdown("**After the closest matches:** " + "; ".join(parts) + ".")
+    st.dataframe(matches, hide_index=True, width="stretch", column_config={
+        "start_date": "stretch began", "end_date": "stretch ended",
+        "similarity": st.column_config.NumberColumn("similarity", format="%.2f",
+                                                    help="Correlation of the two normalized price paths."),
+        **{f"ret_{h}d": st.column_config.NumberColumn(f"{symbol} {h} sessions later", format="%+.1f%%")
+           for h in horizons},
+    })
 
 
 def _side_of(stance: str) -> str | None:
@@ -209,7 +220,9 @@ def idea_card(idea: dict, row: dict | None, muted: dict[str, str] | None = None,
     icon, label = STANCES.get(idea["stance"], ("•", idea["stance"].title()))
     with st.container(border=True):
         top, right = st.columns([5, 1])
-        top.markdown(f"#### {icon} {label} · [{idea['symbol']}](https://stocktwits.com/symbol/{idea['symbol']})")
+        chart = tradingview.chart_url(idea["symbol"])
+        top.markdown(f"#### {icon} {label} · [{idea['symbol']}](https://stocktwits.com/symbol/{idea['symbol']})"
+                     + (f" [📈]({chart} \"Chart in TradingView\")" if chart else ""))
         right.markdown(f"<div style='text-align:right' title='confidence: {idea['confidence']}'>"
                        f"{CONFIDENCE.get(idea['confidence'], '')}<br><small>{idea['confidence']}</small></div>",
                        unsafe_allow_html=True)
@@ -219,7 +232,7 @@ def idea_card(idea: dict, row: dict | None, muted: dict[str, str] | None = None,
         st.markdown(f"**Plan.** {idea['plan']}")
         side = _side_of(idea["stance"])
         if muted and side in muted:
-            st.warning(f"🔇 {side.title()}s are muted in today's market: {muted[side]}.")
+            st.caption(f"🔇 {side.title()}s are muted in today's market (see Market above).")
         if why:
             st.caption(f"🔥 Trending on Stocktwits: {_md(why)}")
         mood_flag((row or {}).get("mood"))
@@ -286,8 +299,10 @@ def theme_line(note: dict, group: dict | None, rows: dict, trending: dict) -> st
 
 
 def trending_section(brief: dict | None, snapshot: dict) -> None:
-    """🔥 What's trending and why: theme groups with one shared summary, then a line per other trending name."""
+    """🔥 What's trending and why: theme groups with one shared summary, then a line per other trending name not
+    already on an idea card (the card says why), and the full trending list folded below."""
     why = why_lines(brief)
+    carded = {i.get("symbol") for i in (brief or {}).get("ideas", [])}
     trending = snapshot.get("trending") or []
     notes = (brief or {}).get("theme_notes") or []
     if not trending and not notes:
@@ -310,7 +325,7 @@ def trending_section(brief: dict | None, snapshot: dict) -> None:
                    f"{int(settings.brief()['theme_days'])} sessions, grouped with one summary (the number is the "
                    "average correlation of their daily returns).")
     read = snapshot.get("trending_posts_read") or {}
-    explained = [t for t in trending if t.get("symbol") in why and t.get("symbol") not in grouped]
+    explained = [t for t in trending if t.get("symbol") in why and t.get("symbol") not in grouped | carded]
     if explained:
         st.markdown("\n".join(f"- {trending_line(t, why[t['symbol']], rows.get(t['symbol']))}" for t in explained))
     if why:
@@ -319,11 +334,12 @@ def trending_section(brief: dict | None, snapshot: dict) -> None:
     elif trending:
         st.caption("No reasons for this brief: it was written before this was added, or Stocktwits posts couldn't "
                    "be read. The full trending list is below.")
+    trending_table(snapshot, why)
 
 
-def tables(snapshot: dict, why: dict[str, str] | None = None) -> None:
+def trending_table(snapshot: dict, why: dict[str, str] | None = None) -> None:
     rows = {r["symbol"]: r for r in snapshot.get("candidates", [])}
-    with st.expander(f"🔥 Trending on Stocktwits ({len(snapshot.get('trending', []))})"):
+    with st.expander(f"All {len(snapshot.get('trending', []))} trending names"):
         trending = pd.DataFrame(snapshot.get("trending", []))
         if trending.empty:
             st.caption("Not available for this brief.")
@@ -338,16 +354,25 @@ def tables(snapshot: dict, why: dict[str, str] | None = None) -> None:
                 "sentiment": st.column_config.NumberColumn("Stocktwits score"),
                 "why": st.column_config.TextColumn("why it's trending"),
             })
+
+
+def tables(snapshot: dict) -> None:
+    """🧾 The data behind the brief, in one expander: your watchlist's talk and every candidate's numbers."""
+    rows = {r["symbol"]: r for r in snapshot.get("candidates", [])}
     watchlist = snapshot.get("watchlist") or "watchlist"
-    with st.expander(f"👀 What your {watchlist} is talking about ({snapshot.get('watchlist_messages', 0)} messages)"):
-        mentions = pd.DataFrame(snapshot.get("mentions", []))
-        if mentions.empty:
-            st.caption("Not available for this brief.")
-        else:
-            st.dataframe(mentions, hide_index=True, width="stretch")
-    with st.expander(f"🧾 Every candidate and its numbers ({len(rows)})"):
-        flat = [{"symbol": s, "summary": data_strip(r)} for s, r in rows.items()]
-        st.dataframe(pd.DataFrame(flat), hide_index=True, width="stretch")
+    with st.expander("🧾 Data behind this brief"):
+        talk, numbers = st.tabs([f"👀 What your {watchlist} is talking about "
+                                 f"({snapshot.get('watchlist_messages', 0)} messages)",
+                                 f"Every candidate and its numbers ({len(rows)})"])
+        with talk:
+            mentions = pd.DataFrame(snapshot.get("mentions", []))
+            if mentions.empty:
+                st.caption("Not available for this brief.")
+            else:
+                st.dataframe(mentions, hide_index=True, width="stretch")
+        with numbers:
+            flat = [{"symbol": s, "summary": data_strip(r)} for s, r in rows.items()]
+            st.dataframe(pd.DataFrame(flat), hide_index=True, width="stretch")
 
 
 def window_text(row: dict) -> str:
@@ -377,9 +402,15 @@ def digest_section(path: Path) -> None:
     """🗣️ What your feeds are saying: the saved feed summary (no Gemini call on page load)."""
     if not settings.digest()["enabled"]:
         return
-    st.divider()
+    row = feed_digest.latest(path)
+    count = int(row["x_posts"] or 0) + int(row["st_posts"] or 0) if row else 0
+    with st.expander(f"🗣️ What your feeds are saying ({count} posts from the accounts you follow)", expanded=False):
+        _digest_body(path)
+
+
+def _digest_body(path: Path) -> None:
     head, slot = st.columns([4, 1], vertical_alignment="bottom")
-    head.subheader("🗣️ What your feeds are saying")
+    head.caption("A summary of what the accounts you follow on X and Stocktwits posted.")
     if slot.button("🔄 Refresh summary", key="digest_refresh", width="stretch",
                    help="Summarize the X and Stocktwits posts already saved from the accounts you follow (one Gemini "
                         "call; none when no new posts came in).", disabled=bg_ui.running(path, "feed_digest")):
@@ -451,8 +482,9 @@ def follow_newest(newest: int, state=None) -> None:
         state[NEWEST] = newest
 
 
-def brief_section(path: Path, head, muted: dict[str, str] | None = None) -> dict | None:
-    """The newest (or chosen) Market brief: backdrop and idea cards. Returns the brief (with its snapshot), or None."""
+def load_brief(path: Path, head) -> dict | None:
+    """The newest (or chosen) Market brief with its picker, updated line and warnings. Returns the brief (with its
+    snapshot), or None."""
     cfg = settings.brief()
     past = market_brief.history(path)
     choices = [b for b in past if b["status"] == "ok"]
@@ -481,16 +513,21 @@ def brief_section(path: Path, head, muted: dict[str, str] | None = None) -> dict
         st.warning(f"The latest attempt ({_when(newest_failed['at'])}) failed: {newest_failed['error']}")
     for note in snapshot.get("notes", []):
         st.warning(note)
+    return {**brief, "snapshot": snapshot}
 
-    st.markdown(f"> {brief['brief']['backdrop']}")
-    rows = {r["symbol"]: r for r in snapshot.get("candidates", [])}
+
+def ideas_section(brief: dict, muted: dict[str, str] | None = None) -> None:
+    """💡 Ideas from Stocktwits: the brief's idea cards, two to a row."""
     ideas = brief["brief"].get("ideas", [])
+    if not ideas:
+        return
+    st.subheader("💡 Ideas from Stocktwits")
+    rows = {r["symbol"]: r for r in brief["snapshot"].get("candidates", [])}
     why = why_lines(brief["brief"])
     columns = st.columns(2)
     for index, idea in enumerate(ideas):
         with columns[index % 2]:
             idea_card(idea, rows.get(idea["symbol"]), muted, why.get(idea["symbol"]))
-    return {**brief, "snapshot": snapshot}
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -543,7 +580,7 @@ def plan_section(path: Path) -> None:
     from trade_ideas.edge import setups
     from trade_ideas.pages.edge import _common
 
-    st.subheader("🎯 Today's plan")
+    st.markdown("**🎯 Today's plan**")
     try:
         ranking, journal = _plan_key(path)
         best, empty = _top_setups(str(path), _common.bars_version(path), ranking, journal)
@@ -567,11 +604,60 @@ def plan_section(path: Path) -> None:
             st.markdown(f"**{_md(row['verdict'])}**")
             if row.get("reasons"):
                 st.caption(_md(row["reasons"]))
+            if chart := tradingview.md_link(name, "📈 Chart in TradingView"):
+                st.caption(chart)
     st.caption("From the latest consolidation and cached prices, sized like Setups (your risk per trade, under the "
                "portfolio cap). Ideas to check, not instructions.")
     try:
         st.page_link("trade_ideas/pages/edge/setups_page.py", label="Open Setups to decide: take or pass", icon="🎯")
     except Exception:  # noqa: BLE001 - outside the app shell (a page run on its own) there is no page to link
+        pass
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _watch(db_path: str, version: tuple, journal: tuple):
+    del version, journal
+    from trade_ideas.edge import journal_watch
+
+    return journal_watch.check(Path(db_path))
+
+
+def trades_section(path: Path) -> None:
+    """💼 Your trades: what needs you on your journal trades (entry reached, stop or target hit, earnings while
+    held, shorts into strength) and the money at risk against the cap, from cached prices."""
+    from trade_ideas.edge import edge_store
+    from trade_ideas.edge import journal_watch
+    from trade_ideas.edge import risk
+    from trade_ideas.pages.edge import _common
+
+    try:
+        trades = edge_store.journal(path)
+        if trades.empty:
+            return
+        watch = _watch(str(path), _common.bars_version(path),
+                       tuple(zip(trades["id"], trades["status"], trades["stop"].fillna(0), trades["target"].fillna(0))))
+    except Exception as error:  # noqa: BLE001 - the start page must never break on the journal
+        st.caption(f"Your trades unavailable ({error}).")
+        return
+    summary = watch.summary or {}
+    in_position = int(summary.get("in_position") or 0)
+    head = f"**💼 Your trades** · {in_position} open"
+    if summary.get("open"):
+        head += (f" · ${float(summary.get('risk_dollars') or 0):,.0f} at risk to stops, "
+                 f"${risk.risk_room(float(summary.get('risk_dollars') or 0)):,.0f} of room under the cap")
+    st.markdown(head)
+    if not watch.items:
+        st.caption("Nothing needs you on your trades.")
+    for item in watch.items:
+        chart = tradingview.md_link(item.ticker, "📈 chart")
+        (st.error if item.kind in ("stop", "short") else st.warning)(
+            _md(journal_watch.message(item)) + (f" · {chart}" if chart else ""))
+    for warning in summary.get("warnings", []):
+        st.warning(warning)
+    try:
+        st.page_link("trade_ideas/pages/edge/trade_journal_page.py", label="Open the Journal to close or update trades",
+                     icon="📒")
+    except Exception:  # noqa: BLE001 - outside the app shell there is no page to link
         pass
 
 
@@ -583,16 +669,21 @@ def main() -> None:
     if note := st.session_state.pop(FLASH, None):
         getattr(st, note[0])(note[1])
     bg_ui.show(path, "market_brief", "Reading Stocktwits and your data, then writing the brief…")
+    brief = load_brief(path, head)
 
-    plan_section(path)
-    muted = regime_section(path)
-    market_lookalike_section(path)
-    brief = brief_section(path, head, muted)
+    # 1. Today: your trades, then today's plan. 2. The market. 3. Ideas and what's trending. 4. The rest, folded.
+    st.subheader("📋 Today")
+    with st.container(border=True):
+        trades_section(path)
+        plan_section(path)
+    muted = market_section(path, (brief or {}).get("brief", {}).get("backdrop") if brief else None)
     if brief is not None:
+        ideas_section(brief, muted)
         trending_section(brief["brief"], brief["snapshot"])
+    st.divider()
     digest_section(path)
     if brief is not None:
-        tables(brief["snapshot"], why_lines(brief["brief"]))
+        tables(brief["snapshot"])
 
 
 if __name__ == "__main__":

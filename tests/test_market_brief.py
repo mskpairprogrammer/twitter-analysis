@@ -338,7 +338,7 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(len(at.exception), 0, at.exception)
         text = " ".join(m.value for m in at.markdown)
         self.assertIn("What's trending and why", " ".join(h.value for h in at.subheader))
-        self.assertIn("+3.2% today · Stocktwits 71: memory prices up, \\$200 target talk", text)
+        self.assertNotIn("+3.2% today · Stocktwits 71", text)  # MU has an idea card: its why is said there
         self.assertIn("-22.6% today: guidance cut", text)
         self.assertTrue(any("Trending on Stocktwits: memory prices up" in c.value for c in at.caption))  # on MU's card
 
@@ -360,7 +360,8 @@ class BriefTests(unittest.TestCase):
         self.assertEqual(len(at.exception), 0, at.exception)
         warnings = [w.value for w in at.warning]
         self.assertTrue(any("Longs muted" in w and "-2.00% over 24 calls" in w for w in warnings), warnings)
-        self.assertTrue(any("Longs are muted in today's market" in w for w in warnings), warnings)
+        self.assertFalse(any("Longs are muted in today's market" in w for w in warnings), warnings)  # said once
+        self.assertTrue(any("Longs are muted in today's market" in c.value for c in at.caption))  # on the card
 
 
 if __name__ == "__main__":

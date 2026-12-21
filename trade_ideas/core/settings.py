@@ -322,6 +322,7 @@ def edge() -> dict[str, Any]:
         "iv_rv_low": 0.9,
         "iv_rv_high": 1.3,
         "auto_journal_top": 3,
+        "decided_days": 3,
         "momentum_days": 20,
         "momentum_strong_pct": 5.0,
         "stock_vol_low_pct": 2.0,
@@ -378,6 +379,7 @@ ALERT_DEFAULTS: dict[str, Any] = {
     "taste_min": 0,
     "confluence": True,
     "confluence_days": 3,
+    "trades": True,  # alert when a journal trade reaches its entry, stop or target, or has earnings coming
 }
 
 STYLE_DEFAULTS: dict[str, Any] = {
@@ -385,6 +387,12 @@ STYLE_DEFAULTS: dict[str, Any] = {
     "min_score": 70,     # "matches your style" from this score (0-100) up
     "alert": True,       # email/pop-up when an actionable setup matches your style
     "similar": 3,        # past ticker-days shown as evidence for a match
+    "read_per_refresh": 30,   # new screenshots read per Refresh all / pipeline run (about 10 s each, local model)
+    "retrain_hours": 20,      # the pipeline retrains the style model at most this often
+}
+
+MORNINGSTAR_DEFAULTS: dict[str, Any] = {
+    "min_rating": 4,    # Setups' "Only Morningstar ≥ N★" filter
 }
 
 TASTE_DEFAULTS: dict[str, Any] = {
@@ -478,6 +486,11 @@ def health() -> dict[str, Any]:
 def style() -> dict[str, Any]:
     """Your trading style model (trade_ideas/edge/style_model.py) on Setups and in alerts."""
     return _with_defaults("style", STYLE_DEFAULTS)
+
+
+def morningstar() -> dict[str, Any]:
+    """Morningstar ratings read from a Schwab screener export, shown on Setups."""
+    return _with_defaults("morningstar", MORNINGSTAR_DEFAULTS)
 
 
 def alerts() -> dict[str, Any]:
