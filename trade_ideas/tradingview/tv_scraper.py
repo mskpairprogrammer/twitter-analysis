@@ -22,6 +22,7 @@ import sys
 import time
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
@@ -36,6 +37,7 @@ LOCK_PATH = settings.ROOT / "logs" / "tradingview.lock"
 LOG_PATH = settings.ROOT / "logs" / "tradingview.log"
 LOGIN_REQUIRED_EXIT = 3          # auto_pipeline reads it, as for X
 STOP_AFTER_SEEN = 3
+MAX_BACKFILL_PAGES = 60          # a backfill's safety stop (24 ideas a page)
 ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T")
 IDEA_ID = re.compile(r"/chart/(?:[^/]+/)?([A-Za-z0-9]{8})-")
 
@@ -220,23 +222,35 @@ class RunStats:
     seen: int = 0
     new: int = 0
     added: list[str] = field(default_factory=list)
+    oldest: str | None = None      # oldest publish time met on a backfill
+    reached: bool = False          # the backfill got past its `since` date
 
 
 def collect(
     load_page: Callable[[str], str], feed_url: str, db, *, max_pages: int, stop_at_seen: bool = True,
     full_text: Callable[[Idea], str | None] | None = None, log: Callable[[str], None] = print,
+    since: str | None = None,
 ) -> RunStats:
     """Walk the list pages, store new ideas, stop at `STOP_AFTER_SEEN` stored ones in a row (unless
-    `stop_at_seen` is off) or at an empty page. `load_page` returns a page's HTML; `full_text` reads one
-    idea's whole description (None keeps the card's snippet)."""
+    `stop_at_seen` is off) or at an empty page. With `since` (UTC ISO), a backfill: ideas already stored don't
+    stop it; it ends at the first page whose ideas are all older than `since` (an old pinned idea on a newer
+    page doesn't). `load_page` returns a page's HTML; `full_text` reads one idea's whole description (None
+    keeps the card's snippet)."""
     stats = RunStats()
     in_a_row = 0
+    stop_at_seen = stop_at_seen and since is None
     for number in range(1, max(1, max_pages) + 1):
         ideas = parse_cards(load_page(page_url(feed_url, number)))
         stats.pages += 1
         if not ideas:
             log(f"Page {number}: no ideas; stopping.")
             break
+        if since is not None:
+            stats.oldest = min([stats.oldest or "9999", *(i.published_at for i in ideas if i.published_at)])
+            if all(i.published_at and i.published_at < since for i in ideas):
+                log(f"Page {number}: every idea is older than {since[:10]}; backfill done.")
+                stats.reached = True
+                break
         stored = known(db, [i.id for i in ideas])
         for idea in ideas:
             stats.seen += 1
@@ -364,6 +378,16 @@ def _finish_run(db, run_id: int, stats: RunStats, status: str, error: str | None
     db.commit()
 
 
+def backfill_days(path: Path, asked: int | None) -> int | None:
+    """Days to backfill on this run: `asked` (--days), else `[tradingview] backfill_days` until a backfill that
+    deep has finished once; None for a normal read."""
+    if asked:
+        return asked
+    wanted = int(settings.tradingview().get("backfill_days") or 0)
+    done = int(session(path)["backfilled_days"] or 0)
+    return wanted if wanted > done else None
+
+
 def set_session(path: Path, **values: Any) -> None:
     with closing(medallion.connect(path)) as db:
         ensure_schema(db)
@@ -387,6 +411,7 @@ def session(path: Path) -> dict[str, Any]:
     profile = settings.resolve_path(settings.tradingview()["browser_profile"]).is_dir()
     return {"profile": profile, "signed_in": profile and bool(stored.get("login_at") or stored.get("check_ok") == "1"),
             "login_at": stored.get("login_at"), "checked_at": stored.get("checked_at"),
+            "backfilled_days": stored.get("backfilled_days"),
             "check_ok": stored.get("check_ok"), "expired": expired}
 
 
@@ -408,6 +433,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="check the saved sign-in (hidden), exit 3 if it's gone")
     parser.add_argument("--max-pages", type=int, default=int(cfg["max_pages"]))
     parser.add_argument("--older", action="store_true", help="keep paging past ideas already stored")
+    parser.add_argument("--days", type=int, default=None,
+                        help="backfill: page back until every idea on a page is older than this many days "
+                             "(default: [tradingview] backfill_days, once; later reads stop at stored ideas)")
     parser.add_argument("--headless", action=argparse.BooleanOptionalAction, default=bool(cfg["headless"]))
     parser.add_argument("--full-text", action=argparse.BooleanOptionalAction, default=bool(cfg["full_text"]),
                         help="open each new idea once to read its whole description")
@@ -450,18 +478,26 @@ def main(argv: list[str] | None = None) -> int:
                     set_session(path, checked_at=medallion.utc_now(), check_ok=int(ok))
                     print("Signed in." if ok else "Not signed in.")
                     return 0 if ok else LOGIN_REQUIRED_EXIT
+                days = backfill_days(path, args.days)
+                since = None
+                if days:
+                    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+                    print(f"Backfilling the last {days} days (ideas since {since[:10]}).")
                 with closing(medallion.connect(path)) as db:
                     ensure_schema(db)
                     run_id = _start_run(db)
                     stats = RunStats()
                     try:
-                        stats = collect(_browser_page_loader(page), feed_url, db, max_pages=args.max_pages,
-                                        stop_at_seen=not args.older,
+                        stats = collect(_browser_page_loader(page), feed_url, db,
+                                        max_pages=MAX_BACKFILL_PAGES if since else args.max_pages,
+                                        stop_at_seen=not args.older, since=since,
                                         full_text=_full_text_reader(context) if args.full_text else None)
                     except BaseException as error:
                         _finish_run(db, run_id, stats, "error", str(error) or type(error).__name__)
                         raise
                     _finish_run(db, run_id, stats, "ok")
+                    if since and (stats.reached or stats.pages < MAX_BACKFILL_PAGES):
+                        set_session(path, backfilled_days=max(days, int(session(path)["backfilled_days"] or 0)))
                     print(f"Done: {stats.new} new ideas over {stats.pages} pages ({stats.seen} seen).")
         except LoginRequired as error:
             print(f"Error: {error}", file=sys.stderr)

@@ -101,6 +101,40 @@ class CollectTest(unittest.TestCase):
                            log=lambda _m: None)
         self.assertEqual((stats.new, stats.pages), (1, 3))
 
+    def test_backfill_pages_past_stored_ideas_until_a_whole_page_is_too_old(self):
+        def day(d):
+            return f"2026-12-{d:02d}T12:00:00.000Z"
+        pages = {
+            self.url: page(card("PIN00000", when="2026-10-01T00:00:00.000Z"), card("AAAAAAAA", when=day(20))),
+            self.url + "page-2/": page(card("BBBBBBBB", when=day(10)), card("CCCCCCCC", when=day(1))),
+            self.url + "page-3/": page(card("DDDDDDDD", when="2026-11-15T00:00:00.000Z")),
+            self.url + "page-4/": page(card("EEEEEEEE", when="2026-11-10T00:00:00.000Z")),
+        }
+        asked = []
+
+        def load(url):
+            asked.append(url)
+            return pages.get(url, page())
+
+        tv.save(self.db, tv.parse_cards(page(card("AAAAAAAA", when=day(20))))[0])  # stored: doesn't stop it
+        stats = tv.collect(load, self.url, self.db, max_pages=50, since="2026-11-20T00:00:00+00:00",
+                           log=lambda _m: None)
+        self.assertTrue(stats.reached)
+        self.assertEqual(len(asked), 3)  # page 3 is all older than the cutoff
+        stored = {r[0] for r in self.db.execute("SELECT id FROM tv_ideas")}
+        self.assertEqual(stored, {"PIN00000", "AAAAAAAA", "BBBBBBBB", "CCCCCCCC"})
+
+    def test_backfill_runs_once_per_depth(self):
+        path = Path(self.tmp.name) / "s.db"
+        cfg = {**settings.TRADINGVIEW_DEFAULTS, "backfill_days": 30}
+        with patch.object(settings, "tradingview", return_value=cfg):
+            self.assertEqual(tv.backfill_days(path, None), 30)
+            tv.set_session(path, backfilled_days=30)
+            self.assertIsNone(tv.backfill_days(path, None))
+            self.assertEqual(tv.backfill_days(path, 90), 90)
+            cfg["backfill_days"] = 60
+            self.assertEqual(tv.backfill_days(path, None), 60)  # raised: go further back once
+
     def test_a_failed_full_text_keeps_the_snippet(self):
         def broken(_idea):
             raise TimeoutError("slow")
