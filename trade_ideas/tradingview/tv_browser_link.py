@@ -101,9 +101,27 @@ def _handler(inbox: _Inbox):
     return Handler
 
 
+def open_in_browser(url: str) -> str:
+    """Open `url` as a tab in the browser `[tradingview] signin_browser` names: "chrome" (your installed Chrome,
+    or Edge if there is no Chrome; the tab joins the window you used last) or "default" (Windows' default
+    browser). Returns the browser's name, for the message when the extension doesn't answer."""
+    if str(settings.tradingview().get("signin_browser", "chrome")).lower() != "default":
+        import subprocess
+
+        import launch_app
+
+        found = launch_app.find_app_browser()
+        if found is not None:
+            subprocess.Popen([str(found), url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+            return "Edge" if "edge" in found.name.lower() else "Chrome"
+    webbrowser.open(url)
+    return "your default browser"
+
+
 def receive_cookies(*, port: int | None = None, timeout_s: float = 300, hello_wait_s: float = HELLO_WAIT_S,
-                    open_tab: Callable[[str], Any] = webbrowser.open, state: str | None = None) -> list[dict[str, Any]]:
-    """Open the sign-in tab in your default browser and wait for the extension to send the cookies."""
+                    open_tab: Callable[[str], Any] = open_in_browser, state: str | None = None) -> list[dict[str, Any]]:
+    """Open the sign-in tab in your browser and wait for the extension to send the cookies."""
     port = int(port or settings.tradingview()["callback_port"])
     inbox = _Inbox(state or secrets.token_urlsafe(24))
     try:
@@ -113,12 +131,14 @@ def receive_cookies(*, port: int | None = None, timeout_s: float = 300, hello_wa
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        open_tab(f"http://127.0.0.1:{port}/connect?state={inbox.state}")
+        where = open_tab(f"http://127.0.0.1:{port}/connect?state={inbox.state}")
+        where = where if isinstance(where, str) else "the browser"
         if not inbox.hello.wait(hello_wait_s):
             raise NoExtension(
-                "The TradingView tab opened, but the app's browser extension didn't answer. Install it once "
-                f"(chrome://extensions › Developer mode › Load unpacked › {EXTENSION_DIR}) in the browser that "
-                "opened the tab, then click Sign in again.")
+                f"The TradingView tab opened in {where}, but the app's extension didn't answer there. In {where}'s "
+                "window that has the tab, open chrome://extensions, turn on Developer mode, click Load unpacked and "
+                f"choose {EXTENSION_DIR}; check that \"Trading Tips: TradingView sign-in\" is on. Then click Sign in "
+                "again.")
         if not inbox.done.wait(max(1.0, timeout_s - hello_wait_s)):
             raise RuntimeError("Timed out waiting for the TradingView sign-in in your browser.")
         return inbox.cookies

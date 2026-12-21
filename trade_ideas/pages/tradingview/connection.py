@@ -65,7 +65,8 @@ def main() -> None:
 
         st.markdown(
             "TradingView has no app sign-in like Stocktwits' OAuth, so a small extension hands the sign-in to the "
-            "app. Install it once in the browser that opens the tab (your default browser; Chrome or Edge):\n\n"
+            "app. Install it once in Chrome, in the profile (window) you normally use: Sign in opens its tab there "
+            "(`[tradingview] signin_browser`):\n\n"
             "1. Open `chrome://extensions` (Edge: `edge://extensions`) and turn on **Developer mode**.\n"
             "2. Click **Load unpacked** and choose this folder:\n\n"
             f"   `{tv_browser_link.extension_dir()}`\n\n"
