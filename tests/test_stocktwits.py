@@ -1293,7 +1293,7 @@ class RankingTests(unittest.TestCase):
             db.executescript(
                 "DROP TABLE st_ranking_cache; DROP TABLE st_ranking_queue; DROP TABLE st_ranking_jobs;"
                 "CREATE TABLE st_ranking_jobs (job_id TEXT PRIMARY KEY, model TEXT);"
-                "CREATE TABLE st_ranking_queue (job_id TEXT, message_id INTEGER, status TEXT);"
+                "CREATE TABLE st_ranking_queue (job_id TEXT, message_id INTEGER, status TEXT, score INTEGER);"
                 "INSERT INTO st_ranking_jobs VALUES ('old','m');"
                 "UPDATE st_meta SET value='7' WHERE key='schema_version';"
             )
