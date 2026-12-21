@@ -57,7 +57,11 @@ BAR_COLUMNS = ["symbol", "bar_date", "open", "high", "low", "close", "volume"]
 _FAILED_RETRY_SECONDS = 3600
 _YAHOO_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
 _ALIASES = {"SPX": "^GSPC", "NDX": "^NDX", "VIX": "^VIX", "DJI": "^DJI", "RUT": "^RUT", "TNX": "^TNX",
-            "DXY": "DX-Y.NYB"}
+            "DXY": "DX-Y.NYB", "DE40": "^GDAXI", "NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK", "IBEX35": "^IBEX",
+            "UK100": "^FTSE", "JP225": "^N225", "US03MY": "^IRX", "US10Y": "^TNX"}
+# Forex pairs (TradingView's FX:EURUSD is stored as EURUSD): Yahoo writes them EURUSD=X.
+_CURRENCIES = {"USD", "EUR", "JPY", "GBP", "AUD", "NZD", "CAD", "CHF", "CNH", "CNY", "HKD", "SGD", "SEK", "NOK",
+               "MXN", "ZAR", "TRY", "INR"}
 
 
 class MarketDataError(RuntimeError):
@@ -84,6 +88,8 @@ def yahoo_symbol(symbol: str) -> str:
         return f"{clean[:-2]}-USD"
     if clean.endswith("_F"):
         return f"{clean[:-2]}=F"
+    if len(clean) == 6 and clean[:3] in _CURRENCIES and clean[3:] in _CURRENCIES and clean[:3] != clean[3:]:
+        return f"{clean}=X"
     return clean.replace(".", "-")
 
 

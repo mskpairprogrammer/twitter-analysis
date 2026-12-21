@@ -65,6 +65,37 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(tv.page_url(url, 3), url + "page-3/")
 
 
+class TickerTest(unittest.TestCase):
+    def test_exchange_decides_the_ticker_prices_are_fetched_for(self):
+        from trade_ideas.core import market_data
+
+        cases = {
+            "NASDAQ:NVDA": ("NVDA", "NVDA"), "NASDAQ:BANK": ("BANK", "BANK"), "NYSE:GOLD": ("GOLD", "GOLD"),
+            "CRYPTO:XRPUSD": ("XRP.X", "XRP-USD"), "BINANCE:ETHUSDT": ("ETH.X", "ETH-USD"),
+            "CME_MINI:NQ1!": ("NQ_F", "NQ=F"), "NYMEX:CL1!": ("CL_F", "CL=F"),
+            "FX:EURUSD": ("EURUSD", "EURUSD=X"), "FX_IDC:GBPJPY": ("GBPJPY", "GBPJPY=X"),
+            "OANDA:XAUUSD": ("GC_F", "GC=F"), "TVC:USOIL": ("CL_F", "CL=F"), "BLACKBULL:WTI": ("CL_F", "CL=F"),
+            "PEPPERSTONE:US500": ("SPX", "^GSPC"), "IC:DE40": ("DE40", "^GDAXI"), "NSE:NIFTY": ("NIFTY", "^NSEI"),
+        }
+        for symbol, (ticker, yahoo) in cases.items():
+            self.assertEqual(tv.app_ticker(symbol), ticker, symbol)
+            self.assertEqual(market_data.yahoo_symbol(ticker), yahoo, symbol)
+        self.assertEqual(tv.app_ticker("USI:PC"), "")  # the put/call ratio, not the stock PC
+        self.assertEqual(market_data.yahoo_symbol("WTI"), "WTI")  # a stock when it comes without TradingView's exchange
+
+    def test_stored_ideas_are_reticked_once(self):
+        with tempfile.TemporaryDirectory() as directory, closing(medallion.connect(Path(directory) / "t.db")) as db:
+            db.executescript(tv._SCHEMA)
+            db.execute("INSERT INTO tv_ideas (id, author, url, symbol, ticker, scraped_at) VALUES "
+                       "('a1b2c3d4', 'pro', 'u', 'CRYPTO:BTCUSD', 'BTCUSD', '2026-12-21')")
+            db.commit()
+            tv.ensure_schema(db)
+            self.assertEqual(db.execute("SELECT ticker FROM tv_ideas").fetchone()[0], "BTC.X")
+            db.execute("UPDATE tv_ideas SET ticker='KEPT'")
+            tv.ensure_schema(db)  # already done: left alone
+            self.assertEqual(db.execute("SELECT ticker FROM tv_ideas").fetchone()[0], "KEPT")
+
+
 class CollectTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

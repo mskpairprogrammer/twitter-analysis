@@ -97,11 +97,63 @@ class Idea:
 
     @property
     def ticker(self) -> str:
-        return self.symbol.rpartition(":")[2].upper()
+        return app_ticker(self.symbol)
+
+
+# A TradingView symbol names its exchange, so crypto, futures, forex and CFD index names can be put in the form
+# the rest of the app uses for prices: crypto as Stocktwits writes it (BTC.X), continuous futures as NQ_F, and
+# CFD indexes as the cash index. US stock exchanges keep the ticker as it is (NASDAQ:BANK stays BANK).
+US_STOCK_EXCHANGES = {"NASDAQ", "NYSE", "AMEX", "NYSEARCA", "ARCA", "BATS", "CBOE", "OTC", "NYSEMKT"}
+CRYPTO_EXCHANGES = {"CRYPTO", "CRYPTOCAP", "BITSTAMP", "COINBASE", "BITFINEX", "GEMINI", "KRAKEN", "BINANCE",
+                    "BINANCEUS", "BYBIT", "OKX", "KUCOIN", "MEXC", "BITGET", "PHEMEX", "POLONIEX", "HTX"}
+_CRYPTO_QUOTES = ("USDT", "USDC", "USD")
+# Breadth, ratio and economic series: not tradable, and their names collide with real tickers (USI:PC is the
+# put/call ratio, not the stock PC), so they get no ticker.
+STATISTICS_EXCHANGES = {"USI", "INDEX", "ECONOMICS", "FRED", "QUANDL", "CBOE_INDEX"}
+_NAMES = {  # CFD and spot names on non-US exchanges -> the app's ticker (market_data.yahoo_symbol maps these)
+    "USOIL": "CL_F", "WTI": "CL_F", "UKOIL": "BZ_F", "BRENT": "BZ_F", "XAUUSD": "GC_F", "GOLD": "GC_F",
+    "XAGUSD": "SI_F", "SILVER": "SI_F", "XPTUSD": "PL_F", "NATGAS": "NG_F", "COPPER": "HG_F",
+    "US500": "SPX", "SPX500": "SPX", "US100": "NDX", "NAS100": "NDX", "USTEC": "NDX", "US30": "DJI",
+    "US2000": "RUT", "GER40": "DE40", "DAX": "DE40",
+}
+
+
+def app_ticker(symbol: str | None) -> str:
+    """``EXCHANGE:TICKER`` as TradingView shows it -> the ticker the app stores and fetches prices for."""
+    exchange, _, ticker = (symbol or "").upper().rpartition(":")
+    if not ticker or exchange in US_STOCK_EXCHANGES:
+        return ticker
+    if exchange in STATISTICS_EXCHANGES:
+        return ""
+    if exchange in CRYPTO_EXCHANGES:
+        for quote in _CRYPTO_QUOTES:
+            if ticker.endswith(quote) and len(ticker) > len(quote):
+                return f"{ticker[:-len(quote)]}.X"
+        return ticker
+    if (futures := re.fullmatch(r"([A-Z0-9]+?)[12]!", ticker)):
+        return f"{futures.group(1)}_F"
+    return _NAMES.get(ticker, ticker)
 
 
 def ensure_schema(db) -> None:
     db.executescript(_SCHEMA)
+    _retick(db)
+
+
+TICKER_VERSION = "2"  # bump when app_ticker changes, so stored ideas are re-ticked once
+
+
+def _retick(db) -> None:
+    """Ideas saved before app_ticker get their ticker recomputed from the stored symbol, once."""
+    done = db.execute("SELECT value FROM tv_session WHERE key='ticker_version'").fetchone()
+    if done and done[0] == TICKER_VERSION:
+        return
+    rows = db.execute("SELECT id, symbol, ticker FROM tv_ideas WHERE symbol IS NOT NULL").fetchall()
+    db.executemany("UPDATE tv_ideas SET ticker=? WHERE id=?",
+                   [(app_ticker(symbol) or None, idea_id) for idea_id, symbol, ticker in rows
+                    if (app_ticker(symbol) or None) != ticker])
+    db.execute("INSERT OR REPLACE INTO tv_session (key, value) VALUES ('ticker_version', ?)", (TICKER_VERSION,))
+    db.commit()
 
 
 def _count(label: str | None) -> int | None:
