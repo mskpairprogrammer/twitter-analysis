@@ -391,10 +391,12 @@ def _md(text: str) -> str:
 
 def point_line(point: dict) -> str:
     """"**@a, @b** (X): what they said" with each handle linked to its profile."""
+    sites = {"X": "https://x.com/{}", "Stocktwits": "https://stocktwits.com/{}",
+             "TradingView": "https://www.tradingview.com/u/{}/"}
+
     def link(handle: str) -> str:
-        name = handle.lstrip("@")
-        site = "https://stocktwits.com/" if point.get("source") == "Stocktwits" else "https://x.com/"
-        return f"[{_md(handle)}]({site}{name})" if point.get("source") in ("X", "Stocktwits") else _md(handle)
+        site = sites.get(point.get("source") or "")
+        return f"[{_md(handle)}]({site.format(handle.lstrip('@'))})" if site else _md(handle)
     return f"{', '.join(link(a) for a in point['authors'])} ({point['source']}): {_md(point['text'])}"
 
 
@@ -403,19 +405,19 @@ def digest_section(path: Path) -> None:
     if not settings.digest()["enabled"]:
         return
     row = feed_digest.latest(path)
-    count = int(row["x_posts"] or 0) + int(row["st_posts"] or 0) if row else 0
+    count = int(row["x_posts"] or 0) + int(row["st_posts"] or 0) + int(row.get("tv_posts") or 0) if row else 0
     with st.expander(f"🗣️ What your feeds are saying ({count} posts from the accounts you follow)", expanded=False):
         _digest_body(path)
 
 
 def _digest_body(path: Path) -> None:
     head, slot = st.columns([4, 1], vertical_alignment="bottom")
-    head.caption("A summary of what the accounts you follow on X and Stocktwits posted.")
+    head.caption("A summary of what the accounts you follow on X, Stocktwits and TradingView posted.")
     if slot.button("🔄 Refresh summary", key="digest_refresh", width="stretch",
-                   help="Summarize the X and Stocktwits posts already saved from the accounts you follow (one Gemini "
-                        "call; none when no new posts came in).", disabled=bg_ui.running(path, "feed_digest")):
+                   help="Summarize the X, Stocktwits and TradingView posts already saved from the accounts you follow "
+                        "(one Gemini call; none when no new posts came in).", disabled=bg_ui.running(path, "feed_digest")):
         bg_ui.start(path, "feed_digest")
-    bg_ui.show(path, "feed_digest", "Summarizing your X and Stocktwits feeds…")
+    bg_ui.show(path, "feed_digest", "Summarizing your X, Stocktwits and TradingView feeds…")
     row = feed_digest.latest(path)
     failed = feed_digest.latest(path, ok_only=False)
     if failed and failed["status"] == "error" and (row is None or failed["id"] > row["id"]):
@@ -424,8 +426,9 @@ def _digest_body(path: Path) -> None:
         st.info("No feed summary yet. Click **🔄 Refresh summary**, or wait for the pipeline to write one.")
         return
     body = row["digest"] or {}
-    posts = int(row["x_posts"] or 0) + int(row["st_posts"] or 0)
-    st.caption(f"Posts from {window_text(row)}: {row['x_posts'] or 0} on X, {row['st_posts'] or 0} on Stocktwits · "
+    posts = int(row["x_posts"] or 0) + int(row["st_posts"] or 0) + int(row.get("tv_posts") or 0)
+    st.caption(f"Posts from {window_text(row)}: {row['x_posts'] or 0} on X, {row['st_posts'] or 0} on Stocktwits, "
+               f"{row.get('tv_posts') or 0} on TradingView · "
                f"written {_when(row['at'])}" + (f" by {row['model']}" if row["model"] else "")
                + (f" · checked for new posts {_when(row['checked_at'])}" if row["checked_at"] != row["at"] else ""))
     if not posts or not body.get("groups"):

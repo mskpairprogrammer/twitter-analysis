@@ -318,5 +318,101 @@ class FeedViewTests(unittest.TestCase):
         self.assertEqual(sorted(found["id"]), ["a1", "a2"])
 
 
+class AutomationFlowTests(unittest.TestCase):
+    """TradingView ideas as a source downstream: calls, confluence and its alert, and the feed summary."""
+
+    def setUp(self):
+        import tempfile
+        from contextlib import closing
+        from pathlib import Path
+
+        from trade_ideas.core import medallion
+        from trade_ideas.tradingview import tv_scraper
+
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = Path(self.dir.name) / "t.db"
+        with closing(medallion.connect(self.path)) as db:
+            medallion.init_schema(db)
+            tv_scraper.ensure_schema(db)
+            rows = [("i1", "pro", "NVDA", "long", "2026-12-18T15:00:00+00:00", "NVDA breakout", "Buying above 180"),
+                    ("i2", "bear", "TSLA", "short", "2026-12-18T16:00:00+00:00", "TSLA top", "Shorting the rally"),
+                    ("i3", "edu", None, "long", "2026-12-18T16:00:00+00:00", "How to read RSI", "A lesson"),
+                    ("i4", "pro", "AAPL", None, "2026-12-18T17:00:00+00:00", "AAPL analysis", "No call here")]
+            for idea, author, ticker, direction, published, title, text in rows:
+                db.execute("INSERT INTO tv_ideas (id, author, url, title, text, ticker, direction, published_at, "
+                           "scraped_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                           (idea, author, f"https://www.tradingview.com/chart/{idea}/", title, text, ticker, direction,
+                            published, published))
+            db.commit()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_labelled_ideas_naming_a_ticker_are_calls(self):
+        from trade_ideas.edge import scorecard
+
+        calls = scorecard.collect_calls(self.path)
+        tv = calls[calls["source"] == "tradingview"].sort_values("ticker")
+        self.assertEqual(tv["ticker"].tolist(), ["NVDA", "TSLA"])
+        self.assertEqual(tv["direction"].tolist(), [1, -1])
+        self.assertEqual(set(tv["call_date"]), {"2026-12-18"})
+        self.assertTrue(scorecard.collect_calls(self.path, since="2026-12-19").empty)
+
+    def test_four_sources_in_confluence_and_the_alert(self):
+        import pandas as pd
+
+        from trade_ideas.combined import alerts
+        from trade_ideas.edge import scorecard
+
+        def call(source, author, direction=1, ticker="MU"):
+            return {"source": source, "author": author, "author_key": author, "ticker": ticker,
+                    "direction": direction, "call_date": "2026-12-18", "market": ticker}
+
+        window = pd.DataFrame([call("x", "a"), call("stocktwits", "b"), call("youtube", "c"),
+                               call("tradingview", "d"), call("x", "e", 1, "AMD"), call("stocktwits", "f", 1, "AMD"),
+                               call("tradingview", "g", 1, "AMD"), call("youtube", "h", -1, "AMD"),
+                               call("youtube", "k", -1, "AMD")])
+        frame = scorecard.ticker_dossier(window, pd.DataFrame(), days=3)
+        mu = frame[frame["ticker"] == "MU"].iloc[0]
+        self.assertEqual((mu.sources_agree, mu.sources_against, mu.tv_net), (4, 0, 1))
+        self.assertIn("All 4 sources agree", mu["flags"])
+        amd = frame[frame["ticker"] == "AMD"].iloc[0]
+        self.assertEqual((amd.sources_agree, amd.sources_against), (3, 1))
+        self.assertNotIn("sources agree", amd["flags"])
+        sent = []
+        messages = alerts.send_confluence(self.path, channels={"t": lambda title, body: sent.append(title) or True},
+                                          dossier=lambda path, *, days, as_of: frame)
+        self.assertEqual(sent, ["All 4 sources agree: MU bullish"])
+        self.assertIn("TradingView +1", messages[0])
+
+    def test_feed_summary_reads_tradingview_ideas(self):
+        from datetime import datetime, timezone
+
+        from trade_ideas.combined import feed_digest
+
+        cfg = {"window_hours": 48, "max_window_hours": 72, "min_posts": 1, "max_posts": 50}
+        gathered = feed_digest.gather(self.path, now=datetime(2026, 12, 19, 12, tzinfo=timezone.utc), cfg=cfg)
+        tv = {p["by"]: p for p in gathered["posts"] if p["src"] == "TradingView"}
+        self.assertEqual(gathered["tv_posts"], 4)
+        self.assertEqual((tv["@pro"]["src"], tv["@bear"]["tag"]), ("TradingView", "bearish"))
+        self.assertIn("NVDA", [t for p in gathered["posts"] for t in p["tickers"]])
+
+    def test_old_summary_table_gains_the_tradingview_count(self):
+        from contextlib import closing
+
+        from trade_ideas.combined import feed_digest
+        from trade_ideas.core import medallion
+
+        with closing(medallion.connect(self.path)) as db:
+            db.execute("CREATE TABLE feed_digests (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, "
+                       "checked_at TEXT NOT NULL, status TEXT NOT NULL, trigger TEXT NOT NULL, model TEXT, "
+                       "window_start TEXT, window_end TEXT, x_posts INTEGER, st_posts INTEGER, inputs_hash TEXT, "
+                       "digest TEXT, error TEXT)")
+            db.commit()
+            feed_digest.ensure_schema(db)
+            self.assertIn("tv_posts", {row[1] for row in db.execute("PRAGMA table_info(feed_digests)")})
+        self.assertIsNone(feed_digest.latest(self.path))
+
+
 if __name__ == "__main__":
     unittest.main()

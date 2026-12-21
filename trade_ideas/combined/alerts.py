@@ -11,8 +11,9 @@ An idea alerts once (keyed by source and post id) when all of these hold:
 * it has no serious safety flag (penny stock, thin volume, earnings soon, stale, hype);
 * the price is still at or before the entry ("At entry" or "Waiting").
 
-Confluence alerts: a market where X, Stocktwits and YouTube all lean the same way over the last
-`confluence_days` (the Confluence page's "All 3 sources agree"). Each repeats only if the direction flips
+Confluence alerts: a market where 3 or more of X, Stocktwits, YouTube and TradingView lean the same way, and none
+leans the other, over the last `confluence_days` (the Confluence page's "All N sources agree"). Each repeats only if
+the direction flips
 or `confluence_days` have passed.
 
 Trade alerts: one of your journal trades reached its entry, hit its stop or target, has earnings coming while you
@@ -284,22 +285,36 @@ def send(path: Path, *, ev: evidence.Evidence | None = None,
     return messages
 
 
+def _nets(row: Any) -> dict[str, int]:
+    """Each source's net vote on the row (TradingView is 0 on rows made before it was a source)."""
+    return {"X": int(row.x_net), "Stocktwits": int(row.st_net), "YouTube": int(row.yt_net),
+            "TradingView": int(getattr(row, "tv_net", 0) or 0)}
+
+
+def _agreeing(row: Any) -> int:
+    """Sources on the consensus side (the dossier's count), or 0 when any source leans the other way."""
+    return 0 if int(getattr(row, "sources_against", 0) or 0) else int(row.sources_agree)
+
+
 def confluence_message(row: Any) -> str:
-    return (f"{row.ticker} {row.consensus.lower()}: all 3 sources agree (X {row.x_net:+d}, Stocktwits "
-            f"{row.st_net:+d}, YouTube {row.yt_net:+d}; {row.authors} authors)")
+    voted = ", ".join(f"{name} {net:+d}" for name, net in _nets(row).items() if net or name != "TradingView")
+    return (f"{row.ticker} {row.consensus.lower()}: all {_agreeing(row)} sources agree ({voted}; "
+            f"{row.authors} authors)")
 
 
 def send_confluence(path: Path, *, channels: dict[str, Callable[[str, str], bool]] | None = None,
                     now: datetime | None = None,
                     dossier: Callable[..., pd.DataFrame] = scorecard.load_dossier) -> list[str]:
-    """Alert on markets where X, Stocktwits and YouTube all lean the same way, once per direction and window."""
+    """Alert on markets where 3 or more of X, Stocktwits, YouTube and TradingView lean the same way and none leans
+    the other, once per direction and window."""
     cfg = settings.alerts()
     if not (cfg["enabled"] and cfg["confluence"]):
         return []
     days = max(int(cfg["confluence_days"]), 1)
     moment = now or datetime.now(timezone.utc)
     frame = dossier(path, days=days, as_of=moment.astimezone(medallion.market_tz()).date())
-    agreed = frame[frame["sources_agree"] == 3] if not frame.empty else frame
+    # 3 or more of X, Stocktwits, YouTube and TradingView on the consensus side, and none against.
+    agreed = frame[[_agreeing(r) >= 3 for r in frame.itertuples(index=False)]] if not frame.empty else frame
     since = (moment - timedelta(days=days)).isoformat(timespec="seconds")
     fresh = []
     with closing(medallion.connect(path)) as db:
@@ -315,7 +330,9 @@ def send_confluence(path: Path, *, channels: dict[str, Callable[[str, str], bool
     if channels is None:
         channels = delivery_channels()
     messages = [confluence_message(row) for row in fresh]
-    title = "All 3 sources agree: " + ", ".join(f"{r.ticker} {r.consensus.lower()}" for r in fresh)
+    counts = {_agreeing(r) for r in fresh}
+    lead = f"All {counts.pop()} sources agree: " if len(counts) == 1 else "3 or more sources agree: "
+    title = lead + ", ".join(f"{r.ticker} {r.consensus.lower()}" for r in fresh)
     delivered = [name for name, deliver in channels.items() if _deliver(deliver, title[:120], "\n".join(messages))]
     if not delivered:
         return []  # nothing went out: the next run tries again

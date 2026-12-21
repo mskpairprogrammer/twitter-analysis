@@ -693,7 +693,7 @@ def run_digest(path: Path, *, now: datetime | None = None, make: Callable[..., d
     if made.get("reused"):
         return "no new posts since the last summary (no Gemini call)"
     groups = (made.get("digest") or {}).get("groups", [])
-    posts = int(made.get("x_posts") or 0) + int(made.get("st_posts") or 0)
+    posts = int(made.get("x_posts") or 0) + int(made.get("st_posts") or 0) + int(made.get("tv_posts") or 0)
     return (f"{posts} posts, {len(groups)} groups: " + ", ".join("/".join(g["tickers"]) for g in groups))[:300]
 
 

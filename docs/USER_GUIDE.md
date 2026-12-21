@@ -404,8 +404,9 @@ Click **🔄 Refresh price history** first if it says prices are missing.
 
 Tickers where several independent authors agree. Pick a **Window** (1, 3 or 7 days). Each author gets one vote per
 ticker. Columns: unique authors, bullish and bearish, net votes per source, **Follow net** (votes from Follow
-authors only), **sources agree** (how many of X, Stocktwits and YouTube lean the same way) and **velocity**
-(calls a day against the usual rate). **Flags** mark *All 3 sources agree* (also sent as an alert), *Sources
+authors only), **sources agree** (how many of X, Stocktwits, YouTube and TradingView lean the same way) and **velocity**
+(calls a day against the usual rate). **Flags** mark *All 3 (or 4) sources agree* (3 or more agree and none leans the other way; also sent as an
+alert), *Sources
 split*, *Smart vs crowd divergence*, *Unanimous* and *Mention spikes*. Tick **Only tickers with flags** to cut the
 list.
 
@@ -481,7 +482,9 @@ saved tokens.
 **TradingView ideas (Chrome)**: reads the ideas of the TradingView authors you follow into **Feed › TradingView**.
 **Sign in to TradingView** opens Chrome in its own window on the reader's profile; sign in there once. **Check
 sign-in**, **Read new ideas now** and **Disconnect** (tick the box first) are here too. The pipeline's TradingView
-step is skipped until you sign in. Settings: `[tradingview]`.
+step is skipped until you sign in. Once read, ideas the author labelled Long or Short and that name a ticker
+count as calls like X and Stocktwits posts: in the Author scorecard (Source › TradingView), Signal lab, Confluence
+and its alert, and the Market brief's feed summary. Settings: `[tradingview]`.
 
 **TradingView buttons (MCP)**: **Sign in to TradingView** opens a browser tab where you approve the app with your TradingView
 account (no password or key is stored; the sign-in is saved encrypted and renews by itself). The switch **Show the
@@ -631,7 +634,9 @@ false` under `[alerts]`.
 
 - **Strong setup**: ranked 10 or better, a full plan, a Follow author, no safety flags, and price still at or
   before the entry. Open Setups and check it before acting.
-- **All 3 sources agree: …**: X, Stocktwits and YouTube all lean the same way on a market over the last 3 days.
+- **All 3 (or 4) sources agree: …**: 3 or more of X, Stocktwits, YouTube and TradingView lean the same way on a
+  market over the last 3 days, and none leans the other way. TradingView counts the Long / Short labels on ideas
+  from the authors you follow.
   Repeats only if it flips or after 3 days.
 
 **Trade alerts** (subject **Your trades: …**, after each pipeline run): one of your journal trades reached its

@@ -86,7 +86,8 @@ def _cluster(frame: pd.DataFrame, days: int) -> pd.DataFrame:
 def collect_calls(
     path: Path, since: str | None = None, until: str | None = None, cluster_days: int = 0, *, youtube: bool = False
 ) -> pd.DataFrame:
-    """Directional single-ticker calls from X tips and Stocktwits messages, de-duplicated per day.
+    """Directional single-ticker calls from X tips, Stocktwits messages and TradingView ideas (the authors' own
+    Long / Short label), de-duplicated per day.
 
     With `youtube`, also each summarized video's bullish or bearish view per instrument (author = the
     person who gave it when the summary names them, else the channel; see `_youtube_calls`). `market` is the shared symbol for comparing sources (SPY, SPX and ES_F are all SPX).
@@ -131,6 +132,7 @@ def collect_calls(
             if symbol:
                 rows.append(("stocktwits", username, symbol, 1 if sentiment.lower() == "bullish" else -1, day,
                              url, str(message_id), created_at, fetched_at, basis.classify(body)))
+        rows += _tradingview_calls(db, since, until)
         if youtube:
             rows += [(*row, "video") for row in _youtube_calls(db, since, until)]
     frame = pd.DataFrame(rows, columns=[*CALL_COLUMNS, "captured_at", "basis"])
@@ -141,6 +143,26 @@ def collect_calls(
     frame = frame[frame["author_key"] != ""]
     frame = frame.drop_duplicates(["source", "author_key", "ticker", "direction", "call_date"]).reset_index(drop=True)
     return _cluster(frame, cluster_days)
+
+
+def _tradingview_calls(db, since: str | None, until: str | None) -> list[tuple]:
+    """Ideas from the TradingView authors you follow that carry the author's own Long or Short label and name a
+    ticker, dated by their publish day in market time (the read time when TradingView showed none)."""
+    from trade_ideas.tradingview import tv_scraper  # its table, read only
+
+    tv_scraper.ensure_schema(db)
+    rows = []
+    for idea_id, author, ticker, direction, url, published_at, scraped_at, title, text in db.execute(
+        "SELECT id, author, ticker, direction, url, published_at, scraped_at, title, text FROM tv_ideas "
+        "WHERE direction IN ('long', 'short') AND ticker IS NOT NULL AND author IS NOT NULL"
+    ):
+        day = medallion.market_date(published_at, scraped_at)
+        symbol = setups.normalize_symbol(ticker)
+        if not symbol or not day or (since and day < since) or (until and day > until):
+            continue
+        rows.append(("tradingview", author, symbol, 1 if direction == "long" else -1, day, url, str(idea_id),
+                     published_at, scraped_at, basis.classify(f"{title or ''} {text or ''}")))
+    return rows
 
 
 def _youtube_calls(db, since: str | None, until: str | None) -> list[tuple]:
@@ -987,7 +1009,7 @@ def signal_scorecard(outcomes: pd.DataFrame, horizons: tuple[int, ...] = SCORECA
 # ------------------------------------------------------------------ confluence
 
 
-SOURCE_LABELS = ("X", "Stocktwits", "YouTube")  # in the order of the x_net, st_net, yt_net columns
+SOURCE_LABELS = ("X", "Stocktwits", "YouTube", "TradingView")  # in the order of the x/st/yt/tv_net columns
 
 
 def ticker_dossier(
@@ -1003,9 +1025,10 @@ def ticker_dossier(
     """Group recent calls by market: unique authors, agreement, velocity, smart-vs-crowd divergence.
 
     SPY, SPX and ES_F calls and YouTube's S&P 500 views are one row ("S&P 500"); `sources_agree` counts
-    the sources (X, Stocktwits, YouTube) whose net vote is on the consensus side."""
-    cols = ["ticker", "calls", "authors", "bull_authors", "bear_authors", "consensus", "sources_agree", "x_net",
-            "st_net", "yt_net", "follow_net", "velocity", "flags"]
+    the sources (X, Stocktwits, YouTube, TradingView) whose net vote is on the consensus side, `sources_against`
+    those leaning the other way. "All N sources agree" needs 3 or more agreeing and none against."""
+    cols = ["ticker", "calls", "authors", "bull_authors", "bear_authors", "consensus", "sources_agree",
+            "sources_against", "x_net", "st_net", "yt_net", "tv_net", "follow_net", "velocity", "flags"]
     if window.empty:
         return pd.DataFrame(columns=cols)
     spike = float(settings.edge()["velocity_spike"] if spike is None else spike)
@@ -1031,6 +1054,7 @@ def ticker_dossier(
         x_net = int((votes[votes["source"] == "x"]["direction"]).sum())
         st_net = int((votes[votes["source"] == "stocktwits"]["direction"]).sum())
         yt_net = int((votes[votes["source"] == "youtube"]["direction"]).sum())
+        tv_net = int((votes[votes["source"] == "tradingview"]["direction"]).sum())
         follow_net = sum(
             int(d) for s, k, d in zip(votes["source"], votes["author_key"], votes["direction"])
             if verdicts.get((s, k)) == "Follow"
@@ -1052,11 +1076,12 @@ def ticker_dossier(
             flags.append("Unanimous bearish")
         consensus = "Bullish" if len(bull) > len(bear) else "Bearish" if len(bear) > len(bull) else "Mixed"
         side = 1 if consensus == "Bullish" else -1 if consensus == "Bearish" else 0
-        nets = (x_net, st_net, yt_net)
+        nets = (x_net, st_net, yt_net, tv_net)
         sources_agree = sum(1 for net in nets if side and net * side > 0)
-        if sources_agree == 3:
-            flags.insert(0, "All 3 sources agree")
-        elif sources_agree == 2 and not any(net * side < 0 for net in nets):
+        sources_against = sum(1 for net in nets if side and net * side < 0)
+        if sources_agree >= 3 and not sources_against:
+            flags.insert(0, f"All {sources_agree} sources agree")
+        elif sources_agree == 2 and not sources_against:
             flags.insert(0, "2 sources agree")
         # A split: one source clearly bullish while another is clearly bearish (net votes of 2 or more each).
         named = dict(zip(SOURCE_LABELS, nets))
@@ -1068,7 +1093,8 @@ def ticker_dossier(
             {
                 "ticker": markets.label(market), "calls": len(group), "authors": len(votes),
                 "bull_authors": len(bull), "bear_authors": len(bear), "consensus": consensus,
-                "sources_agree": sources_agree, "x_net": x_net, "st_net": st_net, "yt_net": yt_net,
+                "sources_agree": sources_agree, "sources_against": sources_against, "x_net": x_net,
+                "st_net": st_net, "yt_net": yt_net, "tv_net": tv_net,
                 "follow_net": follow_net, "velocity": round(velocity, 1), "flags": "; ".join(flags),
             }
         )
