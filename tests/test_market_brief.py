@@ -215,6 +215,41 @@ class BriefTests(unittest.TestCase):
             self.assertTrue(any("Stocktwits unavailable" in w.value for w in at.warning))
             self.assertTrue(any("No reasons for this brief" in c.value for c in at.caption))
 
+    def test_a_new_brief_shows_without_leaving_the_page(self):
+        page = str(ROOT / "trade_ideas" / "pages" / "combined" / "brief_page.py")
+        old = {"notes": ["Stocktwits unavailable (sign-in expired)"], "trending": [], "mentions": [], "candidates": []}
+        with patch.dict(os.environ, {"DB_PATH": str(self.path)}):
+            market_brief.make(self.path, gather_fn=lambda _p: old, ask=lambda m, s: brief("MU"),
+                              now=NOW - timedelta(hours=4), trigger="auto")
+            at = AppTest.from_file(page, default_timeout=30).run()
+            self.assertTrue(any("Stocktwits unavailable" in w.value for w in at.warning))
+            first = at.selectbox(key="brief_pick").value
+            # 🔄 Refresh now's job writes a new brief in the background; the page reruns when it ends.
+            market_brief.make(self.path, gather_fn=lambda _p: {**old, "notes": []}, ask=lambda m, s: brief("MU"),
+                              now=NOW)
+            at.run()
+            self.assertEqual(len(at.exception), 0, at.exception)
+            self.assertNotEqual(at.selectbox(key="brief_pick").value, first)
+            self.assertFalse(any("Stocktwits unavailable" in w.value for w in at.warning))
+
+    def test_a_past_brief_picked_on_purpose_stays_until_refresh_now(self):
+        from trade_ideas.pages.combined import brief_page
+
+        state = {}
+        brief_page.follow_newest(1, state)
+        self.assertEqual(state["brief_pick"], 1)
+        brief_page.follow_newest(2, state)          # on the newest: follows the new one
+        self.assertEqual(state["brief_pick"], 2)
+        state["brief_pick"] = 1                     # picked an older one
+        brief_page.follow_newest(3, state)          # a scheduled brief arrives: the pick stays
+        self.assertEqual(state["brief_pick"], 1)
+        state[brief_page.FOLLOW] = True             # 🔄 Refresh now pressed
+        brief_page.follow_newest(3, state)          # nothing new yet: keep waiting for it
+        self.assertEqual(state["brief_pick"], 1)
+        brief_page.follow_newest(4, state)          # its brief arrives: shown
+        self.assertEqual(state["brief_pick"], 4)
+        self.assertNotIn(brief_page.FOLLOW, state)
+
     def test_themes_group_names_that_move_together_using_only_past_closes(self):
         import numpy as np
 

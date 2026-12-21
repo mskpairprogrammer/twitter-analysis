@@ -315,13 +315,21 @@ def build(path, ideas: pd.DataFrame, *, exposure: dict | None = None, fractals: 
     exposure = exposure if exposure is not None else exposure_summary(path)
     open_risk = float(exposure["risk_dollars"]) if exposure else 0.0  # new sizes fit under the portfolio cap
     shorts = _short_checks(frame, bars, open_risk)
-    sizes = []
+    sizes, size_stops, size_sources = [], [], []
     for row, short in zip(frame.itertuples(index=False), shorts):
         plan = setups.evaluate(row.direction, row.entry, row.target, row.stop, None)
         stop, label = _sizing_stop(plan.stop_px, short)
-        sizes.append(risk.position_size(plan.side, plan.entry_px, stop, row.atr_pct, open_risk=open_risk,
-                                        stop_label=label).shares if plan.side and plan.entry_px else None)
+        size = (risk.position_size(plan.side, plan.entry_px, stop, row.atr_pct, open_risk=open_risk, stop_label=label)
+                if plan.side and plan.entry_px else None)
+        # No stop and no ATR sizes nothing: blank, not 0 shares (0 means the portfolio risk cap is used up).
+        unsized = size is None or size.stop_source == "none"
+        sizes.append(None if unsized else size.shares)
+        size_stops.append(None if unsized else size.stop_used)
+        size_sources.append(None if unsized else ("suggested" if size.stop_source == "post" and label == "suggested"
+                                                  else size.stop_source))
     frame["shares"] = sizes
+    frame["size_stop"] = size_stops       # the stop the size risks to: the post's, a suggested one, or an ATR stop
+    frame["size_stop_source"] = size_sources
     frame["short_risk"] = [c.note if c is not None and c.warn else "" for c in shorts]
     past = _odds_history(str(path), _common.bars_version(path))
     chances = [odds.estimate(past, setups.evaluate(r.direction, r.entry, r.target, r.stop, None).side,

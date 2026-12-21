@@ -236,9 +236,9 @@ From top to bottom:
 
 | Section | What it is |
 |---|---|
-| **🔄 Refresh now** (top right) | Writes a new brief now (a few minutes; Stocktwits limits how fast it can be read). Usually not needed: the app and the pipeline write it when due |
+| **🔄 Refresh now** (top right) | Writes a new brief now (a few minutes; Stocktwits limits how fast it can be read) and shows it as soon as it is written. Usually not needed: the app and the pipeline write it when due |
 | **Brief** picker | Earlier briefs, newest first |
-| **🎯 Today's plan** | The top 3 setups from Setups: take before careful, then the ones at their entry, then rank. Each shows entry, stop, share count and its verdict. **Open Setups to decide** goes there |
+| **🎯 Today's plan** | The top 3 setups from Setups: take before careful, then the ones at their entry, then rank. Each shows entry, stop, share count and its verdict with the warnings behind it. When the post gives no stop, the share count is risked to a 1.5× ATR stop and the card names that level. **Open Setups to decide** goes there |
 | **Market state** | Calm, Choppy or Stressed from SPY's trend, the VIX and the 10-year yield, and any muted side. **How your calls did in each market state** shows the numbers behind muting |
 | **📜 Market look-alikes** | Earlier stretches when SPY's last 20 sessions had the same shape, and what SPY did 5, 10 and 20 sessions later. **📚 Load all SPY history** downloads decades of history so the search can reach further back |
 | **Backdrop and idea cards** | Gemini's summary of the market, then one card per idea: stance (🟢 long, 🔴 short, 📅 event, ⛔ avoid, 👀 watch), confidence dots, signal, caution and plan, with the numbers behind it in small print |

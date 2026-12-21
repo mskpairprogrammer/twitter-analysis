@@ -120,10 +120,15 @@ def frame(rows: pd.DataFrame, *, min_rr: float = 2.0) -> list[Verdict]:
 
 
 def top(rows: pd.DataFrame, verdicts: list[Verdict], n: int = 3) -> pd.DataFrame:
-    """The day's best `n` setups: verdict take before careful (never pass), then state (at entry first), then rank."""
+    """The day's best `n` setups: verdict take before careful (never pass), then state (at entry first), then rank.
+
+    ``verdict`` is the one-line text (as on Setups) and ``reasons`` the warnings behind it, both plain text;
+    ``_verdict`` keeps the Verdict itself."""
     if rows.empty:
-        return rows.assign(verdict=[])
-    out = rows.assign(verdict=verdicts, _call=[ORDER[v.call] for v in verdicts],
+        return rows.assign(verdict=[], reasons=[], _verdict=[])
+    out = rows.assign(verdict=[v.line for v in verdicts],
+                      reasons=[" · ".join(text.rstrip(".") for _name, text in v.reasons) for v in verdicts],
+                      _verdict=verdicts, _call=[ORDER[v.call] for v in verdicts],
                       _state=[ACTIONABLE.index(s) if s in ACTIONABLE else 99 for s in rows["state"]])
     out = out[out["_call"] < ORDER[PASS]]
     sort = ["_call", "_state"] + (["rank"] if "rank" in out.columns else [])

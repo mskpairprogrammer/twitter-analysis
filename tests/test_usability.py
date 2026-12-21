@@ -334,6 +334,29 @@ class PlanAndVerdictPageTests(unittest.TestCase):
         self.assertTrue(sizes[0].startswith("Entry **100.00** · Stop **95.00**"), sizes)
         self.assertIn("shares**", sizes[0])
         self.assertFalse(any("BEE" in c for c in cards))  # a pass never makes the plan
+        self.assertIn("**✅ Take: Waiting, R:R 2.00, no warnings**", [m.value for m in at.markdown])
+        self.assertTrue(any("Careful: low reward:risk" in m.value for m in at.markdown))
+        shown = " ".join([m.value for m in at.markdown] + [c.value for c in at.caption])
+        self.assertNotIn("Verdict(", shown)
+        self.assertTrue(any("under your 1.5 minimum" in c.value for c in at.caption))  # the reason, in plain words
+
+    def test_a_card_with_no_stop_names_the_atr_stop_its_size_uses(self):
+        import sqlite3
+
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE combined_ranking_items SET stop = '' WHERE ticker = 'CAT'")
+        at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60).run()
+        self.assertEqual(len(at.exception), 0, at.exception)
+        cat = next(m.value for m in at.markdown if m.value.startswith("Entry **20.00**"))
+        self.assertIn("Stop **—**", cat)
+        self.assertRegex(cat, r"Size \*\*[\d,]+ shares\*\* \(risked to a 1.5× ATR stop at [\d.]+; the post gives none\)")
+
+    def test_no_stop_and_no_atr_is_unsized_not_zero_shares(self):
+        from trade_ideas.pages.combined import brief_page
+
+        self.assertTrue(brief_page.size_text(None, None, None).startswith("Size: needs an entry and a stop"))
+        self.assertEqual(brief_page.size_text(6, 95.0, "post"), "Size **6 shares**")
+        self.assertIn("the suggested stop at 110.00", brief_page.size_text(6, 110.0, "suggested"))
 
     def test_empty_plan_points_to_refresh_all(self):
         os.environ["DB_PATH"] = str(Path(self.dir.name) / "empty.db")
