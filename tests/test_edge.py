@@ -1017,3 +1017,27 @@ class FlowJournalOutcomeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AuthorCallsTests(unittest.TestCase):
+    def test_an_authors_calls_add_up_to_their_scorecard_row(self):
+        from trade_ideas.pages.edge import authors_page
+
+        outcomes = pd.DataFrame({
+            "source": ["x", "x", "x", "x"], "author": ["@Pro"] * 3 + ["@Other"],
+            "author_key": ["pro", "pro", "pro", "other"], "ticker": ["NVDA", "TSLA", "AMD", "NVDA"],
+            "direction": [1, -1, 1, 1], "call_date": ["2026-12-01", "2026-12-02", "2026-12-18", "2026-12-01"],
+            "url": ["u1", "u2", "u3", "u4"], "entry_date": ["2026-12-01", "2026-12-03", "2026-12-18", "2026-12-01"],
+            "entry_mode": ["close", "open", "close", "close"],
+            "ret_10d": [6.0, 3.0, None, 1.0], "exc_10d": [5.0, 4.0, None, 0.5],  # signed by the side already
+        })
+        card = scorecard.author_scorecard(outcomes, 10, 1)
+        row = card[card["author_key"] == "pro"].iloc[0]
+        table = authors_page.calls_of(outcomes, "x", "pro", 10, "excess")
+        self.assertEqual(table["ticker"].tolist(), ["AMD", "TSLA", "NVDA"])  # newest first, only this author
+        self.assertEqual(table["result"].tolist(), ["⏳ not yet", "✅ won", "✅ won"])
+        self.assertEqual(table["side"].tolist(), ["long", "short", "long"])
+        self.assertEqual(int(table["return_pct"].notna().sum()), row["scored"])
+        self.assertAlmostEqual(table["return_pct"].mean(), row["avg_return_pct"])
+        self.assertEqual(table.loc[1, "stock_move_pct"], 3.0)  # the short's fall shows as a gain
+        self.assertEqual(authors_page.calls_of(outcomes, "x", "pro", 10, "raw")["return_pct"].tolist()[1:], [3.0, 6.0])

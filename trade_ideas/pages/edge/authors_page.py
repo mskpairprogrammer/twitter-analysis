@@ -233,6 +233,8 @@ def authors(path: Path) -> None:
             },
         )
 
+        author_calls(outcomes, view if not view.empty else card, int(horizon), basis_choice)
+
     with tab_plans:
         st.caption(
             f"Scores authors who post full trade setups (entry + target or stop). A plan must trigger within "
@@ -317,6 +319,53 @@ def authors(path: Path) -> None:
         edge_store.set_tier(path, row["source"], row["author_key"], tier)
         st.success(f"{row['author']} set to {edge_store.TIER_LABELS[tier]}.")
         st.rerun()
+
+
+def calls_of(outcomes: pd.DataFrame, source: str, author_key: str, horizon: int, basis: str) -> pd.DataFrame:
+    """One author's calls behind their scorecard row, newest first: the return the row averages (same holding
+    period and basis, already signed by the call's side), the raw stock move, and won / lost / not yet scored."""
+    column, _label = scorecard.pick_basis(outcomes, horizon, basis)
+    mine = outcomes[(outcomes["source"] == source) & (outcomes["author_key"] == author_key)]
+    returns = mine[column]
+    return pd.DataFrame({
+        "call_date": mine["call_date"],
+        "ticker": mine["ticker"],
+        "side": mine["direction"].map({1: "long", -1: "short", 1.0: "long", -1.0: "short"}),
+        "entry": mine["entry_date"].astype(str) + " " + mine["entry_mode"].astype(str),
+        "result": ["⏳ not yet" if pd.isna(r) else ("✅ won" if r > 0 else "❌ lost") for r in returns],
+        "return_pct": returns,
+        "stock_move_pct": mine[f"ret_{horizon}d"],  # already signed by the side
+        "url": mine["url"],
+    }).sort_values("call_date", ascending=False, kind="stable").reset_index(drop=True)
+
+
+def author_calls(outcomes: pd.DataFrame, authors: pd.DataFrame, horizon: int, basis: str) -> None:
+    """Pick an author from the table and list the calls behind their numbers."""
+    if authors.empty:
+        return
+    with st.expander("🔎 See an author's calls", expanded=False):
+        labels = [f"{r.author} ({r.source}) — {r.scored} scored"
+                  + (f", {r.avg_return_pct:+.1f}% avg" if pd.notna(r.avg_return_pct) else "")
+                  for r in authors.itertuples(index=False)]
+        pick = st.selectbox("Author", labels, key="authors_calls_pick")
+        row = authors.iloc[labels.index(pick)]
+        table = calls_of(outcomes, row["source"], row["author_key"], horizon, basis)
+        scored = table["return_pct"].notna()
+        st.caption(f"Every call the scorecard found for **{row['author']}**. The **{int(scored.sum())} scored** ones "
+                   f"are those whose {horizon}-day holding period has finished; their average is the "
+                   f"**{row['avg_return_pct']:+.2f}%** in the table. Entry is the close before the post, or the next "
+                   "open when it came in after the close. A short that fell counts as a gain.")
+        stock_help = "The stock's own move over the same days, signed by the call's side (positive = went the call's way)."
+        st.dataframe(table, hide_index=True, width="stretch", column_config={
+            "call_date": "posted",
+            "entry": st.column_config.TextColumn("entry", help="Day and price used: the close, or the next open."),
+            "return_pct": st.column_config.NumberColumn(
+                f"{horizon}d %" + (" vs SPY" if basis == "excess" else ""), format="%+.2f",
+                help="What the table averages: the call's return over the holding period"
+                     + (", minus SPY's over the same days." if basis == "excess" else ".")),
+            "stock_move_pct": st.column_config.NumberColumn(f"stock {horizon}d %", format="%+.2f", help=stock_help),
+            "url": st.column_config.LinkColumn("post", display_text="open"),
+        })
 
 
 def _youtube_speakers(path: Path) -> None:
