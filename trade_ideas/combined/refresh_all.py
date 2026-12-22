@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from trade_ideas.core import gemini_credits
 from trade_ideas.core import settings
 
 Log = Callable[[str], None]
@@ -206,6 +207,7 @@ def run(path: Path, log: Log, *, runners: dict[str, Callable[[Path, Log], str]] 
             rows.append({"name": name, "label": label, "status": "error",
                          "detail": str(error) or type(error).__name__})
         log(f"{label}: {rows[-1]['status']}" + (f" ({rows[-1]['detail']})" if rows[-1]["detail"] else ""))
+        gemini_credits.note(path, name, rows[-1]["status"], rows[-1]["detail"])
     return rows
 
 

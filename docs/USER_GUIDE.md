@@ -89,6 +89,13 @@ Three pages hold views as tabs: **Feed** (X · Stocktwits · TradingView), **Aut
 and **Journal** (Paper trades · Real trades). Only the open tab runs, so switching is quick. The open tab is kept
 in the address, so a bookmark opens the same tab. Old bookmarks to the pages these replaced still work.
 
+### Ticker links
+
+A ticker in any table (Combined ideas, the Feed, Setups, Confluence, Signal lab and the rest) opens its chart in
+TradingView, signed in as you in your browser. Crypto, futures, forex and indexes open TradingView's own symbol for
+them (BTC.X opens CRYPTO:BTCUSD, NQ_F opens CME_MINI:NQ1!). Text that isn't a ticker, such as a word the reviewer
+picked up, shows as it is and opens nothing. The app only builds the link; it never calls TradingView for it.
+
 ---
 
 ## 2. First-time setup
@@ -237,10 +244,11 @@ posts about it from the people you follow, and the most-engaged public posts.
 
 ### 🗞️ Market brief (home page)
 
-Four parts, top to bottom:
+Four parts, top to bottom, under a Gemini credits line:
 
 | Part | What it is |
 |---|---|
+| **💳 Gemini credit balance** (top) | A link to your Gemini prepaid balance on AI Studio (Google doesn't let apps read it). When Gemini starts refusing calls because the credits ran out, a red warning replaces it, saying since when and which step; it clears after the next Gemini step that works |
 | **🔄 Refresh now** and the **Brief** picker (top) | Writes a new brief now (a few minutes; Stocktwits limits how fast it can be read) and shows it as soon as it is written. Usually not needed: the app and the pipeline write it when due. The picker holds earlier briefs |
 | **📋 Today** | **⏸️ Pause new entries** shows first when your newest closed trades (paper and real) lost 3 times in a row within 30 days (`[pullback] loss_streak`). **💼 Your trades**: what needs you on your journal trades (entry reached, stop or target hit, earnings while you hold, a short into strength) and your money at risk against the cap, each with a 📈 TradingView chart link. **🎯 Today's plan**: the top 3 setups from Setups you haven't taken or passed: take before careful, then the ones at their entry, then rank. Each shows entry, stop, share count and its verdict. When the post gives no stop, the share count is risked to a 1.5× ATR stop and the card names that level. **📤 Send to TradingView** (only when the TradingView buttons are on): send the plan, and your open and watching trades if you tick it, to a TradingView watchlist, and set price alerts at their entries, stops and targets. See [TradingView buttons](#tradingview-buttons) |
 | **🌡️ Market** | Calm, Choppy or Stressed from SPY's trend, the VIX and the 10-year yield, any muted side, and Gemini's backdrop. **More on the market** folds away how your calls did in each state and the **📜 Look-alikes** (earlier stretches when SPY's last sessions had the same shape, and what followed; **📚 Load all SPY history** reaches back decades) |

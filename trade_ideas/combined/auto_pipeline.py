@@ -46,6 +46,7 @@ from trade_ideas.youtube import yt_taste
 from trade_ideas.combined import combined_rankings
 from trade_ideas.core import date_window
 from trade_ideas.core import earnings
+from trade_ideas.core import gemini_credits
 from trade_ideas.edge import edge_store
 from trade_ideas.edge import hold_risk
 from trade_ideas.core import extractors
@@ -790,6 +791,7 @@ def run_pipeline(
     def record(name: str, status: str, detail: str = "") -> None:
         steps[name] = {"status": status, "detail": detail}
         log(f"[{name}] {status}{': ' + detail if detail else ''}")
+        gemini_credits.note(path, name, status, detail)  # the Market brief warns when Gemini's credits ran out
 
     def attempt(name: str, action: Callable[[], str]) -> None:
         if name in skip:

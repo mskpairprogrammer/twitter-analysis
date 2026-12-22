@@ -707,9 +707,26 @@ def trades_section(path: Path) -> None:
         pass
 
 
+def gemini_credits_line(path: Path) -> None:
+    """A link to the Gemini balance (Google shows it only on AI Studio), and a warning once calls are refused."""
+    from trade_ideas.core import gemini_credits
+    from trade_ideas.tradingview import tv_connection
+
+    out = gemini_credits.out_of_credits(path)
+    if out:
+        st.error(f"💳 **Gemini credits ran out.** Google has refused Gemini calls since {tv_connection.when(out['at'])} "
+                 f"(the {out['step']} step), so the ranking, the brief and summaries can't be written. "
+                 f"[Add credits on AI Studio]({gemini_credits.BILLING_URL}); this clears after the next Gemini "
+                 "step that works.")
+    else:
+        st.caption(f"💳 [Gemini credit balance]({gemini_credits.BILLING_URL}) (shown on AI Studio; Google doesn't "
+                   "let apps read it)")
+
+
 def main() -> None:
     st.title("🗞️ Market brief")
     path = settings.database_path()
+    gemini_credits_line(path)
     head, slot = st.columns([4, 1], vertical_alignment="bottom")
     refresh_button(path, slot)
     if note := st.session_state.pop(FLASH, None):
