@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 
+from trade_ideas.ui import ticker_links
 from trade_ideas.combined import auto_pipeline
 from trade_ideas.core import schwab_client
 from trade_ideas.edge import flow_journal
@@ -265,7 +266,7 @@ class PageTests(unittest.TestCase):
             signed_in = {"configured": True, "signed_in": True, "days_left": 5.5}
             at = self.run_page(path, signed_in)
             self.assertTrue(any("5.5 days left" in e.label for e in at.expander))
-            self.assertEqual(at.dataframe[0].value.loc[0, "symbol"], "NVDA")
+            self.assertEqual(ticker_links.shown([at.dataframe[0].value.loc[0, "symbol"]]), ["NVDA"])
 
             counts = {"added": 2, "matched": 1, "closed": 1, "unchanged": 0, "unmatched_closes": 0}
             with patch.dict(os.environ, {"DB_PATH": str(path), **KEYS}), \

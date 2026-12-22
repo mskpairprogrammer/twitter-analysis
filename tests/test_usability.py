@@ -379,11 +379,13 @@ class PlanAndVerdictPageTests(unittest.TestCase):
         at.run()
         self.assertEqual(len(at.exception), 0, at.exception)
         table = at.dataframe[0].value
-        verdicts = dict(zip(table["ticker"], table["verdict"]))
+        from trade_ideas.ui.ticker_links import shown
+
+        verdicts = dict(zip(shown(table["ticker"]), table["verdict"]))
         self.assertTrue(verdicts["ANT"].startswith("✅ Take"), verdicts)
         self.assertTrue(verdicts["CAT"].startswith("⚠️ Careful: low reward:risk"), verdicts)
         self.assertTrue(verdicts["BEE"].startswith("⛔ Pass"), verdicts)
-        self.assertEqual(table["ticker"].tolist(), ["ANT", "CAT", "BEE"])  # take, careful, pass
+        self.assertEqual(shown(table["ticker"]), ["ANT", "CAT", "BEE"])  # take, careful, pass
         self.assertNotIn("catalysts", table.columns)  # folded until asked for
 
     def test_market_brief_opens_with_todays_top_setups(self):

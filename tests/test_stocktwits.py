@@ -19,6 +19,7 @@ import pandas as pd
 from mcp import MCPError
 from streamlit.testing.v1 import AppTest
 
+from trade_ideas.ui import ticker_links
 from trade_ideas.core import chat_store
 from trade_ideas.combined import combined_rankings
 from trade_ideas.pages.x import dashboard
@@ -1739,7 +1740,7 @@ class PageTests(unittest.TestCase):
                         "moves_with",
                     ],
                 )
-                self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["NEWX", "OLDST", "NEWST"])
+                self.assertEqual(ticker_links.shown(at.dataframe[0].value["ticker"]), ["NEWX", "OLDST", "NEWST"])
                 self.assertEqual(
                     at.dataframe[0].value["author"].tolist(),
                     ["https://x.com/bob", "https://stocktwits.com/carol", "https://stocktwits.com/dave"],
@@ -1749,13 +1750,13 @@ class PageTests(unittest.TestCase):
                 at.sidebar.radio[0].set_value("All time").run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 self.assertEqual((at.metric[0].value, at.metric[1].value), ("2", "2"))
-                self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["OLDX", "NEWX", "OLDST", "NEWST"])
+                self.assertEqual(ticker_links.shown(at.dataframe[0].value["ticker"]), ["OLDX", "NEWX", "OLDST", "NEWST"])
 
                 # Selecting a ticker in the sidebar multiselect narrows both metrics and the table.
                 at.sidebar.multiselect[0].select("NEWX").run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 self.assertEqual((at.metric[0].value, at.metric[1].value), ("1", "0"))
-                self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["NEWX"])
+                self.assertEqual(ticker_links.shown(at.dataframe[0].value["ticker"]), ["NEWX"])
                 self.assertTrue(any("Sentiment by ticker" in h.value for h in at.subheader))
 
     def test_combined_page_picks_the_ranking_for_the_viewed_period(self):
@@ -1789,14 +1790,14 @@ class PageTests(unittest.TestCase):
                 at.session_state["date_window_state"] = ("Custom", date(2026, 12, 8), date(2026, 12, 8))
                 at.run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
-                self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["DAY"])
+                self.assertEqual(ticker_links.shown(at.dataframe[0].value["ticker"]), ["DAY"])
                 self.assertTrue(any("newer ranking exists" in c.value for c in at.caption))
 
                 # No ranking for this period: the latest one is shown whole, with a note, not filtered to nothing.
                 at.session_state["date_window_state"] = ("Custom", date(2026, 12, 1), date(2026, 12, 1))
                 at.run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
-                self.assertEqual(at.dataframe[0].value["ticker"].tolist(), ["WEEK"])
+                self.assertEqual(ticker_links.shown(at.dataframe[0].value["ticker"]), ["WEEK"])
                 self.assertTrue(any("made for **2026-12-02 → 2026-12-08**" in i.value for i in at.info))
 
     def test_combined_page_chat_sends_question_renders_reply_and_clears(self):

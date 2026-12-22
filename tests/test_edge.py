@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
+from trade_ideas.ui import ticker_links
 from trade_ideas.combined import combined_rankings
 from trade_ideas.edge import edge_store
 from trade_ideas.edge import evidence
@@ -598,7 +599,7 @@ class EdgePageTests(unittest.TestCase):
                 at = AppTest.from_file(str(ROOT / "trade_ideas" / "pages" / "edge" / "setups_page.py"), default_timeout=30).run(timeout=30)
                 self.assertEqual(len(at.exception), 0, at.exception)
                 table = at.dataframe[0].value
-                self.assertEqual(table.loc[0, "ticker"], "NVDA")
+                self.assertEqual(ticker_links.shown([table.loc[0, "ticker"]]), ["NVDA"])
                 self.assertEqual(table.loc[0, "state"], "At entry")
                 self.assertEqual(table.loc[0, "rr"], 2.0)
                 next(b for b in at.button if b.key == "setups_take").click().run(timeout=30)

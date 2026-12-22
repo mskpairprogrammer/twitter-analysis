@@ -15,6 +15,7 @@ from trade_ideas.core import usage
 from trade_ideas.ui import bg_ui
 from trade_ideas.ui import page_assistant
 from trade_ideas.ui import refresh_ui
+from trade_ideas.ui import ticker_links
 
 SOURCES: dict[str, list[st.Page]] = {
     "Feeds": [
@@ -123,6 +124,7 @@ def render_switcher(current: st.Page):
 def main() -> None:
     st.set_page_config(page_title="Trading Tips", page_icon="📈", layout="wide")
     st.session_state["_app_shell"] = True
+    ticker_links.install()  # a ticker in any table opens its TradingView chart
     current = st.navigation([page for pages in SOURCES.values() for page in pages] + MOVED_PAGES, position="hidden")
     redirect_moved(current)
     slot = render_switcher(current)
