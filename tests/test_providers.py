@@ -255,6 +255,26 @@ class CompareTests(unittest.TestCase):
         self.assertAlmostEqual(score["sentiment_acc"], 0.5)
         self.assertAlmostEqual(score["level_acc"], 1.0)  # empty label vs empty prediction is a match
 
+    def test_markdown_table_has_scores_and_no_post_text(self):
+        labels = [label("1", "yes", "NVDA", "bullish"), label("2", "no")]
+        labels[0]["text"] = "secret feed text"
+        results = {
+            "fake:good": {"1": prediction(True, "NVDA", "bullish"), "2": prediction(False)},
+            "fake:broken": {"1": compare_models.Prediction(None, 2.0, "boom")},
+        }
+        text = compare_models.results_markdown(labels, results, posts=2, labeled=2, when="2026-12-22")
+        self.assertIn("2026-12-22", text)
+        self.assertIn("| fake:good | 2 | 100% | 100% | 100% | 100% | 100% | 100% | 0 | 1.0 |", text)
+        self.assertIn("| fake:broken | 0 | - | - | - | - | - | - | 1 | 2.0 |", text)
+        self.assertNotIn("secret feed text", text)
+        self.assertNotIn("No hand labels yet", text)
+
+    def test_markdown_table_says_when_nothing_is_labelled(self):
+        text = compare_models.results_markdown(
+            [label("1", "")], {"fake": {"1": prediction(True)}}, posts=1, labeled=0, when="2026-12-22"
+        )
+        self.assertIn("No hand labels yet", text)
+
     def test_failed_predictions_are_counted_and_not_scored(self):
         labels = [label("1", "yes", "A", "bullish")]
         predictions = {"1": compare_models.Prediction(None, 2.0, "boom")}

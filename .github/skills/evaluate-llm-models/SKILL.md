@@ -20,6 +20,7 @@ description: Sample stored posts, score candidate LLM providers/models on precis
    .\.venv\Scripts\python.exe -m trade_ideas.core.compare_models run --models gemini openai:gpt-4o-mini anthropic
    ```
    - Useful flags: `--limit N` (quick smoke test), `--workers N` (default `4`), `--labels PATH`, `--out PATH` (default `eval/predictions.csv`).
+   - `--markdown docs/model_comparison.md` also writes the score table as Markdown for the README. It holds model names and scores only, never post text, so it is safe to commit.
    - Models whose API key is missing from `.env` or whose SDK is not installed are skipped automatically.
 4. **Inspect results**: review precision, recall, F1, ticker/sentiment/level accuracy, failure count, `s/post`, pairwise agreement, and per-post diffs in `eval/predictions.csv`.
 5. **Promote the winner**: update `[llm] provider` and/or `[llm.models]` in `config.toml` (never hard-code model names in Python), then verify:
