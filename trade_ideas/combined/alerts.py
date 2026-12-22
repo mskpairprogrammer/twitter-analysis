@@ -19,6 +19,10 @@ or `confluence_days` have passed.
 Trade alerts: one of your journal trades reached its entry, hit its stop or target, has earnings coming while you
 hold it, or is a short running into strength (``journal_watch``). Each trade alerts once per kind.
 
+Wall bounce alerts: a watched stock (today's ideas, your most-screenshotted stocks, `[wall_bounce] symbols`) sold off
+into its session low, held it on drying-up volume and is lifting off it (``wall_bounce``), once a day per ticker,
+during `[wall_bounce] alert_from`-`alert_until` New York time.
+
 Delivery: a Windows toast on this PC (no data leaves it), plus optional email (SMTP settings in .env)
 and optional phone push via ntfy.sh (ALERT_NTFY_TOPIC in .env), which do send the alert text out.
 """
@@ -64,6 +68,14 @@ CREATE TABLE IF NOT EXISTS style_alerts (
     at        TEXT NOT NULL,
     PRIMARY KEY (ticker, direction, day)
 );
+CREATE TABLE IF NOT EXISTS wall_alerts (
+    ticker    TEXT NOT NULL,
+    day       TEXT NOT NULL,
+    message   TEXT NOT NULL,
+    channels  TEXT,
+    at        TEXT NOT NULL,
+    PRIMARY KEY (ticker, day)
+);
 CREATE TABLE IF NOT EXISTS trade_alerts (
     trade_id  INTEGER NOT NULL,
     kind      TEXT NOT NULL,
@@ -87,7 +99,8 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 def ensure_schema(database) -> None:
     if database.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
-                        "AND name IN ('idea_alerts','confluence_alerts','style_alerts','trade_alerts')").fetchone()[0] == 4:
+                        "AND name IN ('idea_alerts','confluence_alerts','style_alerts','trade_alerts','wall_alerts')"
+                        ).fetchone()[0] == 5:
         return
     database.executescript(_SCHEMA)
     database.commit()
@@ -394,6 +407,46 @@ def send_style(path: Path, *, channels: dict[str, Callable[[str, str], bool]] | 
                        "VALUES (?,?,?,?,?,?)",
                        [(r.symbol, str(r.direction or ""), day, m, ",".join(delivered), moment.isoformat(timespec="seconds"))
                         for r, m in zip(fresh, messages)])
+        db.commit()
+    return messages
+
+
+def send_wall(path: Path, *, channels: dict[str, Callable[[str, str], bool]] | None = None,
+              now: datetime | None = None, matches: Callable[[Path, datetime], list] | None = None) -> list[str]:
+    """Alert on watched stocks passing the wall bounce check on today's bars, once a day per ticker."""
+    from trade_ideas.edge import wall_bounce
+
+    cfg = wall_bounce.config()
+    if not (settings.alerts()["enabled"] and cfg["alert"]):
+        return []
+    moment = now or datetime.now(timezone.utc)
+    local = pd.Timestamp(moment).tz_convert(wall_bounce.NY)
+    if local.weekday() >= 5 or not (str(cfg["alert_from"]) <= local.strftime("%H:%M") <= str(cfg["alert_until"])):
+        return []  # outside the session window: nothing live to scan
+    if matches is None:
+        matches = lambda p, m: wall_bounce.live(p, now=pd.Timestamp(m), refresh=True)  # noqa: E731
+    found = matches(path, moment)
+    if not found:
+        return []
+    day = local.strftime("%Y-%m-%d")
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        done = {r[0] for r in db.execute("SELECT ticker FROM wall_alerts WHERE day = ?", (day,))}
+    fresh = [(s, c) for s, c in found if s not in done]
+    if not fresh:
+        return []
+    if channels is None:
+        channels = delivery_channels()
+    messages = [wall_bounce.message(s, c) for s, c in fresh]
+    title = "Wall bounce: " + ", ".join(s for s, _ in fresh)
+    delivered = [name for name, deliver in channels.items() if _deliver(deliver, title[:120], "\n".join(messages))]
+    if not delivered:
+        return []  # nothing went out: the next run tries again
+    with closing(medallion.connect(path)) as db:
+        ensure_schema(db)
+        db.executemany("INSERT OR IGNORE INTO wall_alerts (ticker, day, message, channels, at) VALUES (?,?,?,?,?)",
+                       [(s, day, m, ",".join(delivered), moment.isoformat(timespec="seconds"))
+                        for (s, _), m in zip(fresh, messages)])
         db.commit()
     return messages
 

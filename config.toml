@@ -484,6 +484,28 @@ hold_days = 15                  # the every-stock replay exits at the close afte
 loss_streak = 3                 # Market brief says "Pause new entries" after this many closed losses in a row
 streak_days = 30                # counting trades closed in this many days
 
+# Wall bounce (edge/wall_bounce.py): the long at a big resting bid you take in Bookmap, from 5-minute bars. A stock
+# sells off into its session low (snapped to a round number), holds it on drying-up volume, then lifts off it.
+# Bars can't see the bid or the delta, so a pass is a candidate to check in Bookmap. Shown on Setups and alerted.
+[wall_bounce]
+tol_pct = 0.25                  # a touch within this % of the price counts as a test of the wall
+min_tests = 1                   # tests of the wall (today, plus earlier sessions' lows at the same price)
+min_drop_atr = 0.5              # the sell-off from the session high into the wall, in daily ATRs
+fade_share = 0.6                # volume per bar in the low's hour under this share of the decline's busiest hour
+bounce_share = 0.15             # lifted: back this share of the sell-off above the wall, and above the low bar's high
+retest_pct = 0.75               # second chance: a higher low within this % above the wall, lifting again ...
+retest_bounce_share = 0.075     # ... by this share of the sell-off, and closing above the higher low's bar
+trigger_hours = 2               # the low (or the retest's higher low) must be in the last this many hours
+stop_atr = 0.1                  # stop this many daily ATRs (at least the tolerance) under the wall
+min_rr = 1.5                    # at least this reward:risk to the next volume node
+profile_sessions = 5            # volume nodes from this many sessions of 5-minute bars
+volume_cap = 10                 # cap each bar's volume at this many times its session median (Yahoo's odd block print)
+alert = true                    # alert (pop-up / email) when a watched stock passes, once a day per ticker
+alert_from = "09:45"            # New York time
+alert_until = "15:30"
+fresh_minutes = 45              # only alert on bars at most this old
+symbols = []                    # extra tickers to watch, beside today's ideas and your most-screenshotted stocks
+
 # Option trades in the shape of premium selling, for your core names and style matches (edge/option_ideas.py):
 # a short put for a bullish idea, a bear call spread for a bearish one. Ideas to check; the app never trades.
 [option_ideas]

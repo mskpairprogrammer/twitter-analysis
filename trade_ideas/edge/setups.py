@@ -140,7 +140,7 @@ def evaluate(
     dist = progress = None
     if bad_levels:
         state = "Bad levels"
-    elif not side or entry_px is None:
+    elif not side or not entry_px:  # an entry of 0 is a misread level, not a price
         state = "No entry"
     elif price is None:
         state = "No price"

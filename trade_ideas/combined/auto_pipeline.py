@@ -362,7 +362,15 @@ def run_prices(path: Path, first: str, last: str) -> str:
     tracked = set(idea_tracker.tracked_symbols(path))
     daily = market_data.refresh(path, sorted(symbols | tracked))
     # Intraday bars only matter for honest entries on recent ideas: the latest ranking's pool + journal.
-    intraday = market_data.refresh_intraday(path, sorted((tracked & symbols) | {"SPY"} | set(journal.get("ticker", []))))
+    # ... plus the stocks the wall bounce alert watches (today's ideas, your favorites, [wall_bounce] symbols).
+    from trade_ideas.edge import wall_bounce
+
+    try:
+        watched = set(wall_bounce.universe(path)) if wall_bounce.config()["alert"] else set()
+    except Exception:  # noqa: BLE001 - extra symbols only
+        watched = set()
+    intraday = market_data.refresh_intraday(
+        path, sorted((tracked & symbols) | {"SPY"} | set(journal.get("ticker", [])) | watched))
     calendar = earnings.refresh(path, days=hold_risk.earnings_window_days())
     past = backfill_earnings(path)
     from trade_ideas.core import catalysts  # lock-up expiries and S&P 500 changes for the Setups page
@@ -752,6 +760,12 @@ def run_alerts(path: Path) -> str:
         note += f", trade alerts failed ({type(error).__name__}: {error})"[:200]
     else:
         note += f", {len(trades)} trade alert{'s' if len(trades) != 1 else ''}: {trades[0]}" if trades else ""
+    try:
+        walls = alerts.send_wall(path)
+    except Exception as error:  # noqa: BLE001 - wall bounce alerts are extra: they must not fail the others
+        note += f", wall bounce alerts failed ({type(error).__name__}: {error})"[:200]
+    else:
+        note += f", {len(walls)} wall bounce alert{'s' if len(walls) != 1 else ''}: {walls[0]}" if walls else ""
     try:
         styled = alerts.send_style(path)
     except Exception as error:  # noqa: BLE001 - style alerts are extra: they must not fail the others

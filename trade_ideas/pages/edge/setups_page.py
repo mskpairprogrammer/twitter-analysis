@@ -30,6 +30,7 @@ from trade_ideas.edge import setups
 from trade_ideas.edge import style_model
 from trade_ideas.edge import verdict
 from trade_ideas.edge import vol
+from trade_ideas.edge import wall_bounce
 from trade_ideas.pages.edge import _common
 
 CFG = settings.edge()
@@ -135,6 +136,12 @@ def main() -> None:
         "Only pullback check passes", value=False, key="setups_only_pullback",
         help="Ideas whose stock passes all four steps of the pullback check (see the pullback check column).",
     )
+    only_wall = right.checkbox(
+        "Only wall bounces", value=False, key="setups_only_wall",
+        help="Stocks that sold off into today's low, held it on drying-up volume and are lifting off it: your "
+             "Bookmap long at a resting bid, from 5-minute bars (see the wall bounce column). Check the bid and the "
+             "delta in Bookmap before taking one.",
+    )
     hide_decided = left.checkbox(
         "Hide setups I already took or passed", value=True, key="setups_hide_decided",
         help=f"Setups you decided on in the last {int(CFG.get('decided_days', 3))} days ([edge] decided_days). "
@@ -164,6 +171,8 @@ def main() -> None:
         view = view[view["style"].fillna(-1) >= min_style]
     if only_pullback:
         view = view[[c.verdict == "pass" for c in view["_pullback"]]]
+    if only_wall:
+        view = view[[c.verdict == "pass" for c in view["_wall"]]]
     view = view.assign(_call=[verdict.ORDER[v.call] for v in view["_verdict"]],
                        _state=view["state"].map(lambda v: setups.STATE_ORDER.get(v, 99)))
     view = view.sort_values(["_call", "_state"], kind="stable").drop(columns=["_call", "_state"])
@@ -172,7 +181,7 @@ def main() -> None:
                           for c in (verdict.TAKE, verdict.CAREFUL, verdict.PASS)))
 
     warnings = ["safety_flags", "short_risk", "catalysts", "moves_with"] if each_warning else []
-    shown = view[table_columns(all_columns, warnings, decided=not hide_decided)]
+    shown = view[table_columns(all_columns, warnings, decided=not hide_decided, wall=only_wall)]
     st.caption(f"Showing {len(shown)} of {len(frame)}."
                + (f" {decided_count} you already took or passed are hidden." if hide_decided and decided_count else ""))
     st.dataframe(
@@ -220,6 +229,13 @@ def main() -> None:
                      "0.705-0.886 retracement and below the value the move built, sellers failing twice at the low, "
                      "and at least 1.5R to the swing high. Pass, partial (trending and in the pocket) or fail. Signal "
                      "lab tests how past calls that passed did."),
+            "wall_bounce": st.column_config.TextColumn(
+                "wall bounce", width="large",
+                help="Your favorite long, from today's 5-minute bars: a sell-off into the session low (snapped to a "
+                     "round number), the low holding, volume drying up on the last leg, and price lifting back off "
+                     "it, with a stop under the wall and at least 1.5R to the next volume node. ✅ Pass, 🟡 Watch "
+                     "(holding after a sell-off: open it in Bookmap) or ❌ Fail. Bars can't see the resting bid or the "
+                     "delta: confirm both in Bookmap. A long setup whatever the idea's direction ([wall_bounce])."),
             "price": st.column_config.NumberColumn(format="$%.2f"),
             "rr": st.column_config.NumberColumn("R:R", format="%.2f"),
             "target_first": st.column_config.NumberColumn(
@@ -441,6 +457,8 @@ def build(path, ideas: pd.DataFrame, *, exposure: dict | None = None, fractals: 
     frame["your_levels"] = _level_column(path, frame, bars)
     frame["_pullback"] = pullback_checks(frame, bars)
     frame["pullback"] = [c.text for c in frame["_pullback"]]
+    frame["_wall"] = wall_checks(path, frame, bars)
+    frame["wall_bounce"] = [c.text for c in frame["_wall"]]
     frame["short_interest"] = _short_interest_column(path, frame)
     detail: dict = {}
     if fractals:
@@ -461,14 +479,17 @@ COMPACT = ["rank", "verdict", "why", "ticker", "chart", "direction", "style", "m
            "price", "pullback", "entry", "stop", "target", "rr", "exp_r", "shares", "url"]
 FULL = ["rank", "verdict", "why", "source", "ticker", "chart", "direction", "style", "morningstar", "tradingview",
         "state", "evidence",
-        "price", "pullback", "your_levels", "entry", "target", "stop", "rr", "target_first", "exp_r", "shares", "lookalikes",
+        "price", "pullback", "wall_bounce", "your_levels", "entry", "target", "stop", "rr", "target_first", "exp_r", "shares", "lookalikes",
         "measured_move", "mm_first", "ipo_path", "dist_entry_pct", "progress_pct", "stop_atr", "exp_move_pct", "iv_pct",
         "iv_rv", "iv_rank", "option_idea", "max_pain", "short_interest", "style_like", "flags", "score", "author", "url"]
 
 
-def table_columns(full: bool, warnings: list[str], *, decided: bool = False) -> list[str]:
-    """The Setups table's columns: the ones needed to decide, or all of them; warnings go after the state."""
+def table_columns(full: bool, warnings: list[str], *, decided: bool = False, wall: bool = False) -> list[str]:
+    """The Setups table's columns: the ones needed to decide, or all of them; warnings go after the state. The
+    wall bounce column joins the compact table when you filter on it."""
     columns = list(FULL if full else COMPACT)
+    if wall and "wall_bounce" not in columns:
+        columns.insert(columns.index("pullback") + 1, "wall_bounce")
     at = columns.index("state") + 1
     columns[at:at] = warnings
     if decided:
@@ -601,6 +622,29 @@ def pullback_checks(frame: pd.DataFrame, bars: pd.DataFrame) -> list[pullback.Ch
         except Exception:  # noqa: BLE001 - an extra column never breaks the page
             out.append(pullback.Check("n/a", side or ""))
     return out
+
+
+def wall_checks(path, frame: pd.DataFrame, bars: pd.DataFrame) -> list[wall_bounce.Check]:
+    """The wall bounce check (edge/wall_bounce.py) for each idea's stock, from today's cached 5-minute bars."""
+    blank = wall_bounce.Check("n/a")
+    symbols = sorted({str(s) for s in frame["symbol"] if s})
+    try:
+        cfg = wall_bounce.config()
+        since = (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=14)).strftime("%Y-%m-%dT%H:%M")
+        intraday = market_data.load_intraday(path, symbols, since=since)
+    except Exception:  # noqa: BLE001 - an extra column never breaks the page
+        return [blank] * len(frame)
+    minutes = {str(s): g for s, g in intraday.groupby("symbol")} if not intraday.empty else {}
+    daily = {str(s): g for s, g in bars.groupby("symbol")} if not bars.empty else {}
+    today = pd.Timestamp.now(tz=wall_bounce.NY).strftime("%Y-%m-%d")
+    found: dict[str, wall_bounce.Check] = {}
+    for symbol in symbols:
+        try:
+            found[symbol] = (wall_bounce.check(minutes[symbol], daily.get(symbol), None, cfg, today=today)
+                             if symbol in minutes else blank)
+        except Exception:  # noqa: BLE001
+            found[symbol] = blank
+    return [found.get(str(s), blank) if s else blank for s in frame["symbol"]]
 
 
 def _pullback_panel(check: pullback.Check) -> bool:

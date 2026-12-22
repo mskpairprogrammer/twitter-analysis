@@ -388,6 +388,24 @@ and the gamma regime isn't scored (no gamma history to test it). Tick **Only pul
 On **Decide**, the **Pullback check** panel lists the steps and the plan (stop below the failed low, target the
 swing high); tick **Use the pullback stop and target** to size and journal with them. Settings: `[pullback]`.
 
+#### Wall bounce
+
+The **wall bounce** column is a 5-minute-bar version of a long taken at a big resting bid in Bookmap. It's a long
+setup whatever the idea's direction: (1) the stock sold off into today's low, snapped to a round number (the "wall"),
+and no bar closed below it, (2) the sell-off was at least half a daily ATR, (3) volume dried up on the last leg (the
+low's hour trades under 60% of the busiest hour's volume per bar), and (4) price lifted off the wall within 2 hours
+of the low. A second chance also counts: a higher low within 0.75% above the wall that lifts again. (5) The plan
+puts the stop under the wall and targets the next volume node above, at least 1.5R away. **Pass** has all five;
+**Watch** means the low held after a sell-off (worth opening in Bookmap). Bars can't show the resting bid or the
+delta: estimates of delta from 5-minute bars disagree with a real footprint, so check both in Bookmap. Tick **Only
+wall bounces** to filter; the column also shows under **Show all columns**.
+
+An alert goes out (pop-up and email) once a day per stock, 09:45-15:30 New York time, for today's idea stocks,
+your most-screenshotted stocks and any tickers in `[wall_bounce] symbols`. The alert downloads fresh 5-minute bars
+for those stocks before it scans. `python -m trade_ideas.edge.wall_bounce replay` runs the rule on every cached
+session. It's a candidate scan, not a strategy: unfiltered, it has averaged about -0.1R a trade. Settings:
+`[wall_bounce]`.
+
 ### 🧪 Signal lab
 
 Which signals actually predict returns in your feeds. Three tabs:
