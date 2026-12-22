@@ -3,6 +3,7 @@
 1. Export a labeling sheet:   python -m trade_ideas.core.compare_models sample --n 50
 2. Fill the label_* columns in eval/labels.csv (Excel is fine).
 3. Score candidates:          python -m trade_ideas.core.compare_models run --models openai:gpt-4o-mini anthropic gemini
+4. Publish the scores:        add --markdown docs/model_comparison.md to step 3 (scores only, no post text)
 
 Models are given as provider[:model]; omit the model for the provider default.
 Rows without a label_is_tip still get predictions and model-agreement stats.
@@ -196,6 +197,36 @@ def fmt(value: float | None, percent: bool = True) -> str:
     return f"{value:.0%}" if percent else f"{value:.1f}"
 
 
+def results_markdown(
+    labels: list[dict], results: dict[str, dict[str, Prediction]], posts: int, labeled: int, when: str
+) -> str:
+    """A publishable score table: model names and scores only, never the posts' text."""
+    lines = [
+        "# Model comparison: is this post a trade idea?",
+        "",
+        f"Run on {when} with `trade_ideas/core/compare_models.py`: {posts} stored posts, "
+        f"{labeled} of them hand-labelled. Every model gets the same prompt and output schema.",
+        "",
+        "| Model | Scored | Precision | Recall | F1 | Ticker | Sentiment | Level | Failures | Seconds per post |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for label, predictions in results.items():
+        s = score_model(labels, predictions)
+        lines.append(
+            f"| {label} | {s['scored']} | {fmt(s['precision'])} | {fmt(s['recall'])} | {fmt(s['f1'])} "
+            f"| {fmt(s['ticker_acc'])} | {fmt(s['sentiment_acc'])} | {fmt(s['level_acc'])} "
+            f"| {s['failures']} | {fmt(s['avg_seconds'], percent=False)} |"
+        )
+    lines += [
+        "",
+        "Precision, recall and F1 are for spotting a trade idea. Ticker, sentiment and level are the share of "
+        "correctly spotted ideas where that field was also right. A dash means there was nothing to score.",
+    ]
+    if labeled == 0:
+        lines += ["", "No hand labels yet, so these rows show speed and failures only."]
+    return "\n".join(lines) + "\n"
+
+
 def cmd_sample(args: argparse.Namespace) -> int:
     if args.out.exists() and not args.force:
         print(f"{args.out} already exists; refusing to overwrite your labels (use --force).", file=sys.stderr)
@@ -285,6 +316,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         for (name_a, a), (name_b, b) in combinations(results.items(), 2):
             print(f"  {name_a} vs {name_b}: {fmt(agreement(a, b))}")
     print(f"\nPer-post predictions: {args.out}")
+    markdown = getattr(args, "markdown", None)
+    if markdown:
+        markdown.parent.mkdir(parents=True, exist_ok=True)
+        when = time.strftime("%Y-%m-%d")
+        markdown.write_text(results_markdown(rows, results, len(posts), labeled, when), encoding="utf-8")
+        print(f"Score table for publishing: {markdown}")
     return 0
 
 
@@ -320,6 +357,9 @@ def main() -> int:
     run.add_argument("--out", type=Path, default=PREDICTIONS_PATH)
     run.add_argument("--limit", type=_nonnegative_int, help="only use the first N rows")
     run.add_argument("--workers", type=_positive_int, default=4)
+    run.add_argument(
+        "--markdown", type=Path, help="also write the score table as Markdown, e.g. docs/model_comparison.md"
+    )
     run.set_defaults(handler=cmd_run)
 
     args = parser.parse_args()
