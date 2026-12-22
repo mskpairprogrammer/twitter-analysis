@@ -440,6 +440,22 @@ gex_days = 45                   # expirations within this many days count
 import_days = 7                 # each import looks back this far (repeats are recognised and skipped)
 vol_idea_symbols = 30           # also fetch chains for this many top consolidated ideas (IV, expected and earnings move; 0 = off)
 
+# Book and flow from Schwab's stream (read-only): the resting bid walls and an estimated CVD for the stocks the
+# wall bounce watches, shown beside its check and in its alert. The pipeline's Schwab step starts the stream on
+# weekdays from start_from (New York time) when Schwab is signed in; it stops at stop_at. Saved per minute to the
+# flow_minutes and book_walls tables. Run it by hand: python -m trade_ideas.edge.book_flow run [SYMBOLS]
+[book_flow]
+enabled = true
+start_from = "07:00"            # New York time
+stop_at = "16:00"
+max_symbols = 40                # the wall bounce's stocks, capped at this many
+symbols = []                    # always stream these too
+wall_mult = 3.0                 # a wall: a price level at least this many times its side's median level...
+min_wall_shares = 5000          # ...and at least this many shares
+walls_per_side = 3              # biggest walls saved per side each minute
+resubscribe_minutes = 30        # newly watched stocks are added this often
+keep_days = 30                  # older minutes are deleted when the stream starts
+
 # Interactive Brokers (read-only): option chains through TWS or IB Gateway running on this PC, used for implied
 # volatility, expected move and gamma levels when Schwab isn't signed in. In TWS: File > Global Configuration >
 # API > Settings: Enable ActiveX and Socket Clients, Read-Only API, localhost only. Never places orders.

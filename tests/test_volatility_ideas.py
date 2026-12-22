@@ -168,7 +168,8 @@ class PipelineTests(TempDb):
                 patch.object(gamma, "snapshot", return_value={"SPY": {"regime": "positive", "flip": 600.0},
                                                               "NVDA": {"regime": "negative", "flip": 1.0},
                                                               "AMD": "no option chain"}) as snap, \
-                patch.object(schwab_import, "run", return_value={"added": 0, "matched": 0, "closed": 0}):
+                patch.object(schwab_import, "run", return_value={"added": 0, "matched": 0, "closed": 0}), \
+                patch("trade_ideas.edge.book_flow.ensure_running", return_value=None):
             note = auto_pipeline.run_schwab(self.path)
         self.assertEqual(ideas.call_args.args[1], 5)
         self.assertEqual(snap.call_args.args[1], ["SPY", "NVDA", "AMD"])

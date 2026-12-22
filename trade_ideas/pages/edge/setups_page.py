@@ -644,6 +644,12 @@ def wall_checks(path, frame: pd.DataFrame, bars: pd.DataFrame) -> list[wall_boun
                              if symbol in minutes else blank)
         except Exception:  # noqa: BLE001
             found[symbol] = blank
+    try:
+        from trade_ideas.edge import book_flow
+
+        book_flow.annotate(path, [(s, c) for s, c in found.items() if c is not blank], today)
+    except Exception:  # noqa: BLE001
+        pass
     return [found.get(str(s), blank) if s else blank for s in frame["symbol"]]
 
 

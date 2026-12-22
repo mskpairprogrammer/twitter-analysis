@@ -301,7 +301,8 @@ class PipelineTests(unittest.TestCase):
                     patch.object(schwab_client, "status", return_value={"configured": True, "signed_in": True}), \
                     patch.object(gamma, "snapshot", return_value={"NVDA": {"regime": "positive", "flip": 180.0},
                                                                   "AMD": "no option chain"}) as snap, \
-                    patch.object(schwab_import, "run", return_value={"added": 2, "matched": 1, "closed": 0}):
+                    patch.object(schwab_import, "run", return_value={"added": 2, "matched": 1, "closed": 0}), \
+                    patch("trade_ideas.edge.book_flow.ensure_running", return_value=None):
                 note = auto_pipeline.run_schwab(path)
         self.assertEqual(snap.call_args.args[1], ["NVDA", "AMD"])
         self.assertIn("NVDA positive (flip 180.0)", note)

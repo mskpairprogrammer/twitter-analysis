@@ -44,6 +44,7 @@ JOBS: dict[str, str] = {
     "youtube_summary": "trade_ideas.youtube.yt_summary:job",
     "refresh_all": "trade_ideas.combined.refresh_all:job",
     "style_refresh": "trade_ideas.edge.style_model:job",
+    "book_flow": "trade_ideas.edge.book_flow:job",
 }
 
 Job = Callable[[Path, dict[str, Any], Callable[[str], None]], tuple[str, str]]

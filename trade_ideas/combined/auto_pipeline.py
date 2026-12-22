@@ -605,9 +605,17 @@ def run_schwab(path: Path, *, now: datetime | None = None) -> str:
            "Schwab sign-in expired: sign in again on Edge > Journal (Real trades)" if not state["signed_in"] else None)
     if why:
         return _options_from_ibkr(path, cfg, why, now=now)
+    notes = []
+    try:
+        from trade_ideas.edge import book_flow
+
+        started = book_flow.ensure_running(path, now=now)
+        if started:
+            notes.append(started)
+    except Exception as error:  # noqa: BLE001 - gamma and the import still run
+        notes.append(f"book flow stream failed to start ({error})")
     journal = flow_journal.trades(path)
     open_tickers = journal.loc[journal["status"] == "open", "ticker"].tolist() if not journal.empty else []
-    notes = []
     core = list(dict.fromkeys(s.upper() for s in [*cfg["gex_symbols"], *open_tickers, *_style_core(path)] if s))
     ideas = [s for s in vol.idea_symbols(path, int(cfg.get("vol_idea_symbols", 0) or 0)) if s not in core]
     levels = gamma.snapshot(path, [*core, *ideas], now=now)

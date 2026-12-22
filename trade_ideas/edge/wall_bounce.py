@@ -77,6 +77,7 @@ class Check:
     target: float | None = None
     rr: float | None = None
     missing: list[str] = field(default_factory=list)
+    flow: str = ""                        # what Schwab's stream saw at the wall (edge/book_flow.py), if anything
 
     @property
     def text(self) -> str:
@@ -88,8 +89,9 @@ class Check:
         if self.verdict == "pass":
             again = f", higher low {self.retest:g}" if self.retest is not None else ""
             return (f"{label}: {wall}{again}, volume down to {self.fade:.0%} on the last leg, {self.rr:.1f}R to "
-                    f"{self.target:g}; check delta in Bookmap")
-        bits = [b for b in [wall if self.verdict == "partial" else "", *self.missing[:2]] if b]
+                    f"{self.target:g}; {self.flow or 'check delta in Bookmap'}")
+        bits = [b for b in [wall if self.verdict == "partial" else "", *self.missing[:2],
+                            self.flow if self.verdict == "partial" else ""] if b]
         return f"{label}: " + ", ".join(bits) if bits else label
 
     @property
@@ -438,6 +440,9 @@ def live(path, *, now: pd.Timestamp | None = None, symbols: list[str] | None = N
         found = check(group, daily[daily["symbol"] == symbol] if not daily.empty else None, None, c_, today=today)
         if found.verdict == "pass":
             out.append((str(symbol), found))
+    from trade_ideas.edge import book_flow
+
+    book_flow.annotate(path, out, today)
     return out
 
 
@@ -447,7 +452,8 @@ def message(symbol: str, found: Check) -> str:
             else "price lifting off it")
     return (f"{symbol} wall bounce: {found.wall:g} held{drop}, volume down to {found.fade:.0%} on the last leg, "
             f"{lift}. Long {found.entry:g}, stop {found.stop:g}, target {found.target:g} "
-            f"({found.rr:.1f}R). Check the resting bid and the delta in Bookmap first.")
+            f"({found.rr:.1f}R). " + (f"{found.flow}. Confirm in Bookmap." if found.flow else
+                                      "Check the resting bid and the delta in Bookmap first."))
 
 def main(argv: list[str] | None = None) -> None:
     """``python -m trade_ideas.edge.wall_bounce replay [SYMBOL ...]``: the rule on every cached session."""

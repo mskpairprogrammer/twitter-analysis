@@ -406,6 +406,17 @@ for those stocks before it scans. `python -m trade_ideas.edge.wall_bounce replay
 session. It's a candidate scan, not a strategy: unfiltered, it has averaged about -0.1R a trade. Settings:
 `[wall_bounce]`.
 
+**Book and flow from Schwab.** When Schwab is signed in (Edge → Trade journal → 🔗 Schwab), the pipeline's Schwab
+step starts a background stream on weekdays from 07:00 New York time until the close. It streams Level 1 quotes and
+the Nasdaq and NYSE order books for the wall bounce's stocks (up to 40) and saves, each minute, buy and sell volume
+and the biggest resting levels on each side. For a Pass or Watch, the column and the alert then add what the stream
+saw at the wall, for example *Schwab: bid 210K at 135 for 95 min (still there), CVD +1.2M since the 13:00 low*,
+in place of "check delta in Bookmap". The verdict doesn't use it yet: there's no history to test it against.
+Trades are classed as buys or sells against the quote (Schwab doesn't report the aggressor), so CVD is an estimate,
+and Schwab's book shows fewer levels than Bookmap. Nothing is stored from before the stream first ran. Read only:
+the stream never places orders. Run it by hand with `python -m trade_ideas.edge.book_flow run [SYMBOLS]`; see a
+day with `python -m trade_ideas.edge.book_flow show ANT`. Settings: `[book_flow]`.
+
 ### 🧪 Signal lab
 
 Which signals actually predict returns in your feeds. Three tabs:

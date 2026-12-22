@@ -47,6 +47,13 @@ Trades are placed at Schwab, so importing the fills removes typing prices, times
    - Compare the gamma levels with the Moomoo app or another public GEX chart. Walls should agree; the flip
      can differ.
 5. Commit the work (the journal checklist and notes are uncommitted too).
+6. **Book and flow stream** (branch `schwab-book-flow`, `trade_ideas/edge/book_flow.py`), only tested on fake
+   messages so far. Run `python -m trade_ideas.edge.book_flow run ANT` during market hours and check:
+   - Login works with the access token, and `/trader/v1/userPreference` has `streamerInfo`.
+   - `LEVELONE_EQUITIES` field numbers: 8 is total volume and 35 the trade time in milliseconds.
+   - `NASDAQ_BOOK` / `NYSE_BOOK` sizes are shares (not round lots), and how many levels come back.
+   - `show ANT` afterwards: does the CVD move the way Bookmap's did, and does a known wall show up?
+   - How many symbols one stream accepts before Schwab refuses (`max_symbols` is 40).
 
 ## Possible follow-ups
 
