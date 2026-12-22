@@ -4,7 +4,7 @@ A personal, production-style AI system that turns noisy social-media trading cha
 evidence-checked trade ideas, and learns a trader's personal style. It runs end to end on one Windows
 PC, mixing local open-weight models with cloud LLMs.
 
-**At a glance:** Python · ~35k lines in 117 modules · ~790 automated tests · Streamlit UI (13 pages) ·
+**At a glance:** Python · ~42k lines in 140 modules (plus ~18k lines of tests) · ~950 automated tests · Streamlit UI (16 pages) ·
 SQLite · Ollama (Qwen 2.5, Qwen2.5-VL, Whisper, nomic-embed-text) · Google Gemini · Model Context Protocol
 (MCP) · OAuth · scheduled unattended pipeline with health alerts.
 
@@ -103,7 +103,7 @@ hype and promotion.
   deduplicated email alerts.
 - **Point-in-time backtesting** of every author's calls and of the system's own suggestions, with period-by-period
   stability checks.
-- **~790 automated tests**, including headless UI tests of nearly every page.
+- **~950 automated tests**, including headless UI tests of nearly every page, run by GitHub Actions on every push.
 
 ---
 

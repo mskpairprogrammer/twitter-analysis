@@ -20,6 +20,12 @@ questions about what you're looking at.
 📘 **How to use it:** the [User guide](docs/USER_GUIDE.md) covers first-time setup, a daily swing-trading routine,
 every page and button, how to read the verdicts, warnings and odds, alerts, and troubleshooting.
 
+🛠️ **For engineers:** about 42,000 lines of Python in 140 modules, about 950 automated tests, 16 Streamlit
+pages. Local models through Ollama (Qwen 2.5, Qwen2.5-VL, Whisper, nomic-embed-text) and Gemini, routed by
+task and cost; JSON-schema and Pydantic outputs wherever a model's answer feeds code; an MCP client with
+OAuth; a model comparison harness; point-in-time backtests. The [project overview](docs/PORTFOLIO.md) explains
+the design decisions, and [How this was built](#how-this-was-built) covers how AI coding tools were used.
+
 ---
 
 ## What you get
@@ -392,6 +398,39 @@ python -m trade_ideas.core.settings brief                      # show one settin
 | For you says "Not trained yet" | Click **Collect my likes**. It needs 20 likes and some feed posts |
 | The assistant's answer looks out of date | It reads the page as it was when you asked; close and reopen the panel after the page changes |
 | A page shows an old error after an update | Close the app window and reopen it, so the server restarts with the new code |
+
+## How this was built
+
+I built this app with Claude Code as a pair programmer, and the commit history shows it: many commits have
+Claude as the author or carry a `Co-authored-by: Claude` line. I'm saying so up front, because how
+AI-written code gets designed, checked and owned is part of what this project shows.
+
+<!-- SEN: replace each [fill in] line with what you actually did, keep only what's true, then delete this comment. -->
+**My part**
+
+- [fill in] What I designed: for example the pipeline stages, the bronze/silver/gold storage, which model
+  handles which task.
+- [fill in] What I decided from the results: for example the leakage shortcut in the style model, or moving the
+  biggest LLM consumer to a cheaper model.
+- [fill in] How I review changes before they reach `main`: for example reading each pull request, running the
+  tests, trying the change on my PC.
+- [fill in] What I wrote or labelled by hand: for example prompts, evaluation labels, schedule scripts.
+
+**How changes are checked**
+
+- About 950 automated tests make no network or LLM calls: `python -m unittest discover -s tests`. GitHub
+  Actions runs them on every push and pull request (Windows-only and browser tests are skipped there).
+- Model changes are compared on hand-labelled posts with
+  [`compare_models.py`](trade_ideas/core/compare_models.py) (precision, recall, F1, field accuracy, seconds
+  per post) before a default model changes.
+- Backtests, author scores and the style model use only data known at the time. For the style model, a unit
+  test plants a fake later price to check that nothing leaks.
+
+**Personal use**
+
+The X collector drives my own signed-in Chrome for personal, read-only research. It reads my feed and my likes,
+and never posts, likes, replies or follows. Stocktwits, YouTube and Schwab go through their own sign-ins, and
+Schwab access is read-only.
 
 ## Project map
 
