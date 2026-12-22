@@ -1,5 +1,7 @@
 # Trading-idea finder for X, Stocktwits and YouTube
 
+[![Tests](https://github.com/mskpairprogrammer/twitter-analysis/actions/workflows/tests.yml/badge.svg)](https://github.com/mskpairprogrammer/twitter-analysis/actions/workflows/tests.yml)
+
 A personal trading dashboard that runs on your own Windows PC. It reads what the people you follow post
 on **X**, **Stocktwits** and **YouTube**, and:
 
